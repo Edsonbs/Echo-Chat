@@ -29,8 +29,8 @@ const DUMMY_ARGON2_HASH: &str =
     "$argon2id$v=19$m=19456,t=2,p=1$YWFhYWFhYWFhYWFhYWFhYQ$w5M8mL6o5G6K+0r4o7e6n5m4l3k2j1h0g9f8e7d6c5b";
 
 fn build_argon2() -> Argon2<'static> {
-    // OWASP 2024 recommended minimum for 2-core constrained servers (19 MiB RAM, 2 iterations, 1 lane):
-    // resistant to GPU cracking while avoiding CPU/RAM exhaustion on a 2-core / 4GB MiniPC.
+    // OWASP 2024 recommended minimum for lightweight servers (19 MiB RAM, 2 iterations, 1 lane):
+    // resistant to GPU cracking while avoiding CPU/RAM exhaustion on modest hardware.
     let params = Params::new(19_456, 2, 1, Some(32)).unwrap_or_default();
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
 }
@@ -174,7 +174,7 @@ pub fn sanitize_avatar_image(raw_bytes: &[u8]) -> Result<Vec<u8>, &'static str> 
     Ok(out.into_inner())
 }
 
-/// Returns `true` if `ext` or magic bytes correspond to a video container (strictly blocked to save MiniPC storage).
+/// Returns `true` if `ext` or magic bytes correspond to a video container (strictly blocked to conserve server storage).
 #[must_use]
 pub fn is_video_payload(ext: &str, raw_bytes: &[u8]) -> bool {
     if matches!(
@@ -251,7 +251,7 @@ fn is_safe_svg_payload(raw_bytes: &[u8]) -> bool {
 }
 
 /// Sanitizes a chat attachment against strict storage & security rules:
-/// - **Blocks all video files** (by extension AND magic bytes) to conserve MiniPC storage.
+/// - **Blocks all video files** (by extension AND magic bytes) to conserve server storage.
 /// - **Supports images**: `JPG`, `JPEG`, `JPEG-XL (jxl)`, `HEIC/HEIF`, `WEBP`, `PNG`, and sanitized `SVG`.
 /// - **Allows safe documents/audio** while blocking executables (`.exe`, `.bat`, `.ps1`, `.sh`, `.html`).
 pub fn sanitize_attachment_extension(
@@ -356,7 +356,7 @@ impl RateLimiter {
             return false;
         };
 
-        // Bound memory on a 4GB MiniPC if attacked from many spoofed/botnet IPs
+        // Bound memory usage if attacked from many spoofed/botnet IPs
         if map.len() > 8_192 {
             map.retain(|_, dq| {
                 dq.back()

@@ -1193,7 +1193,7 @@ impl EchoSqliteDatabase {
         Ok(msg_id)
     }
 
-    /// Returns the canonical local user ID (`usr_eddyson`).
+    /// Returns the default local user identifier constant.
     #[must_use]
     pub const fn local_user_id() -> &'static str {
         LOCAL_USER_ID

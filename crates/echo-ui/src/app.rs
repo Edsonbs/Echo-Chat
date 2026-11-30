@@ -55,6 +55,9 @@ use crate::theme::{
     acoustic_resonance_theme, modal_card_style, obsidian_backdrop_style,
     sidebar_drawer_scrim_style, ACCENT_RESONANCE_CYAN, TEXT_PRIMARY,
 };
+use crate::updater::{
+    check_for_update, download_and_install_update, AppUpdateState, UpdateProgressTracker,
+};
 use crate::views::auth_view::render_auth_screen;
 use crate::views::calendar_panel::render_calendar_view;
 use crate::views::call_overlay::render_call_ringing_overlay;
@@ -63,7 +66,9 @@ use crate::views::friends_panel::render_friends_view;
 use crate::views::media_overlay::{
     render_call_fullscreen_overlay, render_chat_autoscroll_overlay, render_image_lightbox,
 };
-use crate::views::modals::{render_active_modal, render_context_menu_overlay};
+use crate::views::modals::{
+    render_active_modal, render_context_menu_overlay, render_update_overlay,
+};
 use crate::views::sidebar::{render_sidebar, render_top_nav_island};
 use crate::views::spatial_room::render_spatial_room_view;
 
@@ -73,6 +78,8 @@ const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const CALL_POLL_INTERVAL: Duration = Duration::from_millis(33);
 /// Idle authenticated WebSocket & Windows IME emoji drain interval (ultra-low CPU, instant `Win + .` commits).
 const IDLE_WS_POLL_INTERVAL: Duration = Duration::from_millis(60);
+/// Periodic background update check interval against GitHub Releases (4 hours).
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 
 /// Zero-overhead atomic cursor coordinates updated inside `event::listen_with` (without emitting UI messages)
 /// so middle-click auto-scroll locks onto the exact pixel clicked on the very first frame.
@@ -90,7 +97,7 @@ impl EchoApp {
     /// validates it asynchronously against `GET /api/v1/auth/me` immediately.
     pub fn new() -> (Self, Task<EchoUiMessage>) {
         let state = EchoUiState::new_boot();
-        let init_task = if state.auth_validating_saved_session {
+        let auth_task = if state.auth_validating_saved_session {
             let api = state.api.clone();
             Task::perform(
                 async move { api.me().await },
@@ -99,7 +106,8 @@ impl EchoApp {
         } else {
             Task::none()
         };
-        (Self { state }, init_task)
+        let update_task = Task::done(EchoUiMessage::CheckForUpdates { manual: false });
+        (Self { state }, Task::batch([auth_task, update_task]))
     }
 
     /// Returns the native window title.
@@ -202,6 +210,119 @@ impl EchoApp {
                         .insert(conv_id, mapped_parts);
                 }
             }
+            EchoUiMessage::CheckForUpdates { manual } => {
+                if matches!(
+                    self.state.update_state,
+                    AppUpdateState::Installing { .. } | AppUpdateState::Checking
+                ) {
+                    return Task::none();
+                }
+                if manual {
+                    self.state.update_state = AppUpdateState::Checking;
+                }
+                return Task::perform(check_for_update(), move |result| {
+                    EchoUiMessage::UpdateCheckFinished { manual, result }
+                });
+            }
+            EchoUiMessage::UpdateCheckFinished { manual, result } => {
+                if matches!(self.state.update_state, AppUpdateState::Installing { .. }) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(Some(release)) => {
+                        let already_dismissed_same = matches!(
+                            &self.state.update_state,
+                            AppUpdateState::Available {
+                                release: prev,
+                                dismissed_banner: true
+                            } if prev.version == release.version
+                        );
+                        self.state.update_state = AppUpdateState::Available {
+                            release: Box::new(release),
+                            dismissed_banner: !manual && already_dismissed_same,
+                        };
+                    }
+                    Ok(None) => {
+                        self.state.update_state = if manual {
+                            AppUpdateState::UpToDate
+                        } else {
+                            AppUpdateState::Idle
+                        };
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.state.update_state = AppUpdateState::Failed {
+                                release: None,
+                                error: err,
+                            };
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::StartAppUpdate => {
+                let release_opt = match &self.state.update_state {
+                    AppUpdateState::Available { release, .. } => Some((**release).clone()),
+                    AppUpdateState::Failed {
+                        release: Some(release),
+                        ..
+                    } => Some((**release).clone()),
+                    _ => None,
+                };
+                if let Some(release) = release_opt {
+                    let tracker = Arc::new(UpdateProgressTracker::new(release.expected_size));
+                    let rel_clone = release.clone();
+                    let trk_clone = Arc::clone(&tracker);
+                    self.state.update_state = AppUpdateState::Installing {
+                        release: Box::new(release),
+                        tracker,
+                    };
+                    return Task::perform(
+                        download_and_install_update(rel_clone, trk_clone),
+                        EchoUiMessage::UpdateInstallFinished,
+                    );
+                }
+            }
+            EchoUiMessage::UpdateProgressTick => {}
+            EchoUiMessage::UpdateInstallFinished(res) => match res {
+                Ok(()) => {
+                    // The newly swapped executable has already been spawned cleanly!
+                    // Tear down call audio/WebSocket gracefully and exit immediately so Windows
+                    // releases the old image lock and the new process deletes `.old.exe`.
+                    if let Some(ws) = self.state.ws.take() {
+                        ws.disconnect();
+                    }
+                    self.state.teardown_call_media();
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    let prev_rel = match &self.state.update_state {
+                        AppUpdateState::Installing { release, .. } => Some(release.clone()),
+                        _ => None,
+                    };
+                    self.state.update_state = AppUpdateState::Failed {
+                        release: prev_rel,
+                        error: err,
+                    };
+                }
+            },
+            EchoUiMessage::DismissUpdateBanner => match &mut self.state.update_state {
+                AppUpdateState::Available {
+                    dismissed_banner, ..
+                } => {
+                    *dismissed_banner = true;
+                }
+                AppUpdateState::Failed { release, .. } => {
+                    if let Some(rel) = release.take() {
+                        self.state.update_state = AppUpdateState::Available {
+                            release: rel,
+                            dismissed_banner: true,
+                        };
+                    } else {
+                        self.state.update_state = AppUpdateState::Idle;
+                    }
+                }
+                _ => {}
+            },
             EchoUiMessage::PaneSlideBoundsReady(seq, rect_opt) => {
                 if let Some(ref mut pending) = self.state.pending_pane_slide {
                     if pending.seq == seq {
@@ -983,7 +1104,17 @@ impl EchoApp {
         let clock_sub =
             iced::time::every(CLOCK_REFRESH_INTERVAL).map(|_| EchoUiMessage::ClockTick);
 
-        let mut subs = vec![input_sub, open_sub, resize_sub, clock_sub];
+        let update_check_sub = iced::time::every(UPDATE_CHECK_INTERVAL)
+            .map(|_| EchoUiMessage::CheckForUpdates { manual: false });
+
+        let mut subs = vec![input_sub, open_sub, resize_sub, clock_sub, update_check_sub];
+
+        if matches!(self.state.update_state, AppUpdateState::Installing { .. }) {
+            subs.push(
+                iced::time::every(Duration::from_millis(60))
+                    .map(|_| EchoUiMessage::UpdateProgressTick),
+            );
+        }
 
         if self.state.any_spring_active() {
             subs.push(window::frames().map(EchoUiMessage::AnimationFrame));
@@ -1005,7 +1136,7 @@ impl EchoApp {
 
             if live_video_active {
                 // VSync-paced UI refresh ONLY while Echo is focused & displaying live video!
-                // When Echo is behind a fullscreen game (e.g. War Thunder), UI stays at 0% redraw cost
+                // When Echo is behind a fullscreen game, UI stays at 0% redraw cost
                 // while the background DXGI + GPU HW ASIC thread streams at full 60/90/120 FPS!
                 subs.push(window::frames().map(|_| EchoUiMessage::PollRealtimeTick));
             } else {
@@ -1062,7 +1193,14 @@ impl EchoApp {
     #[must_use]
     pub fn view(&self) -> Element<'_, EchoUiMessage> {
         if !self.state.is_authenticated {
-            return render_auth_screen(&self.state);
+            let mut auth_layers = vec![render_auth_screen(&self.state)];
+            if let Some(update_ov) = render_update_overlay(&self.state) {
+                auth_layers.push(update_ov);
+            }
+            return stack(auth_layers)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
         }
 
         let metrics = self.state.responsive();
@@ -1195,6 +1333,9 @@ impl EchoApp {
             .align_y(Alignment::End)
             .into();
             layers.push(toast);
+        }
+        if let Some(update_ov) = render_update_overlay(&self.state) {
+            layers.push(update_ov);
         }
 
         // Always return a `Stack` root (even when `layers.len() == 1`) so Iced's `Tree::diff`

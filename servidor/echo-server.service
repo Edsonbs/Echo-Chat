@@ -13,7 +13,7 @@ ExecStart=/opt/echo-server/target/release/echo-server
 Restart=always
 RestartSec=3
 
-# Límites de recursos ideales para MiniPC de 2 núcleos / 4 GB RAM
+# Límites de recursos pensados para servidores ligeros
 MemoryMax=512M
 CPUQuota=150%
 LimitNOFILE=65536

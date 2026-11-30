@@ -6,7 +6,7 @@ services:
     build: .
     container_name: echo-server
     restart: unless-stopped
-    # Solo accesible desde localhost del propio MiniPC (0 puertos expuestos a Internet ni a la LAN)
+    # Solo accesible desde localhost del servidor (0 puertos expuestos a Internet ni a la LAN)
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
@@ -18,7 +18,7 @@ services:
       - RUST_LOG=${RUST_LOG:-echo_server=info,tower_http=warn}
     networks:
       - echo_internal
-    # Límites pensados para MiniPC (2 núcleos / 4 GB RAM) — en reposo usa ~15-25 MB
+    # Límites pensados para servidores ligeros — consumo muy bajo en reposo
     mem_limit: 512m
     cpus: 1.5
     # Endurecimiento máximo del contenedor (anti-escalada de privilegios)

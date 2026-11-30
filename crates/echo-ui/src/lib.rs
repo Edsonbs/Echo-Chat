@@ -15,6 +15,7 @@ pub mod spring;
 pub mod state;
 pub mod theme;
 pub mod time_fmt;
+pub mod updater;
 pub mod viewport;
 pub mod views;
 

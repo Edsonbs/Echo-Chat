@@ -5,7 +5,7 @@ name = "echo-server"
 version = "1.0.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Ultra-lightweight, security-hardened Rust server for Echo Chat (Ubuntu Server, 2 cores / 4 GB RAM, 0 open ports via Cloudflare Tunnel)."
+description = "Lightweight, security-hardened Rust server for Echo Chat (self-hosted, zero open ports via Cloudflare Tunnel)."
 
 [dependencies]
 argon2 = "0.5"

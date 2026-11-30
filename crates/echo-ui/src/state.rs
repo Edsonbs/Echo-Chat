@@ -42,9 +42,10 @@ use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EditableResolutionA
 use crate::responsive::ResponsiveMetrics;
 use crate::session::{app_data_dir, load_saved_session, DEFAULT_SERVER_URL};
 use crate::spring::{DampedSpring, SpringConfig};
+use crate::updater::{just_updated_from_version, AppUpdateState, CURRENT_VERSION};
 use crate::viewport::VirtualViewport;
 
-/// Maximum allowed attachment size (15 MB), strictly enforced before uploading to conserve MiniPC storage.
+/// Maximum allowed attachment size (15 MB), strictly enforced before uploading to conserve server storage.
 pub const MAX_ATTACHMENT_BYTES: u64 = 15 * 1024 * 1024;
 
 /// Pre-decoded looping animated GIF frames (`(zero-copy Handle, cumulative_end_ms)`).
@@ -1184,6 +1185,8 @@ pub struct EchoUiState {
     pub spatial_avatars: Vec<SpatialAvatarNode>,
     /// Transient feedback or error banner shown inside the app.
     pub status_banner: Option<String>,
+    /// Atomic GitHub Releases self-updater state machine.
+    pub update_state: AppUpdateState,
 }
 
 impl std::fmt::Debug for EchoUiState {
@@ -1436,7 +1439,10 @@ impl EchoUiState {
             spatial_room_id: RoomId::from_u128(500),
             room_acoustics: RoomAcoustics::default(),
             spatial_avatars: Vec::new(),
-            status_banner: None,
+            status_banner: just_updated_from_version().map(|prev| {
+                format!("Echo se ha actualizado correctamente de v{prev} a v{CURRENT_VERSION}.")
+            }),
+            update_state: AppUpdateState::Idle,
         }
     }
 

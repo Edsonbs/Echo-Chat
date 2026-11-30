@@ -15,17 +15,18 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
-use crate::state::{ActiveModal, EchoUiState, ModalSourceKind};
+use crate::state::{format_file_size, ActiveModal, EchoUiState, ModalSourceKind};
 use crate::theme::{
-    active_resonance_badge_style, avatar_circle_style, danger_pill_button_style,
+    active_resonance_badge_style, avatar_circle_style, composite_over, danger_pill_button_style,
     dark_scrollable_style, emerald_pill_button_style, floating_input_style,
     ghost_text_button_style, icon_circle_button_style, list_item_button_style,
-    modal_backdrop_style, modal_card_morph_style, modal_card_morph_style_ex, modal_dim_30pct_style,
-    popover_menu_style, primary_pill_button_style, resonance_card_style, status_dot_badge_style,
-    status_dot_color, subtle_pill_button_style, subtle_rule_style, ACCENT_CRIMSON,
-    ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_ZINC_500, UNREAD_PURPLE_BRIGHT,
+    modal_backdrop_style, modal_card_morph_style, modal_card_morph_style_ex, modal_card_style,
+    modal_dim_30pct_style, popover_menu_style, primary_pill_button_style, resonance_card_style,
+    status_dot_badge_style, status_dot_color, subtle_pill_button_style, subtle_rule_style,
+    ACCENT_CRIMSON, ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_ZINC_500, UNREAD_PURPLE_BRIGHT, ZINC_900,
 };
+use crate::updater::{AppUpdateState, UpdateTransferStage, CURRENT_VERSION};
 
 const AVATAR_COLOR_PALETTE: [&str; 6] = [
     "#6366F1", "#38BDF8", "#10B981", "#F59E0B", "#EC4899", "#A855F7",
@@ -997,6 +998,7 @@ fn render_my_profile_modal(
         .width(Length::Fill)
         .clip(true)
         .style(resonance_card_style),
+        render_profile_update_row(state),
         text("Estado de presencia").size(12).color(TEXT_MUTED),
         status_row,
         text("Nombre visible").size(12).color(TEXT_MUTED),
@@ -2235,4 +2237,438 @@ fn modal_header<'a>(title: &'a str, subtitle: &'a str) -> Element<'a, EchoUiMess
     ]
     .align_y(Alignment::Center)
     .into()
+}
+
+/// Compact version & manual update check card inside the "Mi Perfil" modal.
+fn render_profile_update_row(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
+    let (status_label, status_color, action_btn): (String, Color, Element<'_, EchoUiMessage>) =
+        match &state.update_state {
+            AppUpdateState::Idle => (
+                format!("Echo Chat v{CURRENT_VERSION}"),
+                TEXT_MUTED,
+                button(text("Buscar actualizaciones").size(11))
+                    .padding([4, 10])
+                    .style(subtle_pill_button_style(false))
+                    .on_press(EchoUiMessage::CheckForUpdates { manual: true })
+                    .into(),
+            ),
+            AppUpdateState::Checking => (
+                format!("Echo Chat v{CURRENT_VERSION} • Comprobando..."),
+                ACCENT_RESONANCE_CYAN,
+                container(text("Buscando...").size(11).color(TEXT_MUTED))
+                    .padding([4, 8])
+                    .into(),
+            ),
+            AppUpdateState::UpToDate => (
+                format!("Echo Chat v{CURRENT_VERSION} • Estás al día"),
+                ACCENT_EMERALD_SYNC,
+                button(text("Comprobar").size(11))
+                    .padding([4, 10])
+                    .style(subtle_pill_button_style(false))
+                    .on_press(EchoUiMessage::CheckForUpdates { manual: true })
+                    .into(),
+            ),
+            AppUpdateState::Available { release, .. } => (
+                format!("Nueva versión v{} disponible", release.version),
+                ACCENT_EMERALD_SYNC,
+                button(
+                    row![
+                        Icon::Download.view(12.0, ACCENT_EMERALD_SYNC),
+                        Space::with_width(5),
+                        text(format!("Actualizar a v{}", release.version)).size(11),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 11])
+                .style(emerald_pill_button_style)
+                .on_press(EchoUiMessage::StartAppUpdate)
+                .into(),
+            ),
+            AppUpdateState::Installing { release, tracker } => {
+                let (dl, total, stage) = tracker.snapshot();
+                let pct = if total > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let p = ((dl as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                    format!("{p:.0}%")
+                } else {
+                    "...".to_owned()
+                };
+                let label = match stage {
+                    UpdateTransferStage::Downloading => {
+                        format!("Descargando v{} ({pct})...", release.version)
+                    }
+                    UpdateTransferStage::Verifying => "Verificando SHA-256...".to_owned(),
+                    UpdateTransferStage::Installing => "Instalando actualización...".to_owned(),
+                    UpdateTransferStage::Launching => "Reiniciando Echo...".to_owned(),
+                    UpdateTransferStage::Idle => "Preparando...".to_owned(),
+                };
+                (
+                    label,
+                    ACCENT_RESONANCE_CYAN,
+                    container(text(pct).size(11).color(ACCENT_EMERALD_SYNC))
+                        .padding([4, 8])
+                        .into(),
+                )
+            }
+            AppUpdateState::Failed { release, .. } => {
+                let btn: Element<'_, EchoUiMessage> = if release.is_some() {
+                    button(text("Reintentar").size(11))
+                        .padding([4, 10])
+                        .style(emerald_pill_button_style)
+                        .on_press(EchoUiMessage::StartAppUpdate)
+                        .into()
+                } else {
+                    button(text("Reintentar").size(11))
+                        .padding([4, 10])
+                        .style(subtle_pill_button_style(false))
+                        .on_press(EchoUiMessage::CheckForUpdates { manual: true })
+                        .into()
+                };
+                (
+                    format!("Echo Chat v{CURRENT_VERSION} • Error al comprobar"),
+                    ACCENT_HARMONIC_AMBER,
+                    btn,
+                )
+            }
+        };
+
+    container(
+        row![
+            Icon::Download.view(13.0, status_color),
+            Space::with_width(8),
+            text(status_label).size(11).color(status_color),
+            Space::with_width(Length::Fill),
+            action_btn,
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .width(Length::Fill)
+    .clip(true)
+    .style(resonance_card_style)
+    .into()
+}
+
+/// Renders the non-intrusive bottom-right floating **Echo Glass** update notification card
+/// whenever a newer GitHub Release is available, actively downloading/installing, or errored.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn render_update_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
+    let card_w = state.responsive().modal_width(376.0);
+
+    let card_inner: Element<'_, EchoUiMessage> = match &state.update_state {
+        AppUpdateState::Idle | AppUpdateState::Checking | AppUpdateState::UpToDate => return None,
+        AppUpdateState::Available {
+            release,
+            dismissed_banner: true,
+        } => {
+            let _ = release;
+            return None;
+        }
+        AppUpdateState::Available {
+            release,
+            dismissed_banner: false,
+        } => {
+            let size_text = if release.expected_size > 0 {
+                format_file_size(release.expected_size)
+            } else {
+                "Ejecutable Windows".to_owned()
+            };
+            let integrity_badge = if release.expected_sha256.is_some() {
+                " • SHA-256 verificado"
+            } else {
+                ""
+            };
+
+            let mut col = column![
+                row![
+                    container(Icon::Download.view(16.0, ACCENT_EMERALD_SYNC))
+                        .width(Length::Fixed(32.0))
+                        .height(Length::Fixed(32.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .clip(true)
+                        .style(|_t| {
+                            let bg = composite_over(ZINC_900, ACCENT_EMERALD_SYNC, 0.20);
+                            container::Style {
+                                background: Some(iced::Background::Color(bg)),
+                                border: iced::Border {
+                                    color: composite_over(bg, ACCENT_EMERALD_SYNC, 0.45),
+                                    width: 1.0,
+                                    radius: 999.0.into(),
+                                },
+                                ..container::Style::default()
+                            }
+                        }),
+                    Space::with_width(10),
+                    column![
+                        text("Nueva versión disponible")
+                            .size(14)
+                            .color(TEXT_PRIMARY),
+                        text(format!(
+                            "v{CURRENT_VERSION} → v{} • {size_text}{integrity_badge}",
+                            release.version
+                        ))
+                        .size(11)
+                        .color(ACCENT_EMERALD_SYNC),
+                    ]
+                    .spacing(2),
+                    Space::with_width(Length::Fill),
+                    button(Icon::Close.view(14.0, TEXT_MUTED))
+                        .padding([4, 6])
+                        .style(ghost_text_button_style)
+                        .on_press(EchoUiMessage::DismissUpdateBanner),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10);
+
+            if !release.release_notes.is_empty() {
+                let preview = summarize_release_notes(&release.release_notes, 180);
+                if !preview.is_empty() {
+                    col = col.push(
+                        container(text(preview).size(11).color(TEXT_MUTED))
+                            .padding([8, 10])
+                            .width(Length::Fill)
+                            .clip(true)
+                            .style(resonance_card_style),
+                    );
+                }
+            }
+
+            let mut actions = row![
+                button(
+                    row![
+                        Icon::Download.view(13.0, ACCENT_EMERALD_SYNC),
+                        Space::with_width(6),
+                        text("Actualizar ahora").size(12),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 14])
+                .style(emerald_pill_button_style)
+                .on_press(EchoUiMessage::StartAppUpdate),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            if !release.html_url.is_empty() {
+                actions = actions.push(
+                    button(
+                        row![
+                            Icon::ExternalLink.view(12.0, TEXT_MUTED),
+                            Space::with_width(5),
+                            text("Cambios").size(11),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 10])
+                    .style(subtle_pill_button_style(false))
+                    .on_press(EchoUiMessage::OpenExternalUrl(release.html_url.clone())),
+                );
+            }
+
+            actions = actions.push(Space::with_width(Length::Fill)).push(
+                button(text("Más tarde").size(11))
+                    .padding([7, 10])
+                    .style(ghost_text_button_style)
+                    .on_press(EchoUiMessage::DismissUpdateBanner),
+            );
+
+            col.push(actions).into()
+        }
+        AppUpdateState::Installing { release, tracker } => {
+            let (downloaded, total, stage) = tracker.snapshot();
+            #[allow(clippy::cast_precision_loss)]
+            let frac = match stage {
+                UpdateTransferStage::Downloading => {
+                    if total > 0 {
+                        (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.15
+                    }
+                }
+                UpdateTransferStage::Verifying
+                | UpdateTransferStage::Installing
+                | UpdateTransferStage::Launching => 1.0,
+                UpdateTransferStage::Idle => 0.0,
+            };
+
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let fill_units = ((frac * 1000.0).round() as u16).clamp(1, 1000);
+            let rem_units = 1000_u16.saturating_sub(fill_units);
+
+            let stage_title = match stage {
+                UpdateTransferStage::Downloading => {
+                    format!("Descargando Echo v{}...", release.version)
+                }
+                UpdateTransferStage::Verifying => {
+                    "Verificando integridad SHA-256 y binario...".to_owned()
+                }
+                UpdateTransferStage::Installing => {
+                    "Instalando nueva versión de forma atómica...".to_owned()
+                }
+                UpdateTransferStage::Launching => "Reiniciando en la nueva versión...".to_owned(),
+                UpdateTransferStage::Idle => "Preparando actualización...".to_owned(),
+            };
+
+            let metrics_line = if stage == UpdateTransferStage::Downloading && total > 0 {
+                format!(
+                    "{} / {} • {:.0}%",
+                    format_file_size(downloaded),
+                    format_file_size(total),
+                    frac * 100.0
+                )
+            } else if stage == UpdateTransferStage::Downloading {
+                format!("{} descargados...", format_file_size(downloaded))
+            } else {
+                "100%".to_owned()
+            };
+
+            let mut bar_row = row![container(Space::new(Length::Fill, Length::Fixed(7.0)))
+                .width(Length::FillPortion(fill_units))
+                .height(Length::Fixed(7.0))
+                .clip(true)
+                .style(|_t| container::Style {
+                    background: Some(iced::Background::Color(ACCENT_EMERALD_SYNC)),
+                    border: iced::Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: 999.0.into(),
+                    },
+                    ..container::Style::default()
+                })];
+            if rem_units > 0 {
+                bar_row = bar_row.push(Space::with_width(Length::FillPortion(rem_units)));
+            }
+
+            let progress_bar = container(bar_row.width(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fixed(7.0))
+                .clip(true)
+                .style(|_t| container::Style {
+                    background: Some(iced::Background::Color(ZINC_900)),
+                    border: iced::Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: 999.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+
+            column![
+                row![
+                    Icon::Download.view(15.0, ACCENT_RESONANCE_CYAN),
+                    Space::with_width(8),
+                    text(stage_title).size(13).color(TEXT_PRIMARY),
+                ]
+                .align_y(Alignment::Center),
+                progress_bar,
+                row![
+                    text(metrics_line).size(11).color(ACCENT_EMERALD_SYNC),
+                    Space::with_width(Length::Fill),
+                    text("Actualización segura sin corrupción")
+                        .size(10)
+                        .color(TEXT_ZINC_500),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(9)
+            .into()
+        }
+        AppUpdateState::Failed { release, error } => {
+            let mut actions = row![].spacing(8).align_y(Alignment::Center);
+            if let Some(rel) = release {
+                actions = actions.push(
+                    button(text("Reintentar").size(12))
+                        .padding([6, 13])
+                        .style(emerald_pill_button_style)
+                        .on_press(EchoUiMessage::StartAppUpdate),
+                );
+                if !rel.html_url.is_empty() {
+                    actions = actions.push(
+                        button(
+                            row![
+                                Icon::ExternalLink.view(12.0, TEXT_MUTED),
+                                Space::with_width(5),
+                                text("Abrir GitHub").size(11),
+                            ]
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .style(subtle_pill_button_style(false))
+                        .on_press(EchoUiMessage::OpenExternalUrl(rel.html_url.clone())),
+                    );
+                }
+            } else {
+                actions = actions.push(
+                    button(text("Reintentar").size(12))
+                        .padding([6, 13])
+                        .style(subtle_pill_button_style(false))
+                        .on_press(EchoUiMessage::CheckForUpdates { manual: true }),
+                );
+            }
+            actions = actions.push(Space::with_width(Length::Fill)).push(
+                button(text("Cerrar").size(11))
+                    .padding([6, 10])
+                    .style(ghost_text_button_style)
+                    .on_press(EchoUiMessage::DismissUpdateBanner),
+            );
+
+            column![
+                row![
+                    Icon::Close.view(15.0, ACCENT_HARMONIC_AMBER),
+                    Space::with_width(8),
+                    text("No se pudo completar la actualización")
+                        .size(13)
+                        .color(TEXT_PRIMARY),
+                ]
+                .align_y(Alignment::Center),
+                text(error).size(11).color(TEXT_MUTED),
+                actions,
+            ]
+            .spacing(9)
+            .into()
+        }
+    };
+
+    let card = container(card_inner)
+        .padding(16)
+        .width(Length::Fixed(card_w))
+        .clip(true)
+        .style(modal_card_style);
+
+    Some(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(18)
+            .align_x(Alignment::End)
+            .align_y(Alignment::End)
+            .into(),
+    )
+}
+
+fn summarize_release_notes(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_start_matches(['#', '-', '*', '>']).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push_str(" • ");
+        }
+        cleaned.push_str(trimmed);
+        if cleaned.chars().count() >= max_chars {
+            break;
+        }
+    }
+    if cleaned.chars().count() > max_chars {
+        let mut cut: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    } else {
+        cleaned
+    }
 }

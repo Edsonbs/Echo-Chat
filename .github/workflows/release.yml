@@ -1,0 +1,53 @@
+name: Release Echo Chat (Windows)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Etiqueta de versión (ej: v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build echo-chat.exe (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary (echo-chat.exe)
+        run: cargo build --bin echo-chat --release
+
+      - name: Prepare release artifacts & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\echo-chat.exe dist\echo-chat.exe
+          $hash = (Get-FileHash dist\echo-chat.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  echo-chat.exe" | Out-File -FilePath dist\SHA256SUMS.txt -Encoding ascii -NoNewline
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Echo Chat ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/echo-chat.exe
+            dist/SHA256SUMS.txt

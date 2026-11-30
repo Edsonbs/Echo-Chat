@@ -1,6 +1,6 @@
 //! **Echo Server** — Ultra-lightweight, security-hardened Rust backend for Echo Chat.
 //!
-//! Designed specifically for constrained 2-core / 4 GB RAM Ubuntu Server MiniPCs behind NAT
+//! Designed for lightweight self-hosted Linux servers behind NAT
 //! with **ZERO open router ports** (binds `127.0.0.1:8080` behind Cloudflare Tunnel / Tailscale).
 //!
 //! Responsibilities:

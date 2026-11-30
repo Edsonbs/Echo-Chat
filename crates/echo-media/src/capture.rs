@@ -395,7 +395,7 @@ fn run_screen_share_worker(
                 }
 
                 // Decide if Echo UI actually needs a local preview frame right now.
-                // When Echo is unfocused (e.g. War Thunder in foreground), preview_mode == OFF -> ZERO readback!
+                // When Echo is unfocused (e.g. a fullscreen game in foreground), preview_mode == OFF -> ZERO readback!
                 let pmode = preview_mode.load(Ordering::Relaxed);
                 let preview_req = match pmode {
                     PREVIEW_MODE_TILE => {

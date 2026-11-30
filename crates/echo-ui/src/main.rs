@@ -21,8 +21,13 @@ fn main() -> iced::Result {
     info!(
         renderer = "wgpu (DirectX 12 / Vulkan / Metal)",
         theme = "Acoustic Resonance",
+        version = echo_ui::updater::CURRENT_VERSION,
         "Starting Echo native desktop client"
     );
+
+    // Clean up any `.old.exe` binary or interrupted `.part` staging files from prior updates
+    // asynchronously in the background without blocking startup.
+    echo_ui::updater::spawn_startup_cleanup();
 
     iced::application(EchoApp::title, EchoApp::update, EchoApp::view)
         .subscription(EchoApp::subscription)

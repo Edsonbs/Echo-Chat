@@ -1,7 +1,7 @@
 //! Direct Peer-to-Peer (P2P) UDP Media Transport with RFC 5389 STUN NAT traversal,
 //! UDP Hole Punching, and End-to-End Encryption (**X25519 ECDH + ChaCha20-Poly1305 AEAD**).
 //!
-//! Zero audio, webcam, or screen-share bytes EVER pass through the MiniPC server!
+//! Zero audio, webcam, or screen-share bytes EVER pass through the signaling server!
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};

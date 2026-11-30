@@ -7,6 +7,7 @@ use echo_net::protocol::{AuthResponse, MensajeDto, ParticipanteDto, UsuarioDto, 
 use echo_unfurl::UnfurledLinkCard;
 
 use crate::state::{AuthTab, CallFullscreenTarget};
+use crate::updater::UpdateReleaseInfo;
 
 /// Primary view mode inside the main two-island container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -637,4 +638,26 @@ pub enum EchoUiMessage {
         String,
         Result<(Vec<MensajeDto>, Vec<ParticipanteDto>), String>,
     ),
+
+    // ---------------- ATOMIC SELF-UPDATER (GITHUB RELEASES) ----------------
+    /// Queries GitHub Releases for a newer stable version (`manual == true` shows feedback when up to date or offline).
+    CheckForUpdates {
+        /// Whether initiated explicitly by the user from "Mi Perfil".
+        manual: bool,
+    },
+    /// Callback carrying the GitHub Releases check result.
+    UpdateCheckFinished {
+        /// Whether initiated explicitly by the user.
+        manual: bool,
+        /// `Ok(Some(release))` if a newer version is available, `Ok(None)` if up to date.
+        result: Result<Option<UpdateReleaseInfo>, String>,
+    },
+    /// Starts streaming download, SHA-256 + PE verification, atomic swap, and auto-relaunch.
+    StartAppUpdate,
+    /// Lightweight UI refresh tick active ONLY while an update download/install is in progress.
+    UpdateProgressTick,
+    /// Callback when download + atomic install finishes (`Ok(())` triggers clean exit after spawning new exe).
+    UpdateInstallFinished(Result<(), String>),
+    /// Dismisses the floating update prompt for the current session (remains accessible in "Mi Perfil").
+    DismissUpdateBanner,
 }

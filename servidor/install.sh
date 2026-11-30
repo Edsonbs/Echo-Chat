@@ -28,7 +28,7 @@ if ! command -v cargo >/dev/null 2>&1; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-echo "Compilando echo-server en modo release (optimizado para 2 núcleos / 4GB RAM)..."
+echo "Compilando echo-server en modo release..."
 cd /opt/echo-server
 cargo build --release
 
