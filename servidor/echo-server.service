@@ -1,0 +1,34 @@
+[Unit]
+Description=Echo Chat Rust Server (Ultra-Lightweight SQLite + WebSocket Signaling)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=echo
+Group=echo
+WorkingDirectory=/opt/echo-server
+EnvironmentFile=/opt/echo-server/.env
+ExecStart=/opt/echo-server/target/release/echo-server
+Restart=always
+RestartSec=3
+
+# Límites de recursos ideales para MiniPC de 2 núcleos / 4 GB RAM
+MemoryMax=512M
+CPUQuota=150%
+LimitNOFILE=65536
+
+# Endurecimiento de seguridad systemd (Sandboxing estricto en Ubuntu Server)
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/opt/echo-server/data
+
+[Install]
+WantedBy=multi-user.target

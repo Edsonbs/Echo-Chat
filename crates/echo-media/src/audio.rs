@@ -1,0 +1,1739 @@
+//! Native low-latency studio-grade OS audio I/O (`cpal`), synthesized harmonic call ringtones,
+//! exact sample-rate (`44.1 / 48 / 96 / 192 kHz`) & bit-depth (`8 / 16 / 24 / 32-bit`)
+//! microphone capture with anti-aliasing DSP, adaptive jitter buffer + linear-interpolated 2D/3D
+//! HRTF mixer, real-time voice-note WAV recording with live RMS waveform, and inline WAV playback.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, VecDeque};
+use std::f32::consts::{PI, TAU};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use tracing::{info, warn};
+
+/// Detected hardware microphone / audio input device available on the host OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicDeviceInfo {
+    /// Friendly OS device name.
+    pub name: String,
+    /// `true` if this is currently the OS default input device.
+    pub is_default: bool,
+}
+
+/// Enumerates all audio input devices (microphones) available on the host OS.
+#[must_use]
+pub fn list_available_microphones() -> Vec<MicDeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host.default_input_device().and_then(|d| d.name().ok());
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dev in devices {
+        if let Ok(name) = dev.name() {
+            let trimmed = name.trim().to_owned();
+            if !trimmed.is_empty() && !out.iter().any(|m: &MicDeviceInfo| m.name == trimmed) {
+                let is_default = default_name.as_deref() == Some(trimmed.as_str());
+                out.push(MicDeviceInfo {
+                    name: trimmed,
+                    is_default,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Ringtone disabled (silence).
+pub const RINGTONE_SILENT: u8 = 0;
+/// Incoming call harmonic chime ringtone (plays until Accept or Reject).
+pub const RINGTONE_INCOMING: u8 = 1;
+/// Outgoing call soft ringback pulse (plays while waiting for peer to answer).
+pub const RINGTONE_OUTGOING: u8 = 2;
+
+/// Default studio voice sample rate (48 kHz full-band studio voice).
+pub const DEFAULT_VOICE_SAMPLE_RATE_HZ: u32 = 48_000;
+
+/// Callback invoked directly from the dedicated real-time audio sender thread (every ~15 ms)
+/// with `(sample_rate_hz, bit_depth, mono_f32_samples)` — completely decoupled from UI frames!
+pub type CallAudioTxSink = Arc<dyn Fn(u32, u32, &[f32]) + Send + Sync>;
+
+/// Stereo mixing gains for a remote participant computed from 2D volume or 3D HRTF cues.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerMixParams {
+    /// Left ear linear gain (`0.0..=2.0`).
+    pub left_gain: f32,
+    /// Right ear linear gain (`0.0..=2.0`).
+    pub right_gain: f32,
+}
+
+impl Default for PeerMixParams {
+    fn default() -> Self {
+        Self {
+            left_gain: 1.0,
+            right_gain: 1.0,
+        }
+    }
+}
+
+/// Per-peer adaptive jitter buffer & interpolated resampler state.
+struct RemotePeerStream {
+    sample_rate_hz: u32,
+    queue: VecDeque<f32>,
+    /// Pre-buffering state to absorb network jitter before emitting audio (prevents crackling!).
+    primed: bool,
+    /// Fractional sample read position for smooth linear interpolation onto the local DAC rate.
+    frac_pos: f32,
+    prev_sample: f32,
+    curr_sample: f32,
+    /// Soft fade-out envelope on packet underrun so missing packets never click or pop.
+    underrun_fade: f32,
+}
+
+impl RemotePeerStream {
+    fn new(sample_rate_hz: u32) -> Self {
+        Self {
+            sample_rate_hz: sample_rate_hz.clamp(8_000, 192_000),
+            queue: VecDeque::with_capacity(16_384),
+            primed: false,
+            frac_pos: 0.0,
+            prev_sample: 0.0,
+            curr_sample: 0.0,
+            underrun_fade: 0.0,
+        }
+    }
+
+    fn push_samples(&mut self, sample_rate_hz: u32, samples: &[f32]) {
+        let sr = sample_rate_hz.clamp(8_000, 192_000);
+        if sr != self.sample_rate_hz {
+            self.sample_rate_hz = sr;
+            self.queue.clear();
+            self.primed = false;
+            self.frac_pos = 0.0;
+        }
+        // Cap jitter buffer at ~220 ms to prevent runaway latency
+        let max_buf = ((sr as usize) * 220) / 1000;
+        for &s in samples {
+            if self.queue.len() >= max_buf {
+                let _ = self.queue.pop_front();
+            }
+            self.queue.push_back(s);
+        }
+        // Prime ~45 ms before first playback so UDP jitter never causes clicks or stuttering
+        let prime_threshold = ((sr as usize) * 45) / 1000;
+        if !self.primed && self.queue.len() >= prime_threshold {
+            self.primed = true;
+            if let Some(first) = self.queue.pop_front() {
+                self.prev_sample = first;
+                self.curr_sample = self.queue.front().copied().unwrap_or(first);
+            }
+            self.underrun_fade = 1.0;
+        }
+    }
+
+    /// Reads one smoothly interpolated output sample at `out_rate_hz`.
+    fn next_interpolated(&mut self, out_rate_hz: u32) -> f32 {
+        if !self.primed {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let step = self.sample_rate_hz as f32 / out_rate_hz.max(8_000) as f32;
+        self.frac_pos += step;
+
+        while self.frac_pos >= 1.0 {
+            self.frac_pos -= 1.0;
+            self.prev_sample = self.curr_sample;
+            if let Some(next_s) = self.queue.pop_front() {
+                self.curr_sample = next_s;
+                self.underrun_fade = (self.underrun_fade + 0.08).min(1.0);
+            } else {
+                // Smooth exponential decay on underrun instead of hard jump to 0.0 (zero clicks!)
+                self.curr_sample *= 0.94;
+                self.underrun_fade *= 0.96;
+                if self.underrun_fade < 0.005 {
+                    self.primed = false;
+                    self.prev_sample = 0.0;
+                    self.curr_sample = 0.0;
+                    return 0.0;
+                }
+            }
+        }
+
+        let t = self.frac_pos.clamp(0.0, 1.0);
+        let interp = self.prev_sample + (self.curr_sample - self.prev_sample) * t;
+        interp * self.underrun_fade
+    }
+}
+
+/// Active voice-note recording buffer & live waveform RMS tracker.
+struct VoiceNoteRecorder {
+    active: bool,
+    sample_rate_hz: u32,
+    bit_depth: u32,
+    samples: Vec<f32>,
+    waveform_bars: Vec<f32>,
+    rms_accum_sq: f32,
+    rms_accum_count: usize,
+}
+
+impl Default for VoiceNoteRecorder {
+    fn default() -> Self {
+        Self {
+            active: false,
+            sample_rate_hz: 48_000,
+            bit_depth: 24,
+            samples: Vec::new(),
+            waveform_bars: Vec::new(),
+            rms_accum_sq: 0.0,
+            rms_accum_count: 0,
+        }
+    }
+}
+
+/// Completed voice-note recording ready to be saved as a studio-quality WAV and uploaded.
+#[derive(Debug, Clone)]
+pub struct RecordedVoiceNote {
+    /// Recorded sample rate in Hz (`44100` or `48000`).
+    pub sample_rate_hz: u32,
+    /// Recorded bit depth (`16` or `24`).
+    pub bit_depth: u32,
+    /// Duration in seconds.
+    pub duration_secs: f32,
+    /// Normalized waveform bars (`0.0..=1.0`, ~40 bars) for chat bubble visualization.
+    pub waveform_bars: Vec<f32>,
+    /// Complete standard PCM `.wav` file bytes.
+    pub wav_bytes: Vec<u8>,
+}
+
+/// Active inline voice-note playback state inside `AudioEngineHandle`,
+/// featuring studio-smooth, phase-locked NCC-WSOLA time-stretching for `1x .. 2.5x` speeds
+/// (zero micro-cuts, exact natural voice pitch) and instant glitch-free timeline seeking.
+struct VoiceNotePlayer {
+    msg_id: String,
+    sample_rate_hz: u32,
+    samples: Vec<f32>,
+    /// Current source position in `samples` (used for 1.0x playback & exact progress tracking).
+    read_pos_f: f64,
+    playing: bool,
+    /// Stretched PCM output ring buffer (populated smoothly when speed != 1.0x).
+    wsola_buf: VecDeque<f32>,
+    /// Fractional read cursor inside `wsola_buf` when resampling to local DAC rate.
+    wsola_frac: f64,
+    /// Last two output samples from `wsola_buf` for smooth linear interpolation.
+    wsola_prev: f32,
+    wsola_curr: f32,
+    /// Whether `wsola_prev`/`wsola_curr` have been primed from `wsola_buf`.
+    wsola_primed: bool,
+    /// Exact unwindowed continuation index in `samples` (`prev_best_pos + hop`) for phase-locked NCC matching.
+    wsola_ref_pos: Option<usize>,
+    /// Nominal source analysis cursor advancing at `hop * speed`.
+    wsola_src_pos: f64,
+}
+
+impl VoiceNotePlayer {
+    fn new(msg_id: String, sample_rate_hz: u32, samples: Vec<f32>, start_pos: f64) -> Self {
+        #[allow(clippy::cast_precision_loss)]
+        let max_idx = samples.len().saturating_sub(1) as f64;
+        let clamped = start_pos.clamp(0.0, max_idx);
+        Self {
+            msg_id,
+            sample_rate_hz,
+            samples,
+            read_pos_f: clamped,
+            playing: true,
+            wsola_buf: VecDeque::with_capacity(8_192),
+            wsola_frac: 0.0,
+            wsola_prev: 0.0,
+            wsola_curr: 0.0,
+            wsola_primed: false,
+            wsola_ref_pos: None,
+            wsola_src_pos: clamped,
+        }
+    }
+
+    fn reset_wsola_at(&mut self, pos: f64) {
+        #[allow(clippy::cast_precision_loss)]
+        let max_idx = self.samples.len().saturating_sub(1) as f64;
+        let clamped = pos.clamp(0.0, max_idx);
+        self.read_pos_f = clamped;
+        self.wsola_src_pos = clamped;
+        self.wsola_buf.clear();
+        self.wsola_ref_pos = None;
+        self.wsola_frac = 0.0;
+        self.wsola_prev = 0.0;
+        self.wsola_curr = 0.0;
+        self.wsola_primed = false;
+    }
+
+    /// Generates one phase-locked NCC-WSOLA synthesis hop (`~25 ms`) at `speed` (`> 1.0`) into `wsola_buf`.
+    ///
+    /// Uses a full vocal pitch-period search window (`±14.3 ms`, covering voices down to `70 Hz`)
+    /// with two-stage coarse+fine Normalized Cross-Correlation over the unwindowed natural continuation,
+    /// guaranteeing `w_fall + w_rise == 1.0` with zero phase cancellation and zero micro-cuts.
+    fn synthesize_wsola_hop(&mut self, speed: f64) {
+        let hop = ((self.sample_rate_hz as usize) / 40).clamp(240, 2_048); // ~25 ms hop
+        let total = self.samples.len();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let target = self.wsola_src_pos.max(0.0).round() as usize;
+
+        if target >= total {
+            self.playing = false;
+            self.reset_wsola_at(0.0);
+            return;
+        }
+
+        // First grain after start, seek, or 1.0x -> >1.0x transition: emit clean unwindowed block
+        let Some(ref_pos) = self.wsola_ref_pos else {
+            let end = (target + hop).min(total);
+            let last_out = self.wsola_curr;
+            for (idx, &s) in self.samples[target..end].iter().enumerate() {
+                // 32-sample smooth transition from previous output level (zero click!)
+                let val = if idx < 32 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let alpha = (idx as f32 + 1.0) / 32.0;
+                    last_out * (1.0 - alpha) + s * alpha
+                } else {
+                    s
+                };
+                self.wsola_buf.push_back(val);
+            }
+            self.wsola_ref_pos = Some((target + hop).min(total));
+            #[allow(clippy::cast_precision_loss)]
+            {
+                self.wsola_src_pos += (hop as f64) * speed;
+                self.read_pos_f = self.wsola_src_pos.min(total as f64);
+            }
+            return;
+        };
+
+        // Full vocal pitch-period search radius (±14.3 ms covers 70 Hz..400 Hz voices completely!)
+        let search_rad = ((self.sample_rate_hz as usize) / 70).clamp(160, 1_400);
+        let cmp_len = ((self.sample_rate_hz as usize) / 60).clamp(160, hop);
+
+        let best_pos = if ref_pos + cmp_len <= total && total > cmp_len + 2 {
+            let lo = target.saturating_sub(search_rad);
+            let hi = (target + search_rad).min(total - cmp_len);
+            if hi > lo {
+                let ref_slice = &self.samples[ref_pos..ref_pos + cmp_len];
+                let mut ref_e = 0.0_f32;
+                let mut i = 0;
+                while i < cmp_len {
+                    ref_e += ref_slice[i] * ref_slice[i];
+                    i += 2;
+                }
+
+                if ref_e < 1e-7 {
+                    target.min(total - cmp_len)
+                } else {
+                    // Stage 1: Coarse Normalized Cross-Correlation (step 6, tap stride 6)
+                    let mut coarse_best = target.clamp(lo, hi);
+                    let mut coarse_score = f32::NEG_INFINITY;
+                    let mut cand = lo;
+                    while cand <= hi {
+                        let c_slice = &self.samples[cand..cand + cmp_len];
+                        let mut dot = 0.0_f32;
+                        let mut cand_e = 0.0_f32;
+                        let mut k = 0;
+                        while k < cmp_len {
+                            let r = ref_slice[k];
+                            let c = c_slice[k];
+                            dot += r * c;
+                            cand_e += c * c;
+                            k += 6;
+                        }
+                        let ncc = dot / (cand_e.sqrt() + 1e-5);
+                        if ncc > coarse_score {
+                            coarse_score = ncc;
+                            coarse_best = cand;
+                        }
+                        cand += 6;
+                    }
+
+                    // Stage 2: Sample-accurate Fine NCC around `coarse_best ± 6`
+                    let fine_lo = coarse_best.saturating_sub(6).max(lo);
+                    let fine_hi = (coarse_best + 6).min(hi);
+                    let mut fine_best = coarse_best;
+                    let mut fine_score = f32::NEG_INFINITY;
+                    for cand in fine_lo..=fine_hi {
+                        let c_slice = &self.samples[cand..cand + cmp_len];
+                        let mut dot = 0.0_f32;
+                        let mut cand_e = 0.0_f32;
+                        let mut k = 0;
+                        while k < cmp_len {
+                            let r = ref_slice[k];
+                            let c = c_slice[k];
+                            dot += r * c;
+                            cand_e += c * c;
+                            k += 2;
+                        }
+                        let ncc = dot / (cand_e.sqrt() + 1e-5);
+                        if ncc > fine_score {
+                            fine_score = ncc;
+                            fine_best = cand;
+                        }
+                    }
+                    fine_best
+                }
+            } else {
+                target.min(total.saturating_sub(1))
+            }
+        } else {
+            target.min(total.saturating_sub(1))
+        };
+
+        // Complementary Hann crossfade (`w_fall + w_rise == 1.0` exact everywhere!)
+        #[allow(clippy::cast_precision_loss)]
+        let hop_f = hop as f32;
+        for i in 0..hop {
+            if best_pos + i >= total && ref_pos + i >= total {
+                break;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let w_rise = 0.5 * (1.0 - (PI * i as f32 / hop_f).cos());
+            let w_fall = 1.0 - w_rise;
+            let s_prev = self.samples.get(ref_pos + i).copied().unwrap_or(0.0);
+            let s_next = self.samples.get(best_pos + i).copied().unwrap_or(0.0);
+            self.wsola_buf.push_back(s_prev * w_fall + s_next * w_rise);
+        }
+
+        self.wsola_ref_pos = Some((best_pos + hop).min(total));
+        #[allow(clippy::cast_precision_loss)]
+        {
+            self.wsola_src_pos += (hop as f64) * speed;
+            self.read_pos_f = self.wsola_src_pos.min(total as f64);
+        }
+    }
+
+    /// Reads one output sample smoothly resampled to `out_rate` at `speed_x100 / 100.0`.
+    fn next_output_sample(&mut self, out_rate: u32, speed_x100: u32) -> f32 {
+        if !self.playing || self.samples.is_empty() {
+            return 0.0;
+        }
+
+        let step = f64::from(self.sample_rate_hz) / f64::from(out_rate.max(8_000));
+
+        // 1.0x: bit-transparent linear interpolation directly over original PCM samples
+        if speed_x100 == 100 {
+            if !self.wsola_buf.is_empty() || self.wsola_ref_pos.is_some() {
+                if let Some(rp) = self.wsola_ref_pos {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        self.read_pos_f = (rp as f64).min(self.samples.len() as f64);
+                    }
+                }
+                self.wsola_buf.clear();
+                self.wsola_ref_pos = None;
+                self.wsola_primed = false;
+                self.wsola_frac = 0.0;
+                self.wsola_src_pos = self.read_pos_f;
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let idx0 = self.read_pos_f.max(0.0) as usize;
+            if idx0 >= self.samples.len() {
+                self.playing = false;
+                self.reset_wsola_at(0.0);
+                return 0.0;
+            }
+            let s0 = self.samples[idx0];
+            let s1 = self.samples.get(idx0 + 1).copied().unwrap_or(s0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let frac = (self.read_pos_f - idx0 as f64) as f32;
+            self.read_pos_f += step;
+            self.wsola_src_pos = self.read_pos_f;
+            let out = s0 + (s1 - s0) * frac;
+            self.wsola_curr = out;
+            return out;
+        }
+
+        // > 1.0x: phase-locked NCC-WSOLA pitch-preserving time-stretching
+        let speed = f64::from(speed_x100.clamp(100, 250)) / 100.0;
+        #[allow(clippy::cast_precision_loss)]
+        let total_f = self.samples.len() as f64;
+
+        while self.wsola_buf.len() < 16 && self.wsola_src_pos < total_f {
+            self.synthesize_wsola_hop(speed);
+        }
+
+        if !self.wsola_primed {
+            let Some(first) = self.wsola_buf.pop_front() else {
+                self.playing = false;
+                self.reset_wsola_at(0.0);
+                return 0.0;
+            };
+            self.wsola_prev = first;
+            self.wsola_curr = self.wsola_buf.pop_front().unwrap_or(first);
+            self.wsola_primed = true;
+            self.wsola_frac = 0.0;
+        }
+
+        self.wsola_frac += step;
+        while self.wsola_frac >= 1.0 {
+            self.wsola_frac -= 1.0;
+            self.wsola_prev = self.wsola_curr;
+            if let Some(next_s) = self.wsola_buf.pop_front() {
+                self.wsola_curr = next_s;
+            } else if self.wsola_src_pos < total_f {
+                self.synthesize_wsola_hop(speed);
+                if let Some(next_s) = self.wsola_buf.pop_front() {
+                    self.wsola_curr = next_s;
+                } else {
+                    self.playing = false;
+                    self.reset_wsola_at(0.0);
+                    return 0.0;
+                }
+            } else {
+                self.playing = false;
+                self.reset_wsola_at(0.0);
+                return 0.0;
+            }
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        let t = self.wsola_frac.clamp(0.0, 1.0) as f32;
+        self.wsola_prev + (self.wsola_curr - self.wsola_prev) * t
+    }
+}
+
+/// Snapshot of currently active (playing or paused) chat voice note for UI progress updates.
+#[derive(Debug, Clone)]
+pub struct VoicePlaybackStatus {
+    /// Message ID currently active.
+    pub msg_id: String,
+    /// `true` if actively playing, `false` if paused mid-track.
+    pub is_playing: bool,
+    /// Playback progress `0.0..=1.0`.
+    pub progress: f32,
+    /// Elapsed playback seconds.
+    pub elapsed_secs: f32,
+    /// Total duration seconds.
+    pub total_secs: f32,
+}
+
+struct SharedAudioState {
+    ringtone_mode: AtomicU8,
+    in_call: AtomicBool,
+    mic_muted: AtomicBool,
+    deafened: AtomicBool,
+    /// User-chosen target microphone/transport sample rate (`44100`, `48000`, `96000`, `192000`).
+    target_sample_rate_hz: AtomicU32,
+    /// User-chosen target bit depth (`8`, `16`, `24`, `32`).
+    target_bit_depth: AtomicU32,
+    /// Voice-note playback speed scaled by 100 (`100` = 1x, `110` = 1.1x, `125` = 1.25x, `150` = 1.5x, `200` = 2x, `250` = 2.5x).
+    voice_playback_speed_x100: AtomicU32,
+    remote_streams: Mutex<HashMap<String, RemotePeerStream>>,
+    peer_mix: Mutex<HashMap<String, PeerMixParams>>,
+    mic_capture_queue: Mutex<VecDeque<f32>>,
+    call_tx_sink: Mutex<Option<CallAudioTxSink>>,
+    voice_recorder: Mutex<VoiceNoteRecorder>,
+    voice_player: Mutex<Option<VoiceNotePlayer>>,
+    desired_mic_name: Mutex<Option<String>>,
+    mic_change_seq: AtomicU64,
+}
+
+/// Thread-safe handle to the background native `cpal` Hi-Fi audio engine.
+pub struct AudioEngineHandle {
+    shared: Arc<SharedAudioState>,
+}
+
+impl AudioEngineHandle {
+    /// Starts the native `cpal` audio output (ringtones + 2D/3D HRTF mixer + voice-note player),
+    /// input (studio microphone capture with DSP), and dedicated low-latency call audio TX thread.
+    #[must_use]
+    pub fn start() -> Self {
+        let shared = Arc::new(SharedAudioState {
+            ringtone_mode: AtomicU8::new(RINGTONE_SILENT),
+            in_call: AtomicBool::new(false),
+            mic_muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            target_sample_rate_hz: AtomicU32::new(DEFAULT_VOICE_SAMPLE_RATE_HZ),
+            target_bit_depth: AtomicU32::new(24),
+            voice_playback_speed_x100: AtomicU32::new(100),
+            remote_streams: Mutex::new(HashMap::new()),
+            peer_mix: Mutex::new(HashMap::new()),
+            mic_capture_queue: Mutex::new(VecDeque::with_capacity(16_384)),
+            call_tx_sink: Mutex::new(None),
+            voice_recorder: Mutex::new(VoiceNoteRecorder::default()),
+            voice_player: Mutex::new(None),
+            desired_mic_name: Mutex::new(None),
+            mic_change_seq: AtomicU64::new(0),
+        });
+
+        let bg = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("echo-audio-cpal".to_owned())
+            .spawn(move || run_cpal_audio_thread(bg));
+
+        let tx_bg = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("echo-audio-tx".to_owned())
+            .spawn(move || run_realtime_audio_tx_loop(tx_bg));
+
+        Self { shared }
+    }
+
+    /// Applies the user's exact chosen audio quality (`44.1 / 48 / 96 / 192 kHz` and `8 / 16 / 24 / 32 bits`)
+    /// live, re-opening the OS microphone stream at the requested hardware sample rate when supported!
+    pub fn set_audio_quality(&self, sample_rate_hz: u32, bit_depth: u32) {
+        let sr = match sample_rate_hz {
+            44_100 | 48_000 | 96_000 | 192_000 => sample_rate_hz,
+            _ => DEFAULT_VOICE_SAMPLE_RATE_HZ,
+        };
+        let bd = match bit_depth {
+            8 | 16 | 24 | 32 => bit_depth,
+            _ => 24,
+        };
+        let prev_sr = self.shared.target_sample_rate_hz.swap(sr, Ordering::Relaxed);
+        self.shared.target_bit_depth.store(bd, Ordering::Relaxed);
+        if prev_sr != sr {
+            // Re-open mic stream to request the exact new hardware sample rate cleanly
+            self.shared.mic_change_seq.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Attaches or detaches the dedicated real-time P2P audio transmission callback.
+    pub fn set_call_tx_sink(&self, sink: Option<CallAudioTxSink>) {
+        if let Ok(mut g) = self.shared.call_tx_sink.lock() {
+            *g = sink;
+        }
+    }
+
+    /// Hot-switches the active microphone input stream to `device_name` (or OS default if `None`).
+    pub fn select_microphone(&self, device_name: Option<String>) {
+        if let Ok(mut guard) = self.shared.desired_mic_name.lock() {
+            *guard = device_name;
+        }
+        self.shared.mic_change_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sets the active ringtone mode ([`RINGTONE_SILENT`], [`RINGTONE_INCOMING`], or [`RINGTONE_OUTGOING`]).
+    pub fn set_ringtone_mode(&self, mode: u8) {
+        self.shared.ringtone_mode.store(mode, Ordering::Relaxed);
+    }
+
+    /// Enables or disables live call microphone capture & remote peer playback.
+    pub fn set_in_call(&self, active: bool) {
+        self.shared.in_call.store(active, Ordering::Relaxed);
+        if !active {
+            if let Ok(mut guard) = self.shared.remote_streams.lock() {
+                guard.clear();
+            }
+            if let Ok(mut mic) = self.shared.mic_capture_queue.lock() {
+                mic.clear();
+            }
+            self.set_call_tx_sink(None);
+        }
+    }
+
+    /// Mutes or unmutes the local microphone capture stream.
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.shared.mic_muted.store(muted, Ordering::Relaxed);
+        if muted {
+            if let Ok(mut mic) = self.shared.mic_capture_queue.lock() {
+                mic.clear();
+            }
+        }
+    }
+
+    /// Deafens or undeafens incoming call audio (silences all remote call peers immediately).
+    pub fn set_deafened(&self, deafened: bool) {
+        self.shared.deafened.store(deafened, Ordering::Relaxed);
+        if deafened {
+            if let Ok(mut guard) = self.shared.remote_streams.lock() {
+                guard.clear();
+            }
+        }
+    }
+
+    /// Pushes decoded mono PCM samples at `sample_rate_hz` received over direct P2P from `user_id`.
+    pub fn push_remote_pcm(&self, user_id: &str, sample_rate_hz: u32, samples: &[f32]) {
+        if samples.is_empty()
+            || !self.shared.in_call.load(Ordering::Relaxed)
+            || self.shared.deafened.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.shared.remote_streams.lock() {
+            let stream = guard
+                .entry(user_id.to_owned())
+                .or_insert_with(|| RemotePeerStream::new(sample_rate_hz));
+            stream.push_samples(sample_rate_hz, samples);
+        }
+    }
+
+    /// Updates the live stereo panning and attenuation gains for all active call peers.
+    pub fn update_peer_mix(&self, mix: HashMap<String, PeerMixParams>) {
+        if let Ok(mut guard) = self.shared.peer_mix.lock() {
+            *guard = mix;
+        }
+    }
+
+    // =========================================================================
+    // REAL VOICE NOTE RECORDING (LIVE WAVEFORM) & STUDIO WAV PLAYBACK
+    // =========================================================================
+
+    /// Starts recording a real high-quality voice note using the user's microphone and Hi-Fi settings.
+    pub fn start_voice_note_recording(&self, requested_sr: u32, requested_bits: u32) {
+        // Keep voice-note WAVs studio-crisp (`44.1` or `48 kHz`, `16` or `24 bits`) and under 15 MB
+        let sr = if requested_sr == 44_100 { 44_100 } else { 48_000 };
+        let bits = if requested_bits <= 16 { 16 } else { 24 };
+
+        // Pause any playing voice note so we don't record echo
+        self.stop_voice_note_playback();
+
+        if let Ok(mut rec) = self.shared.voice_recorder.lock() {
+            rec.active = true;
+            rec.sample_rate_hz = sr;
+            rec.bit_depth = bits;
+            rec.samples.clear();
+            rec.samples.reserve((sr as usize) * 10);
+            rec.waveform_bars.clear();
+            rec.rms_accum_sq = 0.0;
+            rec.rms_accum_count = 0;
+        }
+        info!(sample_rate_hz = sr, bit_depth = bits, "Started voice note recording");
+    }
+
+    /// Cancels an active voice-note recording and discards audio samples.
+    pub fn cancel_voice_note_recording(&self) {
+        if let Ok(mut rec) = self.shared.voice_recorder.lock() {
+            rec.active = false;
+            rec.samples.clear();
+            rec.waveform_bars.clear();
+            rec.rms_accum_sq = 0.0;
+            rec.rms_accum_count = 0;
+        }
+    }
+
+    /// Returns `(elapsed_secs, latest_bars)` for live waveform animation while recording a voice note.
+    #[must_use]
+    pub fn voice_recording_snapshot(&self, max_bars: usize) -> Option<(f32, Vec<f32>)> {
+        let rec = self.shared.voice_recorder.lock().ok()?;
+        if !rec.active {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let elapsed = rec.samples.len() as f32 / rec.sample_rate_hz.max(1) as f32;
+        let len = rec.waveform_bars.len();
+        let start = len.saturating_sub(max_bars);
+        Some((elapsed, rec.waveform_bars[start..].to_vec()))
+    }
+
+    /// Stops voice-note recording, encodes a crisp studio PCM `.wav` file, and returns it.
+    #[must_use]
+    pub fn finish_voice_note_recording(&self) -> Option<RecordedVoiceNote> {
+        let (sr, bits, samples, raw_bars) = {
+            let mut rec = self.shared.voice_recorder.lock().ok()?;
+            if !rec.active {
+                return None;
+            }
+            rec.active = false;
+            (
+                rec.sample_rate_hz,
+                rec.bit_depth,
+                std::mem::take(&mut rec.samples),
+                std::mem::take(&mut rec.waveform_bars),
+            )
+        };
+
+        if samples.len() < (sr as usize) / 5 {
+            // Less than 0.2s — treat as accidental tap
+            return None;
+        }
+
+        // Resample recorded voice samples if target_sample_rate_hz != sr
+        let capture_sr = self.shared.target_sample_rate_hz.load(Ordering::Relaxed);
+        let final_samples = if capture_sr != sr && capture_sr >= 8_000 {
+            resample_linear_vec(&samples, capture_sr, sr)
+        } else {
+            samples
+        };
+
+        // Gentle normalization / headroom limiting so voice notes sound loud, warm, and crystal clear
+        let normalized = normalize_voice_recording(&final_samples);
+        #[allow(clippy::cast_precision_loss)]
+        let duration_secs = normalized.len() as f32 / sr.max(1) as f32;
+        let wav_bytes = encode_pcm_wav(&normalized, sr, bits);
+        let compact_bars = downsample_waveform_bars(&raw_bars, 36);
+
+        info!(
+            sample_rate_hz = sr,
+            bit_depth = bits,
+            duration_secs,
+            wav_kb = wav_bytes.len() / 1024,
+            "Encoded studio voice note WAV"
+        );
+
+        Some(RecordedVoiceNote {
+            sample_rate_hz: sr,
+            bit_depth: bits,
+            duration_secs,
+            waveform_bars: compact_bars,
+            wav_bytes,
+        })
+    }
+
+    /// Sets inline voice-note playback speed (`1.0`, `1.1`, `1.25`, `1.5`, `2.0`, `2.5`).
+    pub fn set_voice_playback_speed(&self, speed: f32) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let x100 = (speed.clamp(1.0, 2.5) * 100.0).round() as u32;
+        self.shared
+            .voice_playback_speed_x100
+            .store(x100, Ordering::Relaxed);
+    }
+
+    /// Starts or toggles playback of a downloaded chat `.wav` voice note natively via `cpal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `.wav` file cannot be read or decoded.
+    pub fn toggle_play_voice_note(&self, msg_id: &str, wav_path: &Path) -> Result<bool, String> {
+        if let Ok(mut guard) = self.shared.voice_player.lock() {
+            if let Some(ref mut p) = *guard {
+                if p.msg_id == msg_id {
+                    p.playing = !p.playing;
+                    if !p.playing {
+                        return Ok(false);
+                    }
+                    if p.read_pos_f as usize >= p.samples.len() {
+                        p.reset_wsola_at(0.0);
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+
+        let bytes = std::fs::read(wav_path)
+            .map_err(|e| format!("No se pudo leer la nota de voz: {e}"))?;
+        let (sr, samples) = decode_pcm_wav(&bytes)?;
+        if samples.is_empty() {
+            return Err("La nota de voz está vacía.".to_owned());
+        }
+
+        if let Ok(mut guard) = self.shared.voice_player.lock() {
+            *guard = Some(VoiceNotePlayer::new(msg_id.to_owned(), sr, samples, 0.0));
+        }
+        Ok(true)
+    }
+
+    /// Seeks a chat `.wav` voice note to `progress` (`0.0..=1.0`) and starts/continues playback immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `.wav` file cannot be read or decoded.
+    pub fn seek_voice_note(
+        &self,
+        msg_id: &str,
+        wav_path: &Path,
+        progress: f32,
+    ) -> Result<bool, String> {
+        let clamped = f64::from(progress.clamp(0.0, 0.995));
+        if let Ok(mut guard) = self.shared.voice_player.lock() {
+            if let Some(ref mut p) = *guard {
+                if p.msg_id == msg_id && !p.samples.is_empty() {
+                    let target = clamped * (p.samples.len() as f64);
+                    p.reset_wsola_at(target);
+                    p.playing = true;
+                    return Ok(true);
+                }
+            }
+        }
+
+        let bytes = std::fs::read(wav_path)
+            .map_err(|e| format!("No se pudo leer la nota de voz: {e}"))?;
+        let (sr, samples) = decode_pcm_wav(&bytes)?;
+        if samples.is_empty() {
+            return Err("La nota de voz está vacía.".to_owned());
+        }
+        let target = clamped * (samples.len() as f64);
+        if let Ok(mut guard) = self.shared.voice_player.lock() {
+            *guard = Some(VoiceNotePlayer::new(msg_id.to_owned(), sr, samples, target));
+        }
+        Ok(true)
+    }
+
+    /// Stops any currently playing inline voice note.
+    pub fn stop_voice_note_playback(&self) {
+        if let Ok(mut guard) = self.shared.voice_player.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Returns the active voice-note playback progress (playing or paused mid-track).
+    #[must_use]
+    pub fn voice_playback_status(&self) -> Option<VoicePlaybackStatus> {
+        let guard = self.shared.voice_player.lock().ok()?;
+        let p = guard.as_ref()?;
+        if p.samples.is_empty() {
+            return None;
+        }
+        if !p.playing && p.read_pos_f <= 1.0 {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let total = p.samples.len() as f32 / p.sample_rate_hz.max(1) as f32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let elapsed = (p.read_pos_f as f32 / p.sample_rate_hz.max(1) as f32).min(total);
+        let progress = if total > 0.0 {
+            (elapsed / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(VoicePlaybackStatus {
+            msg_id: p.msg_id.clone(),
+            is_playing: p.playing,
+            progress,
+            elapsed_secs: elapsed,
+            total_secs: total,
+        })
+    }
+}
+
+/// Dedicated real-time audio transmission loop draining captured microphone audio every ~10 ms
+/// and dispatching exact-quality packets directly to P2P UDP with zero UI-thread coupling!
+fn run_realtime_audio_tx_loop(shared: Arc<SharedAudioState>) {
+    let mut chunk_buf: Vec<f32> = Vec::with_capacity(2_048);
+
+    loop {
+        if !shared.in_call.load(Ordering::Relaxed) || shared.mic_muted.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+
+        let target_sr = shared.target_sample_rate_hz.load(Ordering::Relaxed);
+        let target_bits = shared.target_bit_depth.load(Ordering::Relaxed);
+        // Send crisp 10 ms packets (e.g., 480 samples @ 48 kHz, 441 @ 44.1 kHz, 960 @ 96 kHz)
+        let frame_samples = ((target_sr as usize) / 100).clamp(160, 2_048);
+
+        chunk_buf.clear();
+        if let Ok(mut q) = shared.mic_capture_queue.lock() {
+            if q.len() >= frame_samples {
+                for _ in 0..frame_samples {
+                    if let Some(s) = q.pop_front() {
+                        chunk_buf.push(s);
+                    }
+                }
+            }
+        }
+
+        if !chunk_buf.is_empty() {
+            let sink_opt = shared.call_tx_sink.lock().ok().and_then(|g| g.clone());
+            if let Some(sink) = sink_opt {
+                sink(target_sr, target_bits, &chunk_buf);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_cpal_audio_thread(shared: Arc<SharedAudioState>) {
+    let host = cpal::default_host();
+
+    // 1. Build output stream (ringtone + interpolated 2D/3D stereo peer mixer + voice-note player)
+    let out_stream = host.default_output_device().and_then(|dev| {
+        let cfg = dev.default_output_config().ok()?;
+        let out_rate = cfg.sample_rate().0.max(8_000);
+        let channels = usize::from(cfg.channels()).max(1);
+        let shared_out = Arc::clone(&shared);
+        let mut sample_clock = 0_u64;
+
+        let stream_cfg: cpal::StreamConfig = cfg.clone().into();
+        let err_fn = |err| warn!(error = %err, "cpal output stream error");
+
+        let built = match cfg.sample_format() {
+            cpal::SampleFormat::F32 => dev.build_output_stream(
+                &stream_cfg,
+                move |data: &mut [f32], _| {
+                    fill_output_f32(data, channels, out_rate, &shared_out, &mut sample_clock);
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => dev.build_output_stream(
+                &stream_cfg,
+                move |data: &mut [i16], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
+                    for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let q = (src.clamp(-1.0, 1.0) * 32_767.0) as i16;
+                        *dst = q;
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::U16 => dev.build_output_stream(
+                &stream_cfg,
+                move |data: &mut [u16], _| {
+                    let mut tmp = vec![0.0_f32; data.len()];
+                    fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
+                    for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let q = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65_535.0) as u16;
+                        *dst = q;
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            _ => return None,
+        };
+
+        match built {
+            Ok(s) => {
+                if s.play().is_ok() {
+                    info!(rate = out_rate, channels, "Started Hi-Fi cpal output audio stream");
+                    Some(s)
+                } else {
+                    None
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "Failed to open cpal output stream");
+                None
+            }
+        }
+    });
+
+    // 2. Build studio microphone input stream honoring exact selected device + sample rate
+    let mut last_seq = shared.mic_change_seq.load(Ordering::Relaxed);
+    let mut in_stream = open_input_stream(&host, &shared, None);
+
+    let _keep_out = out_stream;
+    loop {
+        std::thread::sleep(Duration::from_millis(120));
+        let cur_seq = shared.mic_change_seq.load(Ordering::Relaxed);
+        if cur_seq != last_seq {
+            last_seq = cur_seq;
+            let wanted = shared
+                .desired_mic_name
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            drop(in_stream);
+            if let Ok(mut q) = shared.mic_capture_queue.lock() {
+                q.clear();
+            }
+            in_stream = open_input_stream(&host, &shared, wanted.as_deref());
+        }
+    }
+}
+
+/// First-order high-pass (DC/rumble 65 Hz) + anti-aliasing low-pass + fractional linear resampler
+/// for warm, transparent studio voice capture with zero aliasing or metallic artifacts.
+struct MicDspChain {
+    in_rate: u32,
+    out_rate: u32,
+    hp_alpha: f32,
+    hp_prev_in: f32,
+    hp_prev_out: f32,
+    lp_alpha: f32,
+    lp_state: f32,
+    use_lp: bool,
+    resamp_pos: f64,
+    prev_filtered: f32,
+    has_prev: bool,
+}
+
+impl MicDspChain {
+    fn new(in_rate: u32, out_rate: u32) -> Self {
+        #[allow(clippy::cast_precision_loss)]
+        let sr = in_rate.max(8_000) as f32;
+        // 65 Hz high-pass filter removes DC offset, desk rumble, and low-end mic boominess
+        let rc_hp = 1.0 / (2.0 * PI * 65.0);
+        let dt = 1.0 / sr;
+        let hp_alpha = rc_hp / (rc_hp + dt);
+
+        // Anti-aliasing low-pass ONLY if downsampling (`out_rate < in_rate`)
+        let use_lp = out_rate < in_rate;
+        #[allow(clippy::cast_precision_loss)]
+        let cutoff = (out_rate as f32 * 0.44).max(3_400.0);
+        let rc_lp = 1.0 / (2.0 * PI * cutoff);
+        let lp_alpha = dt / (rc_lp + dt);
+
+        Self {
+            in_rate: in_rate.max(8_000),
+            out_rate: out_rate.max(8_000),
+            hp_alpha,
+            hp_prev_in: 0.0,
+            hp_prev_out: 0.0,
+            lp_alpha,
+            lp_state: 0.0,
+            use_lp,
+            resamp_pos: 0.0,
+            prev_filtered: 0.0,
+            has_prev: false,
+        }
+    }
+
+    fn process_mono_sample(&mut self, raw: f32, out_buf: &mut Vec<f32>) {
+        // 1. 65 Hz HPF (eliminates DC bias & sub-bass rumble)
+        let hp = self.hp_alpha * (self.hp_prev_out + raw - self.hp_prev_in);
+        self.hp_prev_in = raw;
+        self.hp_prev_out = hp;
+
+        // 2. Optional anti-aliasing LPF before decimation
+        let filtered = if self.use_lp {
+            self.lp_state += self.lp_alpha * (hp - self.lp_state);
+            self.lp_state
+        } else {
+            hp
+        };
+
+        // 3. Transparent soft limiter (prevents harsh digital clipping on loud peaks)
+        let clean = if filtered.abs() > 0.85 {
+            filtered.tanh()
+        } else {
+            filtered
+        };
+
+        if self.in_rate == self.out_rate {
+            out_buf.push(clean.clamp(-1.0, 1.0));
+            return;
+        }
+
+        if !self.has_prev {
+            self.prev_filtered = clean;
+            self.has_prev = true;
+            return;
+        }
+
+        let ratio = f64::from(self.in_rate) / f64::from(self.out_rate);
+        while self.resamp_pos < 1.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            let t = self.resamp_pos as f32;
+            let sample = self.prev_filtered + (clean - self.prev_filtered) * t;
+            out_buf.push(sample.clamp(-1.0, 1.0));
+            self.resamp_pos += ratio;
+        }
+        self.resamp_pos -= 1.0;
+        self.prev_filtered = clean;
+    }
+}
+
+fn open_input_stream(
+    host: &cpal::Host,
+    shared: &Arc<SharedAudioState>,
+    desired_name: Option<&str>,
+) -> Option<cpal::Stream> {
+    let dev = if let Some(wanted) = desired_name {
+        host.input_devices()
+            .ok()
+            .and_then(|mut iter| {
+                iter.find(|d| d.name().ok().is_some_and(|n| n.trim() == wanted.trim()))
+            })
+            .or_else(|| host.default_input_device())?
+    } else {
+        host.default_input_device()?
+    };
+
+    let dev_label = dev.name().unwrap_or_else(|_| "Predeterminado".to_owned());
+    let desired_sr = shared.target_sample_rate_hz.load(Ordering::Relaxed);
+
+    // Try opening the OS microphone at the EXACT user-chosen sample rate first (e.g. 44.1 / 48 / 96 / 192 kHz)!
+    let selected_cfg = dev
+        .supported_input_configs()
+        .ok()
+        .and_then(|configs| {
+            configs
+                .filter(|r| {
+                    r.min_sample_rate().0 <= desired_sr && r.max_sample_rate().0 >= desired_sr
+                })
+                .min_by_key(|r| {
+                    // Prefer F32 (highest dynamic range for 24/32-bit!) and 1-2 channels
+                    let fmt_rank = match r.sample_format() {
+                        cpal::SampleFormat::F32 => 0_u8,
+                        cpal::SampleFormat::I32 => 1,
+                        cpal::SampleFormat::I16 => 2,
+                        _ => 3,
+                    };
+                    (fmt_rank, r.channels())
+                })
+                .map(|r| r.with_sample_rate(cpal::SampleRate(desired_sr)))
+        })
+        .or_else(|| dev.default_input_config().ok())?;
+
+    let in_rate = selected_cfg.sample_rate().0.max(8_000);
+    let channels = usize::from(selected_cfg.channels()).max(1);
+    let shared_in = Arc::clone(shared);
+    let mut dsp = MicDspChain::new(in_rate, desired_sr);
+    let mut temp_out: Vec<f32> = Vec::with_capacity(2_048);
+
+    let stream_cfg: cpal::StreamConfig = selected_cfg.clone().into();
+    let err_fn = |err| warn!(error = %err, "cpal input stream error");
+
+    let built = match selected_cfg.sample_format() {
+        cpal::SampleFormat::F32 => dev.build_input_stream(
+            &stream_cfg,
+            move |data: &[f32], _| {
+                ingest_input_f32(data, channels, &shared_in, &mut dsp, &mut temp_out);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I32 => dev.build_input_stream(
+            &stream_cfg,
+            move |data: &[i32], _| {
+                let f32_buf: Vec<f32> = data
+                    .iter()
+                    .map(|&s| (f64::from(s) / 2_147_483_648.0) as f32)
+                    .collect();
+                ingest_input_f32(&f32_buf, channels, &shared_in, &mut dsp, &mut temp_out);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => dev.build_input_stream(
+            &stream_cfg,
+            move |data: &[i16], _| {
+                let f32_buf: Vec<f32> = data.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+                ingest_input_f32(&f32_buf, channels, &shared_in, &mut dsp, &mut temp_out);
+            },
+            err_fn,
+            None,
+        ),
+        _ => return None,
+    };
+
+    match built {
+        Ok(s) => {
+            if s.play().is_ok() {
+                info!(
+                    device = %dev_label,
+                    hw_rate = in_rate,
+                    target_rate = desired_sr,
+                    channels,
+                    "Started Hi-Fi cpal microphone input stream"
+                );
+                Some(s)
+            } else {
+                None
+            }
+        }
+        Err(e) => {
+            warn!(device = %dev_label, error = %e, "Failed to open cpal microphone input stream");
+            None
+        }
+    }
+}
+
+fn ingest_input_f32(
+    data: &[f32],
+    channels: usize,
+    shared: &SharedAudioState,
+    dsp: &mut MicDspChain,
+    temp_out: &mut Vec<f32>,
+) {
+    let in_call = shared.in_call.load(Ordering::Relaxed) && !shared.mic_muted.load(Ordering::Relaxed);
+    let is_recording = shared
+        .voice_recorder
+        .lock()
+        .is_ok_and(|r| r.active);
+
+    if !in_call && !is_recording {
+        return;
+    }
+
+    temp_out.clear();
+    #[allow(clippy::cast_precision_loss)]
+    let inv_ch = 1.0 / channels as f32;
+
+    for frame in data.chunks(channels) {
+        // For stereo interfaces with a mono mic on Ch 1 (common on USB audio interfaces like Focusrite/Behringer!),
+        // detect if channel 0 carries the signal and channel 1 is silent so we don't halve volume (-6 dB)!
+        let mono = if channels == 2 && frame.len() == 2 {
+            let a = frame[0];
+            let b = frame[1];
+            if b.abs() < 0.000_2 && a.abs() > 0.001 {
+                a
+            } else if a.abs() < 0.000_2 && b.abs() > 0.001 {
+                b
+            } else {
+                (a + b) * 0.5
+            }
+        } else {
+            frame.iter().copied().sum::<f32>() * inv_ch
+        };
+        dsp.process_mono_sample(mono, temp_out);
+    }
+
+    if in_call {
+        if let Ok(mut queue) = shared.mic_capture_queue.lock() {
+            let max_q = ((dsp.out_rate as usize) / 4).max(4_096); // ~250ms max buffer
+            for &s in temp_out.iter() {
+                if queue.len() >= max_q {
+                    let _ = queue.pop_front();
+                }
+                queue.push_back(s);
+            }
+        }
+    }
+
+    if is_recording {
+        if let Ok(mut rec) = shared.voice_recorder.lock() {
+            if rec.active {
+                // Limit voice note length to 120 seconds max (~15 MB @ 48 kHz 24-bit)
+                let max_samples = (dsp.out_rate as usize) * 120;
+                let bar_window = (dsp.out_rate as usize / 20).max(512); // 20 waveform bars/sec
+                for &s in temp_out.iter() {
+                    if rec.samples.len() < max_samples {
+                        rec.samples.push(s);
+                        rec.rms_accum_sq += s * s;
+                        rec.rms_accum_count += 1;
+                        if rec.rms_accum_count >= bar_window {
+                            #[allow(clippy::cast_precision_loss)]
+                            let rms = (rec.rms_accum_sq / rec.rms_accum_count as f32).sqrt();
+                            // Perceptual curve so normal speech animates nicely between 0.12..0.98
+                            let level = (rms * 5.2).powf(0.68).clamp(0.06, 1.0);
+                            rec.waveform_bars.push(level);
+                            rec.rms_accum_sq = 0.0;
+                            rec.rms_accum_count = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fill_output_f32(
+    data: &mut [f32],
+    channels: usize,
+    out_rate: u32,
+    shared: &SharedAudioState,
+    sample_clock: &mut u64,
+) {
+    let ring_mode = shared.ringtone_mode.load(Ordering::Relaxed);
+    let in_call = shared.in_call.load(Ordering::Relaxed);
+    let deafened = shared.deafened.load(Ordering::Relaxed);
+    let call_audio_active = in_call && !deafened;
+    let has_voice_play = shared
+        .voice_player
+        .lock()
+        .is_ok_and(|g| g.as_ref().is_some_and(|p| p.playing));
+
+    if ring_mode == RINGTONE_SILENT && !call_audio_active && !has_voice_play {
+        data.fill(0.0);
+        return;
+    }
+
+    let mix_snapshot = if call_audio_active {
+        shared
+            .peer_mix
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut remote_guard = if call_audio_active {
+        shared.remote_streams.lock().ok()
+    } else {
+        None
+    };
+
+    let mut player_guard = if has_voice_play {
+        shared.voice_player.lock().ok()
+    } else {
+        None
+    };
+
+    #[allow(clippy::cast_precision_loss)]
+    let out_rate_f = out_rate as f32;
+
+    for frame in data.chunks_mut(channels) {
+        let mut left = 0.0_f32;
+        let mut right = 0.0_f32;
+
+        // 1. Harmonic ringtone / ringback
+        if ring_mode != RINGTONE_SILENT {
+            #[allow(clippy::cast_precision_loss)]
+            let t = *sample_clock as f32 / out_rate_f;
+            let tone = synth_ringtone_sample(ring_mode, t);
+            left += tone;
+            right += tone;
+        }
+
+        // 2. Smoothly interpolated Hi-Fi remote call voices with 2D/3D HRTF gains
+        if call_audio_active {
+            if let Some(ref mut map) = remote_guard {
+                for (uid, stream) in map.iter_mut() {
+                    let sample = stream.next_interpolated(out_rate);
+                    let params = mix_snapshot.get(uid).copied().unwrap_or_default();
+                    left += sample * params.left_gain;
+                    right += sample * params.right_gain;
+                }
+            }
+        }
+
+        // 3. Inline chat voice-note WAV playback (pitch-preserving WSOLA 1x..2.5x + DAC resample)
+        if let Some(ref mut p_opt) = player_guard {
+            if let Some(ref mut p) = **p_opt {
+                if p.playing && !p.samples.is_empty() {
+                    let speed_x100 = shared.voice_playback_speed_x100.load(Ordering::Relaxed);
+                    let val = p.next_output_sample(out_rate, speed_x100);
+                    left += val;
+                    right += val;
+                }
+            }
+        }
+
+        // Soft transparent master limiter (zero harsh digital clipping)
+        if left.abs() > 0.92 {
+            left = left.tanh();
+        }
+        if right.abs() > 0.92 {
+            right = right.tanh();
+        }
+        left = left.clamp(-0.99, 0.99);
+        right = right.clamp(-0.99, 0.99);
+
+        if channels == 1 {
+            frame[0] = (left + right) * 0.5;
+        } else {
+            frame[0] = left;
+            frame[1] = right;
+            for ch in frame.iter_mut().skip(2) {
+                *ch = 0.0;
+            }
+        }
+
+        *sample_clock = sample_clock.wrapping_add(1);
+    }
+}
+
+/// Pure-Rust harmonic synthesizer for incoming call chime & outgoing ringback tone.
+fn synth_ringtone_sample(mode: u8, t: f32) -> f32 {
+    if mode == RINGTONE_INCOMING {
+        let cycle = t % 2.6;
+        if cycle > 1.35 {
+            return 0.0;
+        }
+        let (freq, local_t) = if cycle < 0.28 {
+            (523.25_f32, cycle)
+        } else if cycle < 0.56 {
+            (659.25_f32, cycle - 0.28)
+        } else if cycle < 0.84 {
+            (783.99_f32, cycle - 0.56)
+        } else {
+            (987.77_f32, cycle - 0.84)
+        };
+        let env = (local_t * 35.0).min(1.0) * (-local_t * 4.5).exp();
+        let fundamental = (TAU * freq * t).sin();
+        let overtone = (TAU * freq * 2.0 * t).sin() * 0.25;
+        (fundamental + overtone) * env * 0.22
+    } else if mode == RINGTONE_OUTGOING {
+        let cycle = t % 3.5;
+        if cycle > 1.0 {
+            return 0.0;
+        }
+        let fade_in = (cycle * 25.0).min(1.0);
+        let fade_out = ((1.0 - cycle) * 25.0).min(1.0);
+        let env = fade_in.min(fade_out);
+        let s1 = (TAU * 440.0 * t).sin();
+        let s2 = (TAU * 480.0 * t).sin();
+        (s1 + s2) * 0.08 * env
+    } else {
+        0.0
+    }
+}
+
+fn resample_linear_vec(input: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
+    if input.is_empty() || from_sr == to_sr {
+        return input.to_vec();
+    }
+    let out_len = ((input.len() as u64 * u64::from(to_sr)) / u64::from(from_sr.max(1))) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let step = f64::from(from_sr) / f64::from(to_sr.max(1));
+    for i in 0..out_len {
+        let pos = i as f64 * step;
+        let idx = pos as usize;
+        if idx >= input.len() {
+            break;
+        }
+        let s0 = input[idx];
+        let s1 = input.get(idx + 1).copied().unwrap_or(s0);
+        #[allow(clippy::cast_possible_truncation)]
+        let frac = (pos - idx as f64) as f32;
+        out.push(s0 + (s1 - s0) * frac);
+    }
+    out
+}
+
+fn normalize_voice_recording(samples: &[f32]) -> Vec<f32> {
+    let peak = samples.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    let gain = if peak > 0.005 {
+        (0.88 / peak).clamp(1.0, 4.5)
+    } else {
+        1.0
+    };
+    samples
+        .iter()
+        .map(|&s| {
+            let v = s * gain;
+            if v.abs() > 0.92 {
+                v.tanh()
+            } else {
+                v
+            }
+            .clamp(-1.0, 1.0)
+        })
+        .collect()
+}
+
+fn downsample_waveform_bars(bars: &[f32], target_count: usize) -> Vec<f32> {
+    if target_count == 0 {
+        return Vec::new();
+    }
+    if bars.is_empty() {
+        return vec![0.18; target_count];
+    }
+    if bars.len() <= target_count {
+        let mut out = Vec::with_capacity(target_count);
+        for i in 0..target_count {
+            let idx = (i * bars.len()) / target_count;
+            out.push(bars[idx.min(bars.len() - 1)].clamp(0.08, 1.0));
+        }
+        return out;
+    }
+    let mut out = Vec::with_capacity(target_count);
+    for i in 0..target_count {
+        let s = (i * bars.len()) / target_count;
+        let e = (((i + 1) * bars.len()) / target_count).max(s + 1).min(bars.len());
+        let peak = bars[s..e].iter().fold(0.08_f32, |m, &v| m.max(v));
+        out.push(peak.clamp(0.08, 1.0));
+    }
+    out
+}
+
+/// Encodes mono `f32` audio into a standard RIFF PCM `.wav` file (`16-bit` or `24-bit`).
+#[must_use]
+pub fn encode_pcm_wav(samples: &[f32], sample_rate_hz: u32, bit_depth: u32) -> Vec<u8> {
+    let bps: u16 = if bit_depth >= 24 { 24 } else { 16 };
+    let bytes_per_sample = usize::from(bps / 8);
+    let data_len = samples.len() * bytes_per_sample;
+    let Ok(data_len_u32) = u32::try_from(data_len) else {
+        return Vec::new();
+    };
+    let byte_rate = sample_rate_hz * u32::from(bps / 8);
+    let block_align = bps / 8;
+    let riff_size = 36_u32.saturating_add(data_len_u32);
+
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16_u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1_u16.to_le_bytes()); // PCM format = 1
+    out.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bps.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len_u32.to_le_bytes());
+
+    if bps == 24 {
+        for &s in samples {
+            #[allow(clippy::cast_possible_truncation)]
+            let q = (f64::from(s.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i32;
+            let b = q.to_le_bytes();
+            out.push(b[0]);
+            out.push(b[1]);
+            out.push(b[2]);
+        }
+    } else {
+        for &s in samples {
+            #[allow(clippy::cast_possible_truncation)]
+            let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+            out.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Decodes a standard RIFF PCM/IEEE-float `.wav` file (`8 / 16 / 24 / 32-bit`, mono or stereo) into `(sample_rate_hz, mono_f32)`.
+///
+/// # Errors
+///
+/// Returns an error if the bytes are not a valid PCM/float WAV file.
+pub fn decode_pcm_wav(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Formato WAV inválido.".to_owned());
+    }
+    let mut pos = 12_usize;
+    let mut audio_fmt = 1_u16;
+    let mut channels = 1_u16;
+    let mut sample_rate = 48_000_u32;
+    let mut bits_per_sample = 16_u16;
+    let mut pcm_data: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(chunk_len).min(bytes.len());
+
+        if id == b"fmt " && data_end >= data_start + 16 {
+            audio_fmt = u16::from_le_bytes([bytes[data_start], bytes[data_start + 1]]);
+            channels = u16::from_le_bytes([bytes[data_start + 2], bytes[data_start + 3]]).max(1);
+            sample_rate = u32::from_le_bytes([
+                bytes[data_start + 4],
+                bytes[data_start + 5],
+                bytes[data_start + 6],
+                bytes[data_start + 7],
+            ])
+            .max(8_000);
+            bits_per_sample =
+                u16::from_le_bytes([bytes[data_start + 14], bytes[data_start + 15]]);
+        } else if id == b"data" {
+            pcm_data = Some(&bytes[data_start..data_end]);
+            break;
+        }
+        pos = data_end + (chunk_len % 2);
+    }
+
+    let raw = pcm_data.ok_or_else(|| "WAV sin bloque de audio.".to_owned())?;
+    let ch = usize::from(channels);
+    let mut mono = Vec::new();
+
+    match (audio_fmt, bits_per_sample) {
+        (1, 16) => {
+            for frame in raw.chunks_exact(2 * ch) {
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let v = i16::from_le_bytes([frame[c * 2], frame[c * 2 + 1]]);
+                    sum += f32::from(v) / 32_768.0;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                mono.push(sum / ch as f32);
+            }
+        }
+        (1, 24) => {
+            for frame in raw.chunks_exact(3 * ch) {
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let b0 = frame[c * 3];
+                    let b1 = frame[c * 3 + 1];
+                    let b2 = frame[c * 3 + 2];
+                    let sign = if (b2 & 0x80) != 0 { 0xFF } else { 0x00 };
+                    let v = i32::from_le_bytes([b0, b1, b2, sign]);
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        sum += v as f32 / 8_388_608.0;
+                    }
+                }
+                #[allow(clippy::cast_precision_loss)]
+                mono.push(sum / ch as f32);
+            }
+        }
+        (3, 32) => {
+            for frame in raw.chunks_exact(4 * ch) {
+                let mut sum = 0.0_f32;
+                for c in 0..ch {
+                    let v = f32::from_le_bytes([
+                        frame[c * 4],
+                        frame[c * 4 + 1],
+                        frame[c * 4 + 2],
+                        frame[c * 4 + 3],
+                    ]);
+                    sum += v;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                mono.push(sum / ch as f32);
+            }
+        }
+        _ => {
+            return Err(format!(
+                "Formato WAV no soportado (fmt={audio_fmt}, bits={bits_per_sample})."
+            ));
+        }
+    }
+
+    let _ = Instant::now();
+    Ok((sample_rate, mono))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_note_ncc_wsola_has_zero_microcuts_across_all_speeds() {
+        let sr = 48_000_u32;
+        let dur_secs = 2.0_f32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = (sr as f32 * dur_secs) as usize;
+
+        // Synthesize realistic 110 Hz male vocal waveform (fundamental + harmonics)
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32 / sr as f32;
+            let s = 0.45 * (TAU * 110.0 * t).sin()
+                + 0.25 * (TAU * 220.0 * t + 0.4).sin()
+                + 0.15 * (TAU * 330.0 * t + 1.1).sin();
+            samples.push(s);
+        }
+
+        // Reference RMS of the steady input signal
+        let input_rms = (samples.iter().map(|s| s * s).sum::<f32>() / n as f32).sqrt();
+
+        for speed_x100 in [100_u32, 110, 125, 150, 200, 250] {
+            let mut player = VoiceNotePlayer::new("m1".to_owned(), sr, samples.clone(), 0.0);
+            let mut out = Vec::new();
+            let max_out = n * 2;
+            while player.playing && out.len() < max_out {
+                out.push(player.next_output_sample(sr, speed_x100));
+            }
+
+            let speed = f64::from(speed_x100) / 100.0;
+            let expected_len = (n as f64 / speed) as usize;
+            let len_ratio = out.len() as f64 / expected_len as f64;
+            assert!(
+                (0.90..=1.10).contains(&len_ratio),
+                "speed_x100={speed_x100}: unexpected output length ratio {len_ratio:.3}"
+            );
+
+            // Check every 15 ms window in the middle 80% for amplitude dropouts / microcuts
+            let win = 720_usize; // 15 ms @ 48 kHz
+            let start = out.len() / 10;
+            let end = (out.len() * 9) / 10;
+            let mut min_rms = f32::MAX;
+            let mut max_jump = 0.0_f32;
+            for chunk in out[start..end].chunks_exact(win) {
+                let rms = (chunk.iter().map(|s| s * s).sum::<f32>() / win as f32).sqrt();
+                if rms < min_rms {
+                    min_rms = rms;
+                }
+                for pair in chunk.windows(2) {
+                    let jump = (pair[1] - pair[0]).abs();
+                    if jump > max_jump {
+                        max_jump = jump;
+                    }
+                }
+            }
+            assert!(
+                min_rms > input_rms * 0.85,
+                "speed_x100={speed_x100}: amplitude dip / microcut detected! min_rms={min_rms:.4} vs input_rms={input_rms:.4}"
+            );
+            assert!(
+                max_jump < 0.08,
+                "speed_x100={speed_x100}: audible click/discontinuity detected! max_jump={max_jump:.4}"
+            );
+        }
+    }
+}

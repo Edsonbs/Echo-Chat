@@ -1,0 +1,17 @@
+[package]
+name = "echo-application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Application use-cases, state machines, and hexagonal port orchestration for Echo Chat."
+
+[dependencies]
+chrono.workspace = true
+echo-domain.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,382 @@
+//! Defense-in-depth cryptographic primitives, input validation, upload sanitization,
+//! and sliding-window anti-brute-force rate limiting for `echo-server`.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use argon2::password_hash::SaltString;
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+
+/// Maximum message body length in characters (prevents memory/DB abuse).
+pub const MAX_MESSAGE_LEN: usize = 4_096;
+/// Maximum uploaded profile avatar bytes (4 MB).
+pub const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum uploaded chat attachment bytes (15 MB).
+pub const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
+/// Maximum WebSocket frame payload bytes (64 KB).
+pub const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Session lifetime in days before re-authentication is required.
+pub const SESSION_LIFETIME_DAYS: i64 = 30;
+
+/// Precomputed dummy Argon2id hash executed when a login email does not exist,
+/// mitigating timing side-channel user enumeration.
+const DUMMY_ARGON2_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$YWFhYWFhYWFhYWFhYWFhYQ$w5M8mL6o5G6K+0r4o7e6n5m4l3k2j1h0g9f8e7d6c5b";
+
+fn build_argon2() -> Argon2<'static> {
+    // OWASP 2024 recommended minimum for 2-core constrained servers (19 MiB RAM, 2 iterations, 1 lane):
+    // resistant to GPU cracking while avoiding CPU/RAM exhaustion on a 2-core / 4GB MiniPC.
+    let params = Params::new(19_456, 2, 1, Some(32)).unwrap_or_default();
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+}
+
+/// Hashes a plaintext password with Argon2id and a cryptographically random 128-bit OS salt.
+pub fn hash_password(password: &str) -> Result<String, String> {
+    let salt = SaltString::generate(&mut OsRng);
+    build_argon2()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("password hashing failed: {e}"))
+}
+
+/// Constant-time Argon2id password verification.
+#[must_use]
+pub fn verify_password(password: &str, stored_hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(stored_hash) else {
+        return false;
+    };
+    build_argon2()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+/// Executes a dummy Argon2id check when an email is unknown so login response latency
+/// does not leak whether an account exists.
+pub fn dummy_password_check(password: &str) {
+    let _ = verify_password(password, DUMMY_ARGON2_HASH);
+}
+
+/// Generates a cryptographically random 256-bit (64 hex chars) opaque session token.
+#[must_use]
+pub fn generate_session_token() -> String {
+    let mut bytes = [0_u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Hashes an opaque session token with SHA-256 before storing or querying `SESIONES`.
+/// Even if the SQLite database file were compromised, active bearer tokens cannot be recovered.
+#[must_use]
+pub fn hash_token(raw_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Validates email syntax and length.
+pub fn validate_email(email: &str) -> Result<String, &'static str> {
+    let clean = email.trim().to_lowercase();
+    if clean.len() < 5 || clean.len() > 120 {
+        return Err("El correo debe tener entre 5 y 120 caracteres.");
+    }
+    let parts: Vec<&str> = clean.split('@').collect();
+    if parts.len() != 2
+        || parts[0].is_empty()
+        || parts[1].len() < 3
+        || !parts[1].contains('.')
+        || clean.contains(char::is_whitespace)
+    {
+        return Err("Formato de correo electrónico inválido.");
+    }
+    Ok(clean)
+}
+
+/// Validates public `@handle` (`3..=24` ASCII lowercase letters, digits, underscores).
+pub fn validate_handle(handle: &str) -> Result<String, &'static str> {
+    let clean = handle.trim().trim_start_matches('@').to_lowercase();
+    if clean.len() < 3 || clean.len() > 24 {
+        return Err("El identificador @usuario debe tener entre 3 y 24 caracteres.");
+    }
+    if !clean
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err("El @usuario solo puede contener letras minúsculas, números y guion bajo (_).");
+    }
+    Ok(clean)
+}
+
+/// Validates user display name (`2..=48` characters, no control characters).
+pub fn validate_display_name(name: &str) -> Result<String, &'static str> {
+    let clean = name.trim().to_owned();
+    if clean.chars().count() < 2 || clean.chars().count() > 48 {
+        return Err("El nombre visible debe tener entre 2 y 48 caracteres.");
+    }
+    if clean.chars().any(char::is_control) {
+        return Err("El nombre contiene caracteres no permitidos.");
+    }
+    Ok(clean)
+}
+
+/// Enforces strong password policy (`>= 8` chars, `<= 128` chars to prevent DoS hashing).
+pub fn validate_password(password: &str) -> Result<(), &'static str> {
+    let len = password.chars().count();
+    if len < 8 {
+        return Err("La contraseña debe tener al menos 8 caracteres.");
+    }
+    if len > 128 {
+        return Err("La contraseña no puede superar los 128 caracteres.");
+    }
+    Ok(())
+}
+
+/// Validates a safe server-generated storage filename (blocks path traversal `..`, `/`, `\`).
+#[must_use]
+pub fn is_safe_storage_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// Validates uploaded avatar bytes via real image decoding, center-crops to square,
+/// resizes to max `256x256` RGBA, and re-encodes as clean PNG (neutralizing polyglots & EXIF leaks).
+pub fn sanitize_avatar_image(raw_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_AVATAR_BYTES {
+        return Err("La foto de perfil debe pesar menos de 4 MB.");
+    }
+    let format = image::guess_format(raw_bytes)
+        .map_err(|_| "Formato de imagen no soportado (usa PNG, JPG o WebP).")?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP
+    ) {
+        return Err("Solo se permiten imágenes PNG, JPG o WebP para la foto de perfil.");
+    }
+    let decoded = image::load_from_memory_with_format(raw_bytes, format)
+        .map_err(|_| "Imagen corrupta o inválida.")?;
+    let side = decoded.width().min(decoded.height()).max(1);
+    let x = (decoded.width().saturating_sub(side)) / 2;
+    let y = (decoded.height().saturating_sub(side)) / 2;
+    let square = decoded.crop_imm(x, y, side, side);
+    let resized = square.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
+    let mut out = Cursor::new(Vec::new());
+    resized
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|_| "Error al procesar la imagen de perfil.")?;
+    Ok(out.into_inner())
+}
+
+/// Returns `true` if `ext` or magic bytes correspond to a video container (strictly blocked to save MiniPC storage).
+#[must_use]
+pub fn is_video_payload(ext: &str, raw_bytes: &[u8]) -> bool {
+    if matches!(
+        ext,
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp" | "3g2" | "mpg"
+            | "mpeg" | "ogv" | "ts" | "mts" | "m2ts" | "vob" | "rmvb"
+    ) {
+        return true;
+    }
+    // Matroska / WebM EBML header
+    if raw_bytes.len() >= 4 && raw_bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return true;
+    }
+    // AVI RIFF....AVI
+    if raw_bytes.len() >= 12 && &raw_bytes[0..4] == b"RIFF" && &raw_bytes[8..12] == b"AVI " {
+        return true;
+    }
+    // FLV header
+    if raw_bytes.len() >= 4 && &raw_bytes[0..3] == b"FLV" && raw_bytes[3] == 0x01 {
+        return true;
+    }
+    // ISOBMFF ftyp box: distinguish HEIC/JXL images from MP4/MOV/3GP videos!
+    if raw_bytes.len() >= 12 && &raw_bytes[4..8] == b"ftyp" {
+        let brand = &raw_bytes[8..12];
+        let is_video_brand = matches!(
+            brand,
+            b"isom"
+                | b"iso2"
+                | b"iso5"
+                | b"iso6"
+                | b"mp41"
+                | b"mp42"
+                | b"M4V "
+                | b"M4VH"
+                | b"M4VP"
+                | b"qt  "
+                | b"avc1"
+                | b"3gp4"
+                | b"3gp5"
+                | b"3gp6"
+                | b"3g2a"
+                | b"dash"
+        );
+        if is_video_brand {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates SVG bytes against active scripting / XSS vectors (`<script`, `javascript:`, inline `on*=` handlers).
+fn is_safe_svg_payload(raw_bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(raw_bytes) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("<svg") {
+        return false;
+    }
+    let dangerous = [
+        "<script",
+        "javascript:",
+        "vbscript:",
+        "<foreignobject",
+        "<!entity",
+        "onload=",
+        "onerror=",
+        "onclick=",
+        "onmouseover=",
+        "onfocus=",
+        "onanimationstart=",
+    ];
+    !dangerous.iter().any(|pat| lower.contains(pat))
+}
+
+/// Sanitizes a chat attachment against strict storage & security rules:
+/// - **Blocks all video files** (by extension AND magic bytes) to conserve MiniPC storage.
+/// - **Supports images**: `JPG`, `JPEG`, `JPEG-XL (jxl)`, `HEIC/HEIF`, `WEBP`, `PNG`, and sanitized `SVG`.
+/// - **Allows safe documents/audio** while blocking executables (`.exe`, `.bat`, `.ps1`, `.sh`, `.html`).
+pub fn sanitize_attachment_extension(
+    original_name: &str,
+    raw_bytes: &[u8],
+) -> Result<(&'static str, bool), &'static str> {
+    let ext = std::path::Path::new(original_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+
+    // 1. Strictly reject all videos (extension or binary signature)
+    if is_video_payload(&ext, raw_bytes) {
+        return Err("No está permitido enviar archivos de vídeo para ahorrar almacenamiento en el servidor.");
+    }
+
+    // 2. Raster images recognized natively by magic bytes (PNG, JPG/JPEG, WebP, animated GIF)
+    if let Ok(fmt) = image::guess_format(raw_bytes) {
+        return match fmt {
+            image::ImageFormat::Png => Ok(("png", true)),
+            image::ImageFormat::Jpeg => Ok(("jpg", true)),
+            image::ImageFormat::WebP => Ok(("webp", true)),
+            image::ImageFormat::Gif => Ok(("gif", true)),
+            _ => Ok(("bin", false)),
+        };
+    }
+
+    // 3. JPEG-XL (codestream FF 0A or ISOBMFF JXL container)
+    let is_jxl_magic = (raw_bytes.len() >= 2 && raw_bytes[0] == 0xFF && raw_bytes[1] == 0x0A)
+        || (raw_bytes.len() >= 12
+            && raw_bytes[0..12]
+                == [0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A]);
+    if is_jxl_magic || ext == "jxl" {
+        return Ok(("jxl", true));
+    }
+
+    // 4. HEIC / HEIF (ISOBMFF ftyp with heic/heix/mif1/msf1/hevc brand)
+    let is_heic_magic = raw_bytes.len() >= 12
+        && &raw_bytes[4..8] == b"ftyp"
+        && matches!(
+            &raw_bytes[8..12],
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis"
+        );
+    if is_heic_magic || ext == "heic" || ext == "heif" {
+        return Ok(("heic", true));
+    }
+
+    // 5. Sanitized SVG vector graphics
+    if ext == "svg" {
+        if is_safe_svg_payload(raw_bytes) {
+            return Ok(("svg", true));
+        }
+        return Err("Archivo SVG rechazado por seguridad (contiene scripts o formato inválido).");
+    }
+
+    // 6. Safe non-video documents / archives / audio
+    let safe_ext = match ext.as_str() {
+        "pdf" => "pdf",
+        "txt" => "txt",
+        "md" => "md",
+        "csv" => "csv",
+        "json" => "json",
+        "zip" => "zip",
+        "7z" => "7z",
+        "tar" => "tar",
+        "gz" => "gz",
+        "doc" | "docx" => "docx",
+        "xls" | "xlsx" => "xlsx",
+        "ppt" | "pptx" => "pptx",
+        "mp3" => "mp3",
+        "wav" => "wav",
+        "ogg" => "ogg",
+        _ => "bin",
+    };
+    Ok((safe_ext, false))
+}
+
+/// Memory-bounded sliding-window rate limiter protecting auth and API routes against brute-force & DoS.
+pub struct RateLimiter {
+    window: Duration,
+    max_requests: usize,
+    buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    /// Creates a new rate limiter permitting `max_requests` per `window` per key (IP / account).
+    #[must_use]
+    pub fn new(max_requests: usize, window: Duration) -> Self {
+        Self {
+            window,
+            max_requests,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns `true` if the request is allowed, or `false` if the caller exceeded the limit.
+    #[must_use]
+    pub fn check_and_record(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let Ok(mut map) = self.buckets.lock() else {
+            return false;
+        };
+
+        // Bound memory on a 4GB MiniPC if attacked from many spoofed/botnet IPs
+        if map.len() > 8_192 {
+            map.retain(|_, dq| {
+                dq.back()
+                    .is_some_and(|last| now.saturating_duration_since(*last) < self.window)
+            });
+        }
+
+        let entries = map.entry(key.to_owned()).or_default();
+        while let Some(&front) = entries.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                entries.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if entries.len() >= self.max_requests {
+            return false;
+        }
+        entries.push_back(now);
+        true
+    }
+}

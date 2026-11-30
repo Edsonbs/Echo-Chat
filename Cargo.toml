@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/echo-domain",
+    "crates/echo-application",
+    "crates/echo-storage",
+    "crates/echo-net",
+    "crates/echo-hwcodec",
+    "crates/echo-media",
+    "crates/echo-unfurl",
+    "crates/echo-ui",
+]
+default-members = ["crates/echo-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+authors = ["Echo Architecture Team"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal Hexagonal Workspace Crates
+echo-domain = { path = "crates/echo-domain" }
+echo-hwcodec = { path = "crates/echo-hwcodec" }
+echo-media = { path = "crates/echo-media" }
+echo-net = { path = "crates/echo-net" }
+echo-storage = { path = "crates/echo-storage" }
+
+# Core Domain & Serialization
+bitflags = { version = "2.6", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+futures-util = "0.3"
+hex = "0.4"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+
+# Networking, E2EE P2P & Native Media
+chacha20poly1305 = "0.10"
+cpal = "0.15"
+nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+xcap = "0.0.14"
+
+# Observability & GPU Rendering (Native wgpu / Iced MVU)
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "tokio", "canvas", "svg", "image", "advanced"] }
+rfd = "0.15"
+arboard = "3.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

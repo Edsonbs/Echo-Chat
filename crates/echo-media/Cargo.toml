@@ -1,0 +1,20 @@
+[package]
+name = "echo-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native OS audio I/O (cpal), harmonic ringtone synthesizer, 2D/3D HRTF mixer, webcam capture, and screen capture."
+
+[dependencies]
+cpal.workspace = true
+echo-domain.workspace = true
+echo-hwcodec.workspace = true
+image.workspace = true
+nokhwa.workspace = true
+tracing.workspace = true
+xcap.workspace = true
+
+[lints]
+workspace = true

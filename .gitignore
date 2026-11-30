@@ -1,0 +1,52 @@
+# ==============================================================================
+# Echo Chat — .gitignore (Workspace Rust cliente + servidor)
+# ==============================================================================
+
+# Artefactos de compilación Rust / Cargo (pesados y regenerables)
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Secretos, tokens y configuración local (NUNCA subir a GitHub)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+session.json
+
+# Bases de datos SQLite locales, cachés y datos del servidor (privacidad y seguridad)
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+servidor/data/
+data/
+
+# Logs, volcados de memoria y archivos temporales de depuración
+*.log
+debug_out.txt
+debug_err.txt
+*.tmp
+*.temp
+*.bak
+*.dmp
+
+# Configuración local de editores / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Archivos generados por el sistema operativo
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db

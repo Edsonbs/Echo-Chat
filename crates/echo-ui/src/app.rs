@@ -1,0 +1,4726 @@
+//! Elm / MVU Application root for `echo-ui` over `iced` (`wgpu`), `echo-net` (HTTPS + WSS + E2EE P2P UDP),
+//! and `echo-media` (`cpal` ringtone & 2D/3D HRTF audio, `nokhwa` webcams, `xcap` screen share).
+
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{Datelike, Local};
+use echo_domain::spatial::Position3D;
+use echo_media::audio::{
+    list_available_microphones, CallAudioTxSink, PeerMixParams, RINGTONE_INCOMING,
+    RINGTONE_OUTGOING, RINGTONE_SILENT,
+};
+use echo_media::capture::{
+    drain_windows_ime_commits, enable_windows_emoji_ime, list_available_webcams,
+    update_windows_ime_caret_position, EncodedPacketSink, ScreenCaptureHandle, WebcamCaptureHandle,
+};
+use echo_net::client::EchoApiClient;
+use echo_net::p2p::{P2pIncomingMedia, P2pMediaSession};
+use echo_net::protocol::{AuthResponse, WsPacket};
+use echo_net::ws::{WsClientEvent, WsConnectionHandle};
+use echo_unfurl::{extract_urls_from_text, is_rich_social_platform, unfurl_social_link};
+use iced::event;
+use iced::keyboard;
+use iced::mouse;
+use iced::widget::{
+    column, container, image as iced_image, mouse_area, row, scrollable, stack, text, text_input,
+    Space,
+};
+use iced::{window, Alignment, Element, Length, Subscription, Task, Theme};
+use image::AnimationDecoder;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::message::{
+    ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage, EditableResolutionAxis,
+};
+use crate::session::{
+    attachment_cache_dir, avatar_cache_dir, clear_saved_session, save_session, unfurl_cache_dir,
+    SavedSession, DEFAULT_SERVER_URL,
+};
+use crate::slide_transition::{slide_transition, SlideAxis};
+use crate::spring::{DampedSpring, SpringConfig};
+use crate::state::{
+    build_blurred_backdrop_levels, build_circular_avatar_handle, build_rounded_chat_image_handle,
+    crop_screenshot_to_handle, dto_to_mensaje, dto_to_participante, dto_to_usuario,
+    round_rgba_corners, ActiveModal, CallSessionPhase, DecodedGifFrames, EchoUiState,
+    ImageLightboxState, LiveVideoFrame, ModalOriginRect, ModalSourceKind, PendingChatSlide,
+    PendingPaneSlide, SendingMessageAnimation, StagedAttachment, MAX_ATTACHMENT_BYTES,
+};
+use crate::theme::{
+    acoustic_resonance_theme, modal_card_style, obsidian_backdrop_style,
+    sidebar_drawer_scrim_style, ACCENT_RESONANCE_CYAN, TEXT_PRIMARY,
+};
+use crate::views::auth_view::render_auth_screen;
+use crate::views::calendar_panel::render_calendar_view;
+use crate::views::call_overlay::render_call_ringing_overlay;
+use crate::views::chat_feed::render_chat_workspace;
+use crate::views::friends_panel::render_friends_view;
+use crate::views::media_overlay::{
+    render_call_fullscreen_overlay, render_chat_autoscroll_overlay, render_image_lightbox,
+};
+use crate::views::modals::{render_active_modal, render_context_menu_overlay};
+use crate::views::sidebar::{render_sidebar, render_top_nav_island};
+use crate::views::spatial_room::render_spatial_room_view;
+
+/// Low-frequency clock refresh interval to keep relative timestamps (`Hoy`, `Ayer`, `HH:MM`) accurate live.
+const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// Active call / ringing realtime poll interval (~30 Hz for audio/video/P2P smoothness).
+const CALL_POLL_INTERVAL: Duration = Duration::from_millis(33);
+/// Idle authenticated WebSocket & Windows IME emoji drain interval (ultra-low CPU, instant `Win + .` commits).
+const IDLE_WS_POLL_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Zero-overhead atomic cursor coordinates updated inside `event::listen_with` (without emitting UI messages)
+/// so middle-click auto-scroll locks onto the exact pixel clicked on the very first frame.
+static LAST_CURSOR_X_BITS: AtomicU32 = AtomicU32::new(0);
+static LAST_CURSOR_Y_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Root MVU application structure for Echo Chat.
+#[derive(Debug, Default)]
+pub struct EchoApp {
+    state: EchoUiState,
+}
+
+impl EchoApp {
+    /// Boots `EchoApp` with ZERO demo data. If a persisted session token exists on disk,
+    /// validates it asynchronously against `GET /api/v1/auth/me` immediately.
+    pub fn new() -> (Self, Task<EchoUiMessage>) {
+        let state = EchoUiState::new_boot();
+        let init_task = if state.auth_validating_saved_session {
+            let api = state.api.clone();
+            Task::perform(
+                async move { api.me().await },
+                EchoUiMessage::SavedSessionValidated,
+            )
+        } else {
+            Task::none()
+        };
+        (Self { state }, init_task)
+    }
+
+    /// Returns the native window title.
+    #[must_use]
+    pub fn title(&self) -> String {
+        if self.state.is_authenticated && !self.state.local_user.nombre.is_empty() {
+            format!("Echo — {}", self.state.local_user.nombre)
+        } else {
+            "Echo".to_owned()
+        }
+    }
+
+    /// Returns the custom **Echo Glass** GPU theme.
+    #[must_use]
+    pub fn theme(&self) -> Theme {
+        acoustic_resonance_theme()
+    }
+
+    /// Pure unidirectional state reducer (`Message -> State + Async Task -> View`).
+    #[allow(clippy::too_many_lines)]
+    pub fn update(&mut self, message: EchoUiMessage) -> Task<EchoUiMessage> {
+        match message {
+            // ---------------- AUTHENTICATION & PERSISTENT SESSION ----------------
+            EchoUiMessage::SwitchAuthTab(tab) => {
+                self.state.auth_tab = tab;
+                self.state.auth_error = None;
+            }
+            EchoUiMessage::ServerUrlChanged(url) => {
+                self.state.server_url_input = url;
+            }
+            EchoUiMessage::AuthNameChanged(val) => {
+                self.state.auth_name_input = val;
+            }
+            EchoUiMessage::AuthHandleChanged(val) => {
+                self.state.auth_handle_input = val;
+            }
+            EchoUiMessage::AuthEmailChanged(val) => {
+                self.state.auth_email_input = val;
+            }
+            EchoUiMessage::AuthPasswordChanged(val) => {
+                self.state.auth_password_input = val;
+            }
+            EchoUiMessage::AuthPasswordConfirmChanged(val) => {
+                self.state.auth_password_confirm_input = val;
+            }
+            EchoUiMessage::AuthBioChanged(val) => {
+                self.state.auth_bio_input = val;
+            }
+            EchoUiMessage::AuthColorSelected(hex) => {
+                self.state.auth_color_input = hex;
+            }
+            EchoUiMessage::PickAuthAvatarFile => {
+                return Task::perform(pick_image_with_rfd(), EchoUiMessage::AuthAvatarFilePicked);
+            }
+            EchoUiMessage::AuthAvatarFilePicked(path_opt) => {
+                if let Some(path) = path_opt {
+                    self.state.auth_avatar_preview_handle = build_circular_avatar_handle(&path);
+                    self.state.auth_avatar_file = Some(path);
+                }
+            }
+            EchoUiMessage::ClearAuthAvatarFile => {
+                self.state.auth_avatar_file = None;
+                self.state.auth_avatar_preview_handle = None;
+            }
+            EchoUiMessage::SubmitLogin => {
+                return self.handle_submit_login();
+            }
+            EchoUiMessage::SubmitRegister => {
+                return self.handle_submit_register();
+            }
+            EchoUiMessage::AuthResult(res) => {
+                return self.handle_auth_result(res);
+            }
+            EchoUiMessage::SavedSessionValidated(res) => {
+                return self.handle_saved_session_validated(res);
+            }
+            EchoUiMessage::LogoutRequested => {
+                return self.handle_logout();
+            }
+
+            // ---------------- ONLINE SYNC & MEDIA CACHING ----------------
+            EchoUiMessage::SyncWorkspaceNow => {
+                return self.spawn_sync_workspace();
+            }
+            EchoUiMessage::WorkspaceSynced(res) => {
+                return self.handle_workspace_synced(res);
+            }
+            EchoUiMessage::ActiveConvLoaded(conv_id, res) => {
+                return self.handle_active_conv_loaded(&conv_id, res);
+            }
+            EchoUiMessage::ConvPrefetched(conv_id, res) => {
+                if let Ok((msgs, parts)) = res {
+                    let mapped_msgs: Vec<_> = msgs.into_iter().map(dto_to_mensaje).collect();
+                    let mapped_parts: Vec<_> = parts.into_iter().map(dto_to_participante).collect();
+                    self.state
+                        .cached_messages_by_conv
+                        .insert(conv_id.clone(), mapped_msgs);
+                    self.state
+                        .cached_participants_by_conv
+                        .insert(conv_id, mapped_parts);
+                }
+            }
+            EchoUiMessage::PaneSlideBoundsReady(seq, rect_opt) => {
+                if let Some(ref mut pending) = self.state.pending_pane_slide {
+                    if pending.seq == seq {
+                        pending.bounds = rect_opt;
+                        pending.bounds_ready = true;
+                        if pending.bounds_ready && pending.screenshot_ready {
+                            return self.commit_pending_pane_slide();
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::PaneSlideScreenshotReady(seq, shot_opt) => {
+                if let Some(ref mut pending) = self.state.pending_pane_slide {
+                    if pending.seq == seq {
+                        pending.screenshot = shot_opt;
+                        pending.screenshot_ready = true;
+                        if pending.bounds_ready && pending.screenshot_ready {
+                            return self.commit_pending_pane_slide();
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::ChatSlideBoundsReady(seq, rect_opt) => {
+                if let Some(ref mut pending) = self.state.pending_chat_slide {
+                    if pending.seq == seq {
+                        pending.bounds = rect_opt;
+                        pending.bounds_ready = true;
+                        if pending.bounds_ready && pending.screenshot_ready {
+                            return self.commit_pending_chat_slide();
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::ChatSlideScreenshotReady(seq, shot_opt) => {
+                if let Some(ref mut pending) = self.state.pending_chat_slide {
+                    if pending.seq == seq {
+                        pending.screenshot = shot_opt;
+                        pending.screenshot_ready = true;
+                        if pending.bounds_ready && pending.screenshot_ready {
+                            return self.commit_pending_chat_slide();
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::AvatarCached(url, local_path) => {
+                self.state.cache_avatar_path(url, local_path);
+            }
+            EchoUiMessage::AttachmentCached(url, local_path) => {
+                let path_str = local_path.display().to_string();
+                let lower = path_str.to_lowercase();
+                let url_lower = url.to_lowercase();
+                let is_gif = lower.ends_with(".gif") || url_lower.ends_with(".gif");
+                let is_raster_img = lower.ends_with(".png")
+                    || lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg")
+                    || lower.ends_with(".webp")
+                    || url_lower.ends_with(".png")
+                    || url_lower.ends_with(".jpg")
+                    || url_lower.ends_with(".jpeg")
+                    || url_lower.ends_with(".webp");
+                self.state.attachment_cache.insert(url, local_path.clone());
+                if is_gif && !self.state.gif_animations.contains_key(&path_str) {
+                    self.state.gif_animations.insert(path_str.clone(), None);
+                    return spawn_decode_gif_frames(path_str, local_path);
+                }
+                if is_raster_img && !self.state.rounded_image_handles.contains_key(&path_str) {
+                    self.state
+                        .rounded_image_handles
+                        .insert(path_str.clone(), None);
+                    return spawn_build_rounded_image(path_str, local_path);
+                }
+            }
+            EchoUiMessage::GifDecoded(path_key, frames) => {
+                if !frames.is_empty() {
+                    let total_ms: u64 = frames.iter().map(|(_, d)| *d).sum::<u64>().max(20);
+                    self.state.gif_animations.insert(
+                        path_key,
+                        Some(DecodedGifFrames { frames, total_ms }),
+                    );
+                }
+            }
+            EchoUiMessage::RoundedImageReady(path_key, handle_opt) => {
+                if let Some(handle) = handle_opt {
+                    self.state
+                        .rounded_image_handles
+                        .insert(path_key, Some(handle));
+                }
+            }
+            EchoUiMessage::ModalOriginBoundsReady(rect_opt) => {
+                if let Some((_, ref mut origin)) = self.state.pending_modal_open {
+                    if let Some(r) = rect_opt {
+                        origin.x = r.x;
+                        origin.y = r.y;
+                        origin.width = r.width.max(32.0);
+                        origin.height = r.height.max(28.0);
+                    }
+                    self.state.modal_origin = *origin;
+                }
+                if let Some(wid) = self.state.main_window_id {
+                    return window::screenshot(wid).map(EchoUiMessage::ModalBackdropCaptured);
+                }
+                return window::get_latest().then(|id_opt| match id_opt {
+                    Some(id) => window::screenshot(id).map(EchoUiMessage::ModalBackdropCaptured),
+                    None => Task::done(EchoUiMessage::ModalBlurReady(None)),
+                });
+            }
+            EchoUiMessage::ModalBackdropCaptured(shot) => {
+                // Hide the original source widget & mount the 1:1 morph replica at the EXACT same frame
+                // (zero flicker!) while erasing the source widget's physical-pixel rect inside the
+                // screenshot BEFORE blurring so ZERO avatar/button ghost ever appears in the blur!
+                let erase_origin = if let Some((modal, origin)) = self.state.pending_modal_open.take() {
+                    self.state.modal_origin = origin;
+                    self.state.hidden_morph_source = origin.source;
+                    self.state.active_modal = modal;
+                    self.state.modal_closing = false;
+                    self.state.modal_spring = DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                    self.state.modal_spring.set_target(1.0);
+                    self.state.last_animation_instant = None;
+                    Some((origin, shot.scale_factor))
+                } else {
+                    Some((self.state.modal_origin, shot.scale_factor))
+                };
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            build_blurred_backdrop_levels(
+                                &shot.bytes,
+                                shot.size.width,
+                                shot.size.height,
+                                erase_origin,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                    EchoUiMessage::ModalBlurReady,
+                );
+            }
+            EchoUiMessage::ModalBlurReady(levels_opt) => {
+                if !matches!(self.state.active_modal, ActiveModal::None) {
+                    self.state.modal_blur_levels = levels_opt;
+                } else if let Some((modal, origin)) = self.state.pending_modal_open.take() {
+                    self.state.modal_blur_levels = levels_opt;
+                    self.state.modal_origin = origin;
+                    self.state.hidden_morph_source = origin.source;
+                    self.state.active_modal = modal;
+                    self.state.modal_closing = false;
+                    self.state.modal_spring = DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                    self.state.modal_spring.set_target(1.0);
+                    self.state.last_animation_instant = None;
+                }
+            }
+            EchoUiMessage::ModalSurfaceClicked => {}
+            EchoUiMessage::MediaUiTick => {
+                if self.state.is_recording_voice {
+                    if let Some((elapsed, bars)) =
+                        self.state.audio_engine.voice_recording_snapshot(64)
+                    {
+                        self.state.voice_record_elapsed_secs = elapsed;
+                        self.state.voice_record_bars = bars;
+                    }
+                }
+                self.state.active_voice_playback = self.state.audio_engine.voice_playback_status();
+                if let Some((_, started)) = self.state.highlighted_message {
+                    if started.elapsed() >= Duration::from_millis(2_200) {
+                        self.state.highlighted_message = None;
+                    }
+                }
+            }
+            EchoUiMessage::MessageSentResult(res) => {
+                return self.handle_message_sent_result(res);
+            }
+            EchoUiMessage::NetworkActionResult(res) => match res {
+                Ok(maybe_conv_id) => {
+                    self.state.status_banner = None;
+                    if let Some(cid) = maybe_conv_id {
+                        self.state.active_conversacion_id = cid;
+                        let pane_task = self.transition_to_pane(ActiveWorkspacePane::ChatFeed);
+                        return Task::batch([pane_task, self.spawn_sync_workspace()]);
+                    }
+                    return self.spawn_sync_workspace();
+                }
+                Err(err) => {
+                    self.state.status_banner = Some(err);
+                }
+            },
+            EchoUiMessage::UserInspectedResult(res) => match res {
+                Ok(dto) => {
+                    let user = dto_to_usuario(dto);
+                    let mut tasks = Vec::new();
+                    if let Some(url) = user.url_foto_perfil.clone() {
+                        if url.starts_with("/api/v1/avatars/")
+                            && !self.state.avatar_cache.contains_key(&url)
+                        {
+                            tasks.push(spawn_download_avatar(self.state.api.clone(), url));
+                        }
+                    }
+                    self.state.modal_show_calendar = false;
+                    self.state.modal_cal_year = self.state.now.year();
+                    self.state.modal_cal_month = self.state.now.month();
+                    self.state.modal_cal_day = self.state.now.day();
+                    let origin = self.state.modal_origin;
+                    tasks.push(self.open_modal_animated(ActiveModal::UserProfile(Box::new(user)), origin));
+                    tasks.push(self.spawn_sync_workspace());
+                    return Task::batch(tasks);
+                }
+                Err(err) => {
+                    self.state.status_banner = Some(err);
+                }
+            },
+            EchoUiMessage::PollRealtimeTick => {
+                return self.handle_poll_realtime_tick();
+            }
+
+            // ---------------- REAL P2P CALLS, RINGTONE, WEBCAM & SCREEN SHARE ----------------
+            EchoUiMessage::StartOutgoingCall { with_video } => {
+                return self.handle_start_outgoing_call(with_video);
+            }
+            EchoUiMessage::AcceptIncomingCall => {
+                return self.handle_accept_incoming_call();
+            }
+            EchoUiMessage::RejectIncomingCall => {
+                self.handle_reject_incoming_call();
+            }
+            EchoUiMessage::HangupActiveCall => {
+                self.handle_hangup_active_call();
+            }
+            EchoUiMessage::RefreshWebcams => {
+                self.state.available_webcams = list_available_webcams();
+            }
+            EchoUiMessage::SelectWebcam(cam_opt) => {
+                self.handle_select_webcam(cam_opt);
+            }
+            EchoUiMessage::RefreshMicrophones => {
+                self.state.available_microphones = list_available_microphones();
+            }
+            EchoUiMessage::SelectMicrophone(mic_opt) => {
+                self.state.selected_microphone.clone_from(&mic_opt);
+                self.state.audio_engine.select_microphone(mic_opt);
+            }
+            EchoUiMessage::OpenCallVideoFullscreen(target) => {
+                self.state.call_fullscreen_video = Some(target);
+                self.state.call_fullscreen_zoom = 1.0;
+                self.state.call_fullscreen_pan_x = 0.0;
+                self.state.call_fullscreen_pan_y = 0.0;
+                self.state.sync_screen_share_preview_mode();
+            }
+            EchoUiMessage::CloseCallVideoFullscreen => {
+                self.state.call_fullscreen_video = None;
+                self.state.call_fullscreen_zoom = 1.0;
+                self.state.call_fullscreen_pan_x = 0.0;
+                self.state.call_fullscreen_pan_y = 0.0;
+                self.state.sync_screen_share_preview_mode();
+            }
+            EchoUiMessage::ZoomCallFullscreen(delta) => {
+                self.state.call_fullscreen_zoom =
+                    (self.state.call_fullscreen_zoom + delta).clamp(0.5, 6.0);
+                if self.state.call_fullscreen_zoom <= 1.0 {
+                    self.state.call_fullscreen_pan_x = 0.0;
+                    self.state.call_fullscreen_pan_y = 0.0;
+                }
+            }
+            EchoUiMessage::PanCallFullscreen { dx, dy } => {
+                let max_pan = (self.state.call_fullscreen_zoom * 1400.0).max(400.0);
+                self.state.call_fullscreen_pan_x =
+                    (self.state.call_fullscreen_pan_x + dx).clamp(-max_pan, max_pan);
+                self.state.call_fullscreen_pan_y =
+                    (self.state.call_fullscreen_pan_y + dy).clamp(-max_pan, max_pan);
+            }
+            EchoUiMessage::ResetCallFullscreenZoom => {
+                self.state.call_fullscreen_zoom = 1.0;
+                self.state.call_fullscreen_pan_x = 0.0;
+                self.state.call_fullscreen_pan_y = 0.0;
+            }
+            EchoUiMessage::ToggleEmojiPicker => {
+                self.state.emoji_picker_open = !self.state.emoji_picker_open;
+                if !self.state.emoji_picker_open {
+                    self.state.emoji_search_query.clear();
+                    return self.focus_composer_at_end_task();
+                }
+            }
+            EchoUiMessage::SelectEmojiCategory(idx) => {
+                self.state.emoji_category_idx = idx;
+                self.state.emoji_search_query.clear();
+            }
+            EchoUiMessage::EmojiSearchChanged(q) => {
+                self.state.emoji_search_query = q;
+            }
+            EchoUiMessage::InsertEmoji(em) => {
+                self.state.composer_input.push_str(&em);
+                if !self.state.emoji_picker_open {
+                    return self.focus_composer_at_end_task();
+                }
+            }
+            EchoUiMessage::SetHoveredImage(msg_id_opt) => {
+                self.state.hovered_image_msg_id = msg_id_opt;
+            }
+            EchoUiMessage::OpenImageLightbox {
+                file_path,
+                file_name,
+                size_bytes,
+                format_label,
+            } => {
+                self.state.active_context_menu = None;
+                let path_buf = PathBuf::from(file_path);
+                let (natural_w, natural_h) = image::image_dimensions(&path_buf).unwrap_or((1280, 720));
+                self.state.image_lightbox = Some(ImageLightboxState {
+                    file_path: path_buf,
+                    file_name,
+                    size_bytes,
+                    format_label,
+                    zoom: 1.0,
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    natural_w: natural_w.max(1),
+                    natural_h: natural_h.max(1),
+                });
+                self.state.lightbox_closing = false;
+                self.state.lightbox_spring = DampedSpring::new(0.0, SpringConfig::MODAL_POP);
+                self.state.lightbox_spring.set_target(1.0);
+                self.state.last_animation_instant = None;
+            }
+            EchoUiMessage::ZoomImageLightbox(delta) => {
+                if let Some(ref mut lb) = self.state.image_lightbox {
+                    lb.zoom = (lb.zoom + delta).clamp(0.4, 6.0);
+                    if lb.zoom <= 1.0 {
+                        lb.pan_x = 0.0;
+                        lb.pan_y = 0.0;
+                    }
+                }
+            }
+            EchoUiMessage::PanImageLightbox { dx, dy } => {
+                if let Some(ref mut lb) = self.state.image_lightbox {
+                    let max_pan = (lb.zoom * 1200.0).max(400.0);
+                    lb.pan_x = (lb.pan_x + dx).clamp(-max_pan, max_pan);
+                    lb.pan_y = (lb.pan_y + dy).clamp(-max_pan, max_pan);
+                }
+            }
+            EchoUiMessage::ResetImageLightboxZoom => {
+                if let Some(ref mut lb) = self.state.image_lightbox {
+                    lb.zoom = 1.0;
+                    lb.pan_x = 0.0;
+                    lb.pan_y = 0.0;
+                }
+            }
+            EchoUiMessage::CloseImageLightbox => {
+                if self.state.image_lightbox.is_some() {
+                    self.state.lightbox_closing = true;
+                    self.state.lightbox_spring.set_target(0.0);
+                    self.state.last_animation_instant = None;
+                }
+                return self.focus_composer_task();
+            }
+            EchoUiMessage::WindowOpened(id) => {
+                self.state.main_window_id = Some(id);
+                return window::get_raw_id::<EchoUiMessage>(id)
+                    .map(EchoUiMessage::WindowRawHandleReady);
+            }
+            EchoUiMessage::WindowRawHandleReady(raw_hwnd) => {
+                if raw_hwnd != 0 {
+                    self.state.native_window_raw_id = Some(raw_hwnd);
+                    enable_windows_emoji_ime(raw_hwnd);
+                    self.sync_windows_ime_caret();
+                }
+                return self.focus_composer_task();
+            }
+            EchoUiMessage::WindowFocused => {
+                self.state.window_is_focused = true;
+                self.state.sync_screen_share_preview_mode();
+                let mut tasks = Vec::new();
+                if let Some(raw_hwnd) = self.state.native_window_raw_id {
+                    enable_windows_emoji_ime(raw_hwnd);
+                    self.sync_windows_ime_caret();
+                } else {
+                    tasks.push(window::get_latest().then(|id_opt| match id_opt {
+                        Some(id) => window::get_raw_id::<EchoUiMessage>(id)
+                            .map(EchoUiMessage::WindowRawHandleReady),
+                        None => Task::none(),
+                    }));
+                }
+                if self.can_autofocus_composer() {
+                    tasks.push(self.focus_composer_task());
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
+                }
+            }
+            EchoUiMessage::WindowUnfocused => {
+                self.state.window_is_focused = false;
+                self.state.sync_screen_share_preview_mode();
+            }
+            EchoUiMessage::OsEmojiKeyCommitted(txt) => {
+                if self.can_accept_composer_text() && !txt.is_empty() {
+                    self.state.composer_input.push_str(&txt);
+                    return self.focus_composer_at_end_task();
+                }
+            }
+            EchoUiMessage::UnfocusedChatKeyTyped(txt) => {
+                if self.can_autofocus_composer() && !txt.is_empty() {
+                    self.state.composer_input.push_str(&txt);
+                    return self.focus_composer_at_end_task();
+                }
+            }
+            EchoUiMessage::SaveImageAs {
+                source_path,
+                suggested_name,
+            } => {
+                self.state.active_context_menu = None;
+                return Task::perform(
+                    save_image_dialog(PathBuf::from(source_path), suggested_name),
+                    EchoUiMessage::SaveImageFinished,
+                );
+            }
+            EchoUiMessage::SaveImageFinished(res) => match res {
+                Ok(msg) => {
+                    if !msg.is_empty() {
+                        self.state.status_banner = Some(msg);
+                    }
+                }
+                Err(err) => {
+                    self.state.status_banner = Some(err);
+                }
+            },
+            EchoUiMessage::CopyImageToClipboard(path_str) => {
+                self.state.active_context_menu = None;
+                self.copy_image_file_to_clipboard(&path_str);
+            }
+            EchoUiMessage::OpenExternalUrl(url_str) => {
+                open_safe_external_url(&url_str);
+            }
+            EchoUiMessage::LinkUnfurled(url_key, card_opt) => {
+                self.state.link_previews.insert(url_key, card_opt);
+            }
+            EchoUiMessage::ComposerPasted(pasted_full_text) => {
+                return self.handle_composer_pasted(pasted_full_text);
+            }
+            EchoUiMessage::ClipboardImageDownloaded(res) => match res {
+                Ok(path) => match StagedAttachment::from_path(path) {
+                    Ok(staged) => {
+                        self.state.staged_attachments.push(staged);
+                        self.state.status_banner = None;
+                    }
+                    Err(err) => {
+                        self.state.status_banner = Some(err);
+                    }
+                },
+                Err(err) => {
+                    self.state.status_banner = Some(err);
+                }
+            },
+
+            // ---------------- CORE WORKSPACE, ANIMATIONS & RESPONSIVE ----------------
+            EchoUiMessage::SwitchWorkspacePane(pane) => {
+                return self.transition_to_pane(pane);
+            }
+            EchoUiMessage::ToggleLeftSidebar => {
+                self.state.left_sidebar_open = !self.state.left_sidebar_open;
+                self.state
+                    .sidebar_spring
+                    .set_target(if self.state.left_sidebar_open { 1.0 } else { 0.0 });
+                self.state.last_animation_instant = None;
+            }
+            EchoUiMessage::WindowResized(width, height) => {
+                let was_overlay = self.state.responsive().overlay_sidebar;
+                self.state.window_width = width;
+                self.state.window_height = height;
+                self.state.viewport.viewport_height_px = (height - 220.0).max(240.0);
+                self.sync_windows_ime_caret();
+                let is_now_overlay = self.state.responsive().overlay_sidebar;
+                if !was_overlay && is_now_overlay && self.state.left_sidebar_open {
+                    self.state.left_sidebar_open = false;
+                    self.state.sidebar_spring.set_target(0.0);
+                    self.state.last_animation_instant = None;
+                }
+            }
+            EchoUiMessage::AnimationFrame(now_inst) => {
+                let dt = self
+                    .state
+                    .last_animation_instant
+                    .map_or(1.0 / 60.0, |prev| {
+                        now_inst
+                            .saturating_duration_since(prev)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.033_3)
+                    });
+                self.state.last_animation_instant = Some(now_inst);
+                self.state.sidebar_spring.step(dt);
+                self.state.inspector_spring.step(dt);
+                self.state.modal_spring.step(dt);
+                if self.state.modal_closing
+                    && (self.state.modal_spring.value() <= 0.002
+                        || self.state.modal_spring.is_at_rest())
+                {
+                    self.state.active_modal = ActiveModal::None;
+                    self.state.modal_closing = false;
+                    self.state.modal_blur_levels = None;
+                    self.state.hidden_morph_source = ModalSourceKind::None;
+                    self.state.modal_spring = DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                }
+                self.state.lightbox_spring.step(dt);
+                if self.state.lightbox_closing && self.state.lightbox_spring.value() <= 0.02 {
+                    self.state.image_lightbox = None;
+                    self.state.lightbox_closing = false;
+                    self.state.lightbox_spring = DampedSpring::new(0.0, SpringConfig::MODAL_POP);
+                }
+                self.state.reply_banner_spring.step(dt);
+                if self.state.reply_target_id.is_none()
+                    && self.state.reply_banner_spring.value() <= 0.02
+                {
+                    self.state.reply_banner_snapshot = None;
+                    self.state.reply_banner_spring =
+                        DampedSpring::new(0.0, SpringConfig::MODAL_POP);
+                }
+                self.state.nav_pill_spring.step(dt);
+                self.state.nav_pill_alpha_spring.step(dt);
+                let mut pane_slide_just_finished = false;
+                self.state.pane_slide_spring.step(dt);
+                if self.state.pane_slide_spring.is_at_rest()
+                    && self.state.pane_slide_snapshot.is_some()
+                {
+                    self.state.pane_slide_snapshot = None;
+                    pane_slide_just_finished = true;
+                }
+                self.state.chat_slide_spring.step(dt);
+                if self.state.chat_slide_spring.is_at_rest()
+                    && self.state.chat_slide_snapshot.is_some()
+                {
+                    self.state.chat_slide_snapshot = None;
+                }
+                let mut keep_chat_pinned = false;
+                if let Some(flight) = self.state.sending_flight.as_mut() {
+                    keep_chat_pinned = true;
+                    flight.spring.step(dt);
+                    if flight.spring.is_at_rest() {
+                        self.state.sending_flight = None;
+                    }
+                }
+                if !self.state.any_spring_active() {
+                    self.state.last_animation_instant = None;
+                }
+                if keep_chat_pinned {
+                    return scrollable::snap_to(
+                        self.state.chat_scroll_id.clone(),
+                        scrollable::RelativeOffset::END,
+                    );
+                }
+                if pane_slide_just_finished
+                    && self.state.active_pane == ActiveWorkspacePane::ChatFeed
+                {
+                    return self.focus_composer_at_end_task();
+                }
+            }
+            EchoUiMessage::ClockTick => {
+                self.state.now = Local::now();
+                if self.state.is_authenticated {
+                    return self.spawn_sync_workspace();
+                }
+            }
+            EchoUiMessage::ChatFeedScrolled(offset_y, max_y) => {
+                self.state.viewport.scroll_offset_px = offset_y.max(0.0);
+                self.state.chat_scroll_max_y = max_y.max(0.0);
+            }
+            EchoUiMessage::StartChatAutoScroll(origin) => {
+                if self.state.chat_autoscroll_active {
+                    self.state.chat_autoscroll_active = false;
+                    self.state.chat_autoscroll_origin = None;
+                    self.state.chat_autoscroll_cursor = None;
+                    self.state.chat_autoscroll_last_tick = None;
+                } else if self.state.is_authenticated
+                    && self.state.active_pane == ActiveWorkspacePane::ChatFeed
+                    && matches!(self.state.active_modal, ActiveModal::None)
+                    && self.state.active_context_menu.is_none()
+                    && self.state.image_lightbox.is_none()
+                    && self.state.call_fullscreen_video.is_none()
+                {
+                    self.state.chat_autoscroll_active = true;
+                    self.state.chat_autoscroll_origin = Some(origin);
+                    self.state.chat_autoscroll_cursor = Some(origin);
+                    self.state.chat_autoscroll_last_tick = None;
+                }
+            }
+            EchoUiMessage::ChatAutoScrollCursorMoved(pos) => {
+                if self.state.chat_autoscroll_active {
+                    if self.state.chat_autoscroll_origin.is_none() {
+                        self.state.chat_autoscroll_origin = Some(pos);
+                    }
+                    self.state.chat_autoscroll_cursor = Some(pos);
+                }
+            }
+            EchoUiMessage::ChatAutoScrollTick(now_inst) => {
+                if !self.state.chat_autoscroll_active {
+                    return Task::none();
+                }
+                let dt = self
+                    .state
+                    .chat_autoscroll_last_tick
+                    .map_or(1.0 / 60.0, |prev| {
+                        now_inst
+                            .saturating_duration_since(prev)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.05)
+                    });
+                self.state.chat_autoscroll_last_tick = Some(now_inst);
+
+                if let (Some(origin), Some(cursor)) = (
+                    self.state.chat_autoscroll_origin,
+                    self.state.chat_autoscroll_cursor,
+                ) {
+                    let dy = cursor.y - origin.y;
+                    let deadzone = 8.0_f32;
+                    if dy.abs() > deadzone {
+                        let mag = dy.abs() - deadzone;
+                        // Smooth browser-like progressive speed: gentle near anchor, swift further away
+                        let speed_px_per_sec = (mag * 3.8 + mag.powf(1.45) * 1.15).min(4500.0);
+                        let delta = dy.signum() * speed_px_per_sec * dt;
+                        if delta.abs() > 0.05 {
+                            // `scroll_by` applies a relative delta directly inside Iced's authoritative
+                            // Scrollable state (clamped safely within `[0, max_scroll]`) — ZERO teleport,
+                            // ZERO stale offset after `snap_to(END)`, and ZERO jump to top at bottom!
+                            return scrollable::scroll_by(
+                                self.state.chat_scroll_id.clone(),
+                                scrollable::AbsoluteOffset { x: 0.0, y: delta },
+                            );
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::CancelChatAutoScroll => {
+                self.state.chat_autoscroll_active = false;
+                self.state.chat_autoscroll_origin = None;
+                self.state.chat_autoscroll_cursor = None;
+                self.state.chat_autoscroll_last_tick = None;
+            }
+            EchoUiMessage::SetModalCalendarView(show) => {
+                self.state.modal_show_calendar = show;
+                if show {
+                    return self.spawn_sync_workspace();
+                }
+            }
+            EchoUiMessage::NavigateModalCalendarMonth(delta) => {
+                let total_months = self.state.modal_cal_year * 12
+                    + i32::try_from(self.state.modal_cal_month).unwrap_or(11)
+                    - 1
+                    + delta;
+                self.state.modal_cal_year = total_months.div_euclid(12);
+                self.state.modal_cal_month =
+                    u32::try_from(total_months.rem_euclid(12) + 1).unwrap_or(11);
+                self.state.modal_cal_day = 1;
+            }
+            EchoUiMessage::SelectModalCalendarDay(day) => {
+                self.state.modal_cal_day = day;
+            }
+            EchoUiMessage::CloseModal => {
+                if self.state.chat_autoscroll_active {
+                    self.state.chat_autoscroll_active = false;
+                    self.state.chat_autoscroll_origin = None;
+                    self.state.chat_autoscroll_cursor = None;
+                    self.state.chat_autoscroll_last_tick = None;
+                    return Task::none();
+                }
+                if self.state.is_recording_voice {
+                    self.state.audio_engine.cancel_voice_note_recording();
+                    self.state.is_recording_voice = false;
+                    self.state.voice_record_elapsed_secs = 0.0;
+                    self.state.voice_record_bars.clear();
+                } else if self.state.active_context_menu.is_some() {
+                    self.state.active_context_menu = None;
+                } else if self.state.image_lightbox.is_some() && !self.state.lightbox_closing {
+                    self.state.lightbox_closing = true;
+                    self.state.lightbox_spring.set_target(0.0);
+                    self.state.last_animation_instant = None;
+                } else if self.state.call_fullscreen_video.is_some() {
+                    self.state.call_fullscreen_video = None;
+                } else if self.state.emoji_picker_open {
+                    self.state.emoji_picker_open = false;
+                } else {
+                    self.close_modal_animated();
+                }
+                self.state.status_banner = None;
+                return self.focus_composer_task();
+            }
+            EchoUiMessage::OpenContextMenu(target) => {
+                let mut load_task = Task::none();
+                if let ContextMenuTarget::Conversation(ref cid) = target {
+                    if self.state.active_conversacion_id != *cid {
+                        self.state.active_conversacion_id = cid.clone();
+                        load_task = self.spawn_load_active_conversation();
+                    }
+                }
+                self.state.active_context_menu = Some(target);
+                return load_task;
+            }
+            EchoUiMessage::CloseContextMenu => {
+                self.state.active_context_menu = None;
+            }
+            other => {
+                return self.update_workspace_actions(other);
+            }
+        }
+        Task::none()
+    }
+
+    /// Subscribes to keyboard shortcuts, Windows `Win + .` OS emoji input, window focus/resizes,
+    /// clock ticks, VSync animation frames, and adaptive real-time WS/P2P/video polling.
+    pub fn subscription(&self) -> Subscription<EchoUiMessage> {
+        let input_sub = event::listen_with(|ev, status, _id| match ev {
+            iced::Event::Window(window::Event::Focused) => Some(EchoUiMessage::WindowFocused),
+            iced::Event::Window(window::Event::Unfocused) => Some(EchoUiMessage::WindowUnfocused),
+            iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                LAST_CURSOR_X_BITS.store(position.x.to_bits(), Ordering::Relaxed);
+                LAST_CURSOR_Y_BITS.store(position.y.to_bits(), Ordering::Relaxed);
+                None
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
+                if status == event::Status::Ignored =>
+            {
+                let origin = iced::Point::new(
+                    f32::from_bits(LAST_CURSOR_X_BITS.load(Ordering::Relaxed)),
+                    f32::from_bits(LAST_CURSOR_Y_BITS.load(Ordering::Relaxed)),
+                );
+                Some(EchoUiMessage::StartChatAutoScroll(origin))
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                text,
+                ..
+            }) => {
+                if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
+                    return Some(EchoUiMessage::CloseModal);
+                }
+                if modifiers.command() {
+                    if let keyboard::Key::Character(ref c) = key {
+                        if c.eq_ignore_ascii_case("v") && status == event::Status::Ignored {
+                            return Some(EchoUiMessage::HandleCtrlVPaste);
+                        }
+                        if c == "." {
+                            return Some(EchoUiMessage::ToggleEmojiPicker);
+                        }
+                    }
+                    return None;
+                }
+                if !modifiers.alt() {
+                    if let Some(txt) = text {
+                        let s = txt.as_str();
+                        if contains_emoji_or_symbol(s) {
+                            if status == event::Status::Ignored {
+                                return Some(EchoUiMessage::OsEmojiKeyCommitted(s.to_owned()));
+                            }
+                            // `iced::widget::text_input` only inserts the first char of `text`
+                            // when capturing a key event, dropping variation selectors / ZWJ tails.
+                            let mut chars = s.chars();
+                            let _ = chars.next();
+                            let remainder = chars.as_str();
+                            if !remainder.is_empty() {
+                                return Some(EchoUiMessage::OsEmojiKeyCommitted(
+                                    remainder.to_owned(),
+                                ));
+                            }
+                        } else if status == event::Status::Ignored
+                            && !s.is_empty()
+                            && !s.chars().any(char::is_control)
+                        {
+                            return Some(EchoUiMessage::UnfocusedChatKeyTyped(s.to_owned()));
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        });
+
+        let open_sub = window::open_events().map(EchoUiMessage::WindowOpened);
+
+        let resize_sub = window::resize_events()
+            .map(|(_id, size)| EchoUiMessage::WindowResized(size.width, size.height));
+
+        let clock_sub =
+            iced::time::every(CLOCK_REFRESH_INTERVAL).map(|_| EchoUiMessage::ClockTick);
+
+        let mut subs = vec![input_sub, open_sub, resize_sub, clock_sub];
+
+        if self.state.any_spring_active() {
+            subs.push(window::frames().map(EchoUiMessage::AnimationFrame));
+        }
+
+        if self.state.chat_autoscroll_active {
+            subs.push(window::frames().map(EchoUiMessage::ChatAutoScrollTick));
+        }
+
+        if self.state.is_authenticated {
+            let video_ui_visible = self.state.window_is_focused
+                && (self.state.call_fullscreen_video.is_some()
+                    || self.state.active_pane == ActiveWorkspacePane::SpatialRoom3D);
+            let live_video_active = video_ui_visible
+                && (self.state.screen_capture.is_some()
+                    || self.state.webcam_capture.is_some()
+                    || !self.state.remote_screen_frames.is_empty()
+                    || !self.state.remote_webcam_frames.is_empty());
+
+            if live_video_active {
+                // VSync-paced UI refresh ONLY while Echo is focused & displaying live video!
+                // When Echo is behind a fullscreen game (e.g. War Thunder), UI stays at 0% redraw cost
+                // while the background DXGI + GPU HW ASIC thread streams at full 60/90/120 FPS!
+                subs.push(window::frames().map(|_| EchoUiMessage::PollRealtimeTick));
+            } else {
+                let poll_dur = if matches!(self.state.call_phase, CallSessionPhase::Idle) {
+                    IDLE_WS_POLL_INTERVAL
+                } else {
+                    CALL_POLL_INTERVAL
+                };
+                subs.push(iced::time::every(poll_dur).map(|_| EchoUiMessage::PollRealtimeTick));
+            }
+
+            let has_active_gif = self
+                .state
+                .image_lightbox
+                .as_ref()
+                .is_some_and(|lb| lb.format_label == "GIF")
+                || (self.state.active_pane == ActiveWorkspacePane::ChatFeed
+                    && self.state.mensajes.iter().any(|m| {
+                        m.parsed_attachment().is_some_and(|a| {
+                            a.format_label() == "GIF"
+                                && self
+                                    .state
+                                    .attachment_cache
+                                    .get(&a.file_path)
+                                    .is_some_and(|p| {
+                                        self.state
+                                            .gif_animations
+                                            .get(&p.display().to_string())
+                                            .is_some_and(Option::is_some)
+                                    })
+                        })
+                    }));
+            let need_media_tick = self.state.window_is_focused
+                && (self.state.is_recording_voice
+                    || self
+                        .state
+                        .active_voice_playback
+                        .as_ref()
+                        .is_some_and(|p| p.is_playing)
+                    || self.state.highlighted_message.is_some()
+                    || has_active_gif);
+            if need_media_tick {
+                subs.push(
+                    iced::time::every(Duration::from_millis(33)).map(|_| EchoUiMessage::MediaUiTick),
+                );
+            }
+        }
+
+        Subscription::batch(subs)
+    }
+
+    /// Renders either the Login/Registration screen or the full Responsive Floating-Island Workspace
+    /// layered with modals, right-click context menus, incoming/outgoing call overlays, and status toasts.
+    #[must_use]
+    pub fn view(&self) -> Element<'_, EchoUiMessage> {
+        if !self.state.is_authenticated {
+            return render_auth_screen(&self.state);
+        }
+
+        let metrics = self.state.responsive();
+        let sidebar_t = self.state.sidebar_spring.value().clamp(0.0, 1.0);
+        let animated_sidebar_w = metrics.sidebar_target_width * sidebar_t;
+
+        let top_nav = render_top_nav_island(&self.state);
+        let right_main_island_raw = match self.state.active_pane {
+            ActiveWorkspacePane::ChatFeed => render_chat_workspace(&self.state),
+            ActiveWorkspacePane::FriendsAndRequests => render_friends_view(&self.state),
+            ActiveWorkspacePane::SpatialRoom3D => render_spatial_room_view(&self.state),
+            ActiveWorkspacePane::SocialCalendar => render_calendar_view(&self.state),
+        };
+
+        // Apply horizontal top-tab slide transitions EXCLUSIVELY to the right panel so the left
+        // conversation sidebar ("Mensajes") and top floating pills remain completely stationary.
+        let pane_slide_progress = self.state.pane_slide_spring.value().clamp(0.0, 1.0);
+        let right_main_island: Element<'_, EchoUiMessage> = container(slide_transition(
+            right_main_island_raw,
+            self.state.pane_slide_snapshot.clone(),
+            pane_slide_progress,
+            SlideAxis::Horizontal,
+            self.state.pane_slide_dir,
+        ))
+        .id(self.state.workspace_body_id.clone())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+
+        let workspace_body: Element<'_, EchoUiMessage> = if metrics.overlay_sidebar {
+            if animated_sidebar_w > 1.0 {
+                let drawer_sidebar =
+                    render_sidebar(&self.state, animated_sidebar_w, metrics.sidebar_target_width);
+                let scrim = mouse_area(
+                    container(Space::new(Length::Fill, Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(sidebar_drawer_scrim_style(0.55 * sidebar_t)),
+                )
+                .on_press(EchoUiMessage::ToggleLeftSidebar);
+
+                let drawer_overlay = row![drawer_sidebar, Space::with_width(Length::Fill)]
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                stack![right_main_island, scrim, drawer_overlay]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                right_main_island
+            }
+        } else {
+            let mut two_islands_row = row![].width(Length::Fill).height(Length::Fill);
+            if animated_sidebar_w > 1.0 {
+                let left_sidebar_island =
+                    render_sidebar(&self.state, animated_sidebar_w, metrics.sidebar_target_width);
+                let animated_gap = metrics.island_gap * sidebar_t;
+                two_islands_row = two_islands_row
+                    .push(left_sidebar_island)
+                    .push(Space::with_width(Length::Fixed(animated_gap)));
+            }
+            two_islands_row = two_islands_row.push(right_main_island);
+            two_islands_row.into()
+        };
+
+        let inner_column = column![top_nav, workspace_body]
+            .spacing(if metrics.overlay_sidebar { 8 } else { 12 })
+            .padding([metrics.outer_pad_v, metrics.outer_pad_h])
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let centered_shell: Element<'_, EchoUiMessage> =
+            if let Some(max_w) = metrics.workspace_max_width {
+                container(inner_column)
+                    .max_width(max_w)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                inner_column.into()
+            };
+
+        let mut layers: Vec<Element<'_, EchoUiMessage>> = vec![container(centered_shell)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .style(obsidian_backdrop_style)
+            .into()];
+
+        if let Some(call_fs) = render_call_fullscreen_overlay(&self.state) {
+            layers.push(call_fs);
+        }
+        if let Some(autoscroll_ov) = render_chat_autoscroll_overlay(&self.state) {
+            layers.push(autoscroll_ov);
+        }
+        if let Some(lightbox) = render_image_lightbox(&self.state) {
+            layers.push(lightbox);
+        }
+        if let Some(modal) = render_active_modal(&self.state) {
+            layers.push(modal);
+        }
+        if let Some(ctx) = render_context_menu_overlay(&self.state) {
+            layers.push(ctx);
+        }
+        if let Some(call_ov) = render_call_ringing_overlay(&self.state) {
+            layers.push(call_ov);
+        }
+        if let Some(ref banner) = self.state.status_banner {
+            let toast = container(
+                mouse_area(
+                    container(
+                        row![
+                            text(banner).size(12).color(TEXT_PRIMARY),
+                            Space::with_width(10),
+                            text("(cerrar)").size(11).color(ACCENT_RESONANCE_CYAN),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([9, 16])
+                    .clip(true)
+                    .style(modal_card_style),
+                )
+                .on_press(EchoUiMessage::CloseModal),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(18)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::End)
+            .into();
+            layers.push(toast);
+        }
+
+        // Always return a `Stack` root (even when `layers.len() == 1`) so Iced's `Tree::diff`
+        // NEVER recreates `layers[0]` or resets `Scrollable` offsets when overlays mount/unmount!
+        stack(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    // =========================================================================
+    // AUTHENTICATION HANDLERS
+    // =========================================================================
+
+    fn handle_submit_login(&mut self) -> Task<EchoUiMessage> {
+        if self.state.auth_busy {
+            return Task::none();
+        }
+        let email = self.state.auth_email_input.trim().to_owned();
+        let password = self.state.auth_password_input.clone();
+        if email.is_empty() || password.is_empty() {
+            self.state.auth_error = Some("Introduce tu correo/@usuario y contraseña.".to_owned());
+            return Task::none();
+        }
+
+        self.state.auth_busy = true;
+        self.state.auth_error = None;
+        self.state.server_url_input = DEFAULT_SERVER_URL.to_owned();
+        let api = EchoApiClient::new(DEFAULT_SERVER_URL, None);
+
+        Task::perform(
+            async move { api.login(&email, &password).await },
+            EchoUiMessage::AuthResult,
+        )
+    }
+
+    fn handle_submit_register(&mut self) -> Task<EchoUiMessage> {
+        if self.state.auth_busy {
+            return Task::none();
+        }
+        let nombre = self.state.auth_name_input.trim().to_owned();
+        let handle = self.state.auth_handle_input.trim().to_owned();
+        let correo = self.state.auth_email_input.trim().to_owned();
+        let pass = self.state.auth_password_input.clone();
+        let pass_confirm = self.state.auth_password_confirm_input.clone();
+
+        if nombre.len() < 2 {
+            self.state.auth_error = Some("El nombre debe tener al menos 2 caracteres.".to_owned());
+            return Task::none();
+        }
+        if handle.trim_start_matches('@').len() < 3 {
+            self.state.auth_error =
+                Some("El @usuario debe tener al menos 3 caracteres.".to_owned());
+            return Task::none();
+        }
+        if !correo.contains('@') || !correo.contains('.') {
+            self.state.auth_error = Some("Introduce un correo electrónico válido.".to_owned());
+            return Task::none();
+        }
+        if pass.len() < 8 {
+            self.state.auth_error =
+                Some("La contraseña debe tener al menos 8 caracteres.".to_owned());
+            return Task::none();
+        }
+        if pass != pass_confirm {
+            self.state.auth_error = Some("Las contraseñas no coinciden.".to_owned());
+            return Task::none();
+        }
+
+        self.state.auth_busy = true;
+        self.state.auth_error = None;
+        let bio = if self.state.auth_bio_input.trim().is_empty() {
+            None
+        } else {
+            Some(self.state.auth_bio_input.trim().to_owned())
+        };
+        let color = self.state.auth_color_input.clone();
+        let avatar_file = self.state.auth_avatar_file.clone();
+        self.state.server_url_input = DEFAULT_SERVER_URL.to_owned();
+        let api = EchoApiClient::new(DEFAULT_SERVER_URL, None);
+        let base_url = api.base_url().to_owned();
+
+        Task::perform(
+            async move {
+                let mut auth_resp = api
+                    .register(
+                        &nombre,
+                        &handle,
+                        &correo,
+                        &pass,
+                        bio.as_deref(),
+                        Some(&color),
+                    )
+                    .await?;
+
+                // If user picked a profile photo during registration, upload it immediately
+                if let Some(photo_path) = avatar_file {
+                    let authed_api = EchoApiClient::new(&base_url, Some(auth_resp.token.clone()));
+                    if let Ok(av) = authed_api.upload_avatar(&photo_path).await {
+                        auth_resp.user.url_foto_perfil = Some(av.url_foto_perfil);
+                    }
+                }
+                Ok(auth_resp)
+            },
+            EchoUiMessage::AuthResult,
+        )
+    }
+
+    fn handle_auth_result(&mut self, res: Result<AuthResponse, String>) -> Task<EchoUiMessage> {
+        self.state.auth_busy = false;
+        self.state.auth_validating_saved_session = false;
+        match res {
+            Ok(auth) => {
+                let server_url = DEFAULT_SERVER_URL.to_owned();
+                save_session(&SavedSession {
+                    server_url: server_url.clone(),
+                    token: auth.token.clone(),
+                    user_id: auth.user.id.clone(),
+                });
+
+                self.state.auth_error = None;
+                self.state.auth_password_input.clear();
+                self.state.auth_password_confirm_input.clear();
+                self.state.auth_avatar_file = None;
+                self.state.auth_avatar_preview_handle = None;
+                self.state.local_user = dto_to_usuario(auth.user);
+                self.state.api = EchoApiClient::new(&server_url, Some(auth.token.clone()));
+                self.state.ws = Some(WsConnectionHandle::spawn(
+                    self.state.api.ws_url(),
+                    auth.token,
+                ));
+                self.state.is_authenticated = true;
+                info!(user = %self.state.local_user.id_publico, "Authenticated with echo-server");
+                self.spawn_sync_workspace()
+            }
+            Err(err) => {
+                self.state.auth_error = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_saved_session_validated(
+        &mut self,
+        res: Result<echo_net::protocol::UsuarioDto, String>,
+    ) -> Task<EchoUiMessage> {
+        self.state.auth_validating_saved_session = false;
+        self.state.auth_busy = false;
+        match res {
+            Ok(user_dto) => {
+                self.state.local_user = dto_to_usuario(user_dto);
+                if let Some(tok) = self.state.api.token().map(str::to_owned) {
+                    self.state.ws = Some(WsConnectionHandle::spawn(self.state.api.ws_url(), tok));
+                }
+                self.state.is_authenticated = true;
+                self.state.auth_error = None;
+                info!(user = %self.state.local_user.id_publico, "Restored saved session");
+                self.spawn_sync_workspace()
+            }
+            Err(err) => {
+                clear_saved_session();
+                self.state.api = EchoApiClient::new(&self.state.server_url_input, None);
+                self.state.auth_error = Some(format!(
+                    "Sesión anterior cerrada o servidor inaccesible ({err}). Inicia sesión de nuevo."
+                ));
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_logout(&mut self) -> Task<EchoUiMessage> {
+        let api = self.state.api.clone();
+        clear_saved_session();
+        self.state.clear_for_logout();
+        Task::perform(
+            async move {
+                let _ = api.logout().await;
+                Ok(None)
+            },
+            EchoUiMessage::NetworkActionResult,
+        )
+    }
+
+    // =========================================================================
+    // ONLINE SYNC, MESSAGES & MEDIA DOWNLOAD CACHING
+    // =========================================================================
+
+    fn spawn_sync_workspace(&self) -> Task<EchoUiMessage> {
+        if !self.state.is_authenticated {
+            return Task::none();
+        }
+        let api = self.state.api.clone();
+        Task::perform(
+            async move { api.sync_workspace().await },
+            EchoUiMessage::WorkspaceSynced,
+        )
+    }
+
+    fn spawn_load_active_conversation(&self) -> Task<EchoUiMessage> {
+        if !self.state.is_authenticated || self.state.active_conversacion_id.is_empty() {
+            return Task::none();
+        }
+        self.spawn_load_conversation(self.state.active_conversacion_id.clone())
+    }
+
+    fn spawn_load_conversation(&self, conv_id: String) -> Task<EchoUiMessage> {
+        if !self.state.is_authenticated || conv_id.is_empty() {
+            return Task::none();
+        }
+        let api = self.state.api.clone();
+        let conv_id_cb = conv_id.clone();
+        let tag = self.state.active_cluster_filter.clone();
+        let q = self.state.search_query.clone();
+
+        Task::perform(
+            async move {
+                let msgs = api
+                    .list_messages(&conv_id, tag.as_deref(), Some(&q))
+                    .await?;
+                let parts = api.list_participants(&conv_id).await?;
+                Ok((msgs, parts))
+            },
+            move |res| EchoUiMessage::ActiveConvLoaded(conv_id_cb.clone(), res),
+        )
+    }
+
+    fn spawn_prefetch_conversation(&self, conv_id: String) -> Task<EchoUiMessage> {
+        if !self.state.is_authenticated || conv_id.is_empty() {
+            return Task::none();
+        }
+        let api = self.state.api.clone();
+        let conv_id_cb = conv_id.clone();
+        Task::perform(
+            async move {
+                let msgs = api.list_messages(&conv_id, None, None).await?;
+                let parts = api.list_participants(&conv_id).await?;
+                Ok((msgs, parts))
+            },
+            move |res| EchoUiMessage::ConvPrefetched(conv_id_cb.clone(), res),
+        )
+    }
+
+    fn handle_workspace_synced(
+        &mut self,
+        res: Result<echo_net::protocol::WorkspaceSnapshotDto, String>,
+    ) -> Task<EchoUiMessage> {
+        match res {
+            Ok(snap) => {
+                let was_empty = self.state.active_conversacion_id.is_empty();
+                self.state.apply_workspace_snapshot(snap);
+                let mut tasks = Vec::new();
+                for url in self.state.uncached_avatar_urls() {
+                    tasks.push(spawn_download_avatar(self.state.api.clone(), url));
+                }
+                if !self.state.active_conversacion_id.is_empty() {
+                    tasks.push(self.spawn_load_active_conversation());
+                    if was_empty && self.state.search_query.is_empty() {
+                        tasks.push(self.focus_composer_task());
+                    }
+                    // Quietly prefetch other sidebar conversations into RAM cache so vertical
+                    // chat-to-chat slide transitions reveal real messages at 0 ms with zero pop-in.
+                    for c in self.state.conversaciones.iter().take(12) {
+                        if c.id != self.state.active_conversacion_id
+                            && !self.state.cached_messages_by_conv.contains_key(&c.id)
+                        {
+                            tasks.push(self.spawn_prefetch_conversation(c.id.clone()));
+                        }
+                    }
+                } else {
+                    self.state.mensajes.clear();
+                    self.state.participantes.clear();
+                    self.state.comparison_participantes.clear();
+                }
+                Task::batch(tasks)
+            }
+            Err(err) => {
+                warn!(error = %err, "Workspace sync failed");
+                self.state.status_banner = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_active_conv_loaded(
+        &mut self,
+        conv_id: &str,
+        res: Result<
+            (
+                Vec<echo_net::protocol::MensajeDto>,
+                Vec<echo_net::protocol::ParticipanteDto>,
+            ),
+            String,
+        >,
+    ) -> Task<EchoUiMessage> {
+        let Ok((msgs, parts)) = res else {
+            return Task::none();
+        };
+        let mapped_msgs: Vec<_> = msgs.into_iter().map(dto_to_mensaje).collect();
+        let mapped_parts: Vec<_> = parts.into_iter().map(dto_to_participante).collect();
+        if self.state.active_cluster_filter.is_none() && self.state.search_query.trim().is_empty() {
+            self.state
+                .cached_messages_by_conv
+                .insert(conv_id.to_owned(), mapped_msgs.clone());
+        }
+        self.state
+            .cached_participants_by_conv
+            .insert(conv_id.to_owned(), mapped_parts.clone());
+
+        if conv_id != self.state.active_conversacion_id {
+            if conv_id == self.state.calendar_compare_conv_id {
+                self.state.comparison_participantes = mapped_parts;
+            }
+            return Task::none();
+        }
+
+        let prev_last_id = self.state.mensajes.last().map(|m| m.id.clone());
+        let prev_empty = self.state.mensajes.is_empty();
+        self.state.mensajes = mapped_msgs;
+        let new_last_id = self.state.mensajes.last().map(|m| m.id.clone());
+        let should_snap_bottom = prev_empty || prev_last_id != new_last_id;
+        self.state.participantes = mapped_parts;
+        if self.state.calendar_compare_conv_id == conv_id
+            || self.state.calendar_compare_conv_id.is_empty()
+        {
+            self.state
+                .comparison_participantes
+                .clone_from(&self.state.participantes);
+        }
+
+        let mut clusters = BTreeSet::new();
+        for m in &self.state.mensajes {
+            for tag in &m.etiquetas_cluster {
+                clusters.insert(tag.clone());
+            }
+        }
+        self.state.available_clusters = clusters.into_iter().collect();
+        self.state.rebuild_known_users();
+
+        let mut tasks = Vec::new();
+        for url in self.state.uncached_avatar_urls() {
+            tasks.push(spawn_download_avatar(self.state.api.clone(), url));
+        }
+
+        // Download any remote attachments referenced in the loaded messages into local cache,
+        // decode already-cached animated GIFs, and build rounded-corner GPU textures for images.
+        for m in &self.state.mensajes {
+            if let Some(att) = m.parsed_attachment() {
+                let fmt = att.format_label();
+                let is_gif = fmt == "GIF";
+                let is_raster = att.is_image && !is_gif && fmt != "SVG" && fmt != "HEIC" && fmt != "JPEG-XL";
+                if att.file_path.starts_with("/api/v1/attachments/") {
+                    if let Some(cached_path) = self.state.attachment_cache.get(&att.file_path) {
+                        if cached_path.exists() {
+                            let key = cached_path.display().to_string();
+                            if is_gif && !self.state.gif_animations.contains_key(&key) {
+                                self.state.gif_animations.insert(key.clone(), None);
+                                tasks.push(spawn_decode_gif_frames(key, cached_path.clone()));
+                            } else if is_raster
+                                && !self.state.rounded_image_handles.contains_key(&key)
+                            {
+                                self.state.rounded_image_handles.insert(key.clone(), None);
+                                tasks.push(spawn_build_rounded_image(key, cached_path.clone()));
+                            }
+                        }
+                    } else {
+                        tasks.push(spawn_download_attachment(
+                            self.state.api.clone(),
+                            att.file_path,
+                            att.file_name,
+                        ));
+                    }
+                } else {
+                    let p = PathBuf::from(&att.file_path);
+                    if p.exists() {
+                        if is_gif && !self.state.gif_animations.contains_key(&att.file_path) {
+                            self.state.gif_animations.insert(att.file_path.clone(), None);
+                            tasks.push(spawn_decode_gif_frames(att.file_path, p));
+                        } else if is_raster
+                            && !self.state.rounded_image_handles.contains_key(&att.file_path)
+                        {
+                            self.state
+                                .rounded_image_handles
+                                .insert(att.file_path.clone(), None);
+                            tasks.push(spawn_build_rounded_image(att.file_path, p));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unfurl YouTube, Instagram, TikTok, and Twitter/X links asynchronously
+        let urls_to_unfurl = self.collect_unfetched_social_urls();
+        for url in urls_to_unfurl {
+            self.state.link_previews.insert(url.clone(), None);
+            tasks.push(spawn_unfurl_social_link(url));
+        }
+
+        if should_snap_bottom {
+            tasks.push(scrollable::snap_to(
+                self.state.chat_scroll_id.clone(),
+                scrollable::RelativeOffset::END,
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn handle_message_sent_result(
+        &mut self,
+        res: Result<echo_net::protocol::MensajeDto, String>,
+    ) -> Task<EchoUiMessage> {
+        match res {
+            Ok(msg_dto) => {
+                let detail = dto_to_mensaje(msg_dto);
+                let msg_id = detail.id.clone();
+                let body_preview = detail.plain_text_display();
+                let reply_author = detail.respuesta_autor_nombre.clone();
+                let reply_snippet = detail
+                    .respuesta_contenido_preview
+                    .as_deref()
+                    .map(|s| s.chars().take(72).collect());
+
+                if let Some(cached) = self
+                    .state
+                    .cached_messages_by_conv
+                    .get_mut(&detail.id_conversacion)
+                {
+                    if !cached.iter().any(|m| m.id == detail.id) {
+                        cached.push(detail.clone());
+                    }
+                }
+                if detail.id_conversacion == self.state.active_conversacion_id {
+                    if !self.state.mensajes.iter().any(|m| m.id == detail.id) {
+                        self.state.mensajes.push(detail.clone());
+                    }
+                    self.start_send_flight_animation(
+                        msg_id,
+                        body_preview,
+                        reply_author,
+                        reply_snippet,
+                    );
+                }
+
+                let mut tasks = vec![
+                    self.spawn_sync_workspace(),
+                    scrollable::snap_to(
+                        self.state.chat_scroll_id.clone(),
+                        scrollable::RelativeOffset::END,
+                    ),
+                    self.focus_composer_task(),
+                ];
+                if let Some(att) = detail.parsed_attachment() {
+                    if att.file_path.starts_with("/api/v1/attachments/") {
+                        tasks.push(spawn_download_attachment(
+                            self.state.api.clone(),
+                            att.file_path,
+                            att.file_name,
+                        ));
+                    }
+                } else {
+                    for url in extract_urls_from_text(&detail.contenido) {
+                        if is_rich_social_platform(&url)
+                            && !self.state.link_previews.contains_key(&url)
+                        {
+                            self.state.link_previews.insert(url.clone(), None);
+                            tasks.push(spawn_unfurl_social_link(url));
+                        }
+                    }
+                }
+                Task::batch(tasks)
+            }
+            Err(err) => {
+                self.state.status_banner = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    // =========================================================================
+    // REAL-TIME WEBSOCKET, RINGTONE, P2P MEDIA, WEBCAM & SCREEN SHARE LOOP
+    // =========================================================================
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_poll_realtime_tick(&mut self) -> Task<EchoUiMessage> {
+        let mut need_sync = false;
+        let mut need_scroll = false;
+        let mut download_tasks = Vec::new();
+
+        // 0. Drain any emojis / Unicode text committed from the native Windows `Win + .` panel!
+        let ime_commits = drain_windows_ime_commits();
+        if !ime_commits.is_empty() && self.can_accept_composer_text() {
+            for committed in ime_commits {
+                self.state.composer_input.push_str(&committed);
+            }
+            download_tasks.push(self.focus_composer_at_end_task());
+        }
+
+        // 1. Drain incoming WebSocket events
+        let ws_events = self
+            .state
+            .ws
+            .as_ref()
+            .map_or_else(Vec::new, WsConnectionHandle::drain_events);
+
+        for ev in ws_events {
+            match ev {
+                WsClientEvent::Connected => {
+                    self.state.ws_connected = true;
+                }
+                WsClientEvent::Disconnected(_) => {
+                    self.state.ws_connected = false;
+                }
+                WsClientEvent::Packet(pkt) => {
+                    self.handle_ws_packet(
+                        pkt,
+                        &mut need_sync,
+                        &mut need_scroll,
+                        &mut download_tasks,
+                    );
+                }
+            }
+        }
+
+        // 2. Capture local webcam frame (zero-copy GPU texture handle + P2P send when active)
+        if let Some(ref cam) = self.state.webcam_capture {
+            if let Some(frame) = cam.take_latest_frame() {
+                if matches!(self.state.call_phase, CallSessionPhase::Active { .. }) {
+                    if let Some(ref p2p) = self.state.p2p {
+                        p2p.send_video_jpeg(false, &frame.jpeg);
+                    }
+                }
+                self.state.local_webcam_frame =
+                    Some(LiveVideoFrame::from_rgba(frame.width, frame.height, frame.rgba));
+            }
+        }
+
+        // 3. Local screen share preview (encoded HW packets are sent directly from the background
+        //    GPU encoder thread to P2P UDP with zero UI-thread stalling!)
+        if let Some(ref scr) = self.state.screen_capture {
+            if let Some((w, h, rgba)) = scr.take_latest_preview() {
+                self.state.local_screen_frame = Some(LiveVideoFrame::from_rgba(w, h, rgba));
+            }
+        }
+
+        // 4. Direct P2P Hi-Fi Audio RX + Hardware-Decoded Video RX pump during an Active Call
+        //    (Outbound mic audio is sent every 10 ms directly from `echo-audio-tx` at exact user Hz/bits!)
+        if matches!(self.state.call_phase, CallSessionPhase::Active { .. }) {
+            if let Some(ref p2p) = self.state.p2p {
+                for incoming in p2p.drain_incoming() {
+                    match incoming {
+                        P2pIncomingMedia::AudioPcm {
+                            user_id,
+                            sample_rate_hz,
+                            samples,
+                        } => {
+                            self.state
+                                .audio_engine
+                                .push_remote_pcm(&user_id, sample_rate_hz, &samples);
+                        }
+                        P2pIncomingMedia::WebcamFrame {
+                            user_id,
+                            jpeg_bytes,
+                        } => {
+                            self.state
+                                .remote_video_decoder
+                                .submit_packet(user_id, false, jpeg_bytes);
+                        }
+                        P2pIncomingMedia::ScreenFrame {
+                            user_id,
+                            jpeg_bytes,
+                        } => {
+                            self.state
+                                .remote_video_decoder
+                                .submit_packet(user_id, true, jpeg_bytes);
+                        }
+                    }
+                }
+            }
+
+            for decoded in self.state.remote_video_decoder.drain_decoded() {
+                let frame = LiveVideoFrame::from_rgba(decoded.width, decoded.height, decoded.rgba);
+                if decoded.is_screen {
+                    self.state.remote_screen_frames.insert(decoded.user_id, frame);
+                } else {
+                    self.state.remote_webcam_frames.insert(decoded.user_id, frame);
+                }
+            }
+
+            self.refresh_audio_mixer_gains();
+        }
+
+        if need_sync {
+            download_tasks.push(self.spawn_sync_workspace());
+        }
+        if need_scroll {
+            download_tasks.push(scrollable::snap_to(
+                self.state.chat_scroll_id.clone(),
+                scrollable::RelativeOffset::END,
+            ));
+        }
+
+        if download_tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(download_tasks)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_ws_packet(
+        &mut self,
+        pkt: WsPacket,
+        need_sync: &mut bool,
+        need_scroll: &mut bool,
+        download_tasks: &mut Vec<Task<EchoUiMessage>>,
+    ) {
+        match pkt {
+            WsPacket::Authenticated { .. } | WsPacket::Pong | WsPacket::Ping | WsPacket::Auth { .. } => {}
+            WsPacket::SyncRequired { .. } => {
+                *need_sync = true;
+            }
+            WsPacket::NewMessage { mensaje } => {
+                let detail = dto_to_mensaje(mensaje);
+                if let Some(cached) = self
+                    .state
+                    .cached_messages_by_conv
+                    .get_mut(&detail.id_conversacion)
+                {
+                    if !cached.iter().any(|m| m.id == detail.id) {
+                        cached.push(detail.clone());
+                    }
+                }
+                if detail.id_conversacion == self.state.active_conversacion_id {
+                    if !self.state.mensajes.iter().any(|m| m.id == detail.id) {
+                        if let Some(att) = detail.parsed_attachment() {
+                            if att.file_path.starts_with("/api/v1/attachments/")
+                                && !self.state.attachment_cache.contains_key(&att.file_path)
+                            {
+                                download_tasks.push(spawn_download_attachment(
+                                    self.state.api.clone(),
+                                    att.file_path,
+                                    att.file_name,
+                                ));
+                            }
+                        } else {
+                            for url in extract_urls_from_text(&detail.contenido) {
+                                if is_rich_social_platform(&url)
+                                    && !self.state.link_previews.contains_key(&url)
+                                {
+                                    self.state.link_previews.insert(url.clone(), None);
+                                    download_tasks.push(spawn_unfurl_social_link(url));
+                                }
+                            }
+                        }
+                        self.state.mensajes.push(detail);
+                        *need_scroll = true;
+                    }
+                    // Mark read immediately since user is viewing this chat
+                    let api = self.state.api.clone();
+                    let cid = self.state.active_conversacion_id.clone();
+                    download_tasks.push(Task::perform(
+                        async move {
+                            let _ = api.mark_conversation(&cid, true).await;
+                            Ok(None)
+                        },
+                        EchoUiMessage::NetworkActionResult,
+                    ));
+                } else {
+                    *need_sync = true;
+                }
+            }
+            WsPacket::CallInvite {
+                call_id,
+                conversacion_id,
+                caller_id,
+                caller_name,
+                caller_avatar,
+                with_video,
+                audio_mode,
+            } => {
+                if caller_id != self.state.local_user.id
+                    && matches!(self.state.call_phase, CallSessionPhase::Idle)
+                {
+                    self.state.call_phase = CallSessionPhase::IncomingRinging {
+                        call_id,
+                        conversacion_id,
+                        caller_id,
+                        caller_name,
+                        caller_avatar,
+                        with_video,
+                        audio_mode,
+                    };
+                    self.state.audio_engine.set_ringtone_mode(RINGTONE_INCOMING);
+                }
+            }
+            WsPacket::CallAccept {
+                call_id,
+                conversacion_id,
+                user_id,
+                user_name,
+                user_handle,
+                user_avatar,
+            } => {
+                if user_id == self.state.local_user.id {
+                    return;
+                }
+                let matches_call = match &self.state.call_phase {
+                    CallSessionPhase::OutgoingRinging { call_id: cid, .. }
+                    | CallSessionPhase::Active { call_id: cid, .. } => cid == &call_id,
+                    _ => false,
+                };
+                if matches_call {
+                    if let CallSessionPhase::OutgoingRinging { target_title, .. } =
+                        self.state.call_phase.clone()
+                    {
+                        self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
+                        self.state.audio_engine.set_in_call(true);
+                        self.state.call_phase = CallSessionPhase::Active {
+                            call_id: call_id.clone(),
+                            conversacion_id: conversacion_id.clone(),
+                            title: target_title,
+                        };
+                    }
+                    self.state.ensure_local_call_participant();
+                    self.state.upsert_remote_call_participant(
+                        &user_id,
+                        &user_name,
+                        &user_handle,
+                        user_avatar.as_deref(),
+                    );
+                    // Send our direct P2P STUN/LAN + X25519 offer to the accepting peer
+                    self.send_p2p_offer_to(&call_id, &conversacion_id, &user_id);
+                    self.broadcast_local_call_state();
+                }
+            }
+            WsPacket::CallReject {
+                call_id, user_id, ..
+            } => {
+                if let CallSessionPhase::OutgoingRinging {
+                    call_id: cid,
+                    target_title,
+                    ..
+                } = &self.state.call_phase
+                {
+                    if cid == &call_id && user_id != self.state.local_user.id {
+                        let msg = format!("Llamada rechazada en {target_title}.");
+                        self.state.teardown_call_media();
+                        self.state.status_banner = Some(msg);
+                    }
+                }
+            }
+            WsPacket::CallHangup {
+                call_id, user_id, ..
+            } => {
+                if user_id == self.state.local_user.id {
+                    return;
+                }
+                match &self.state.call_phase {
+                    CallSessionPhase::IncomingRinging { call_id: cid, .. } if cid == &call_id => {
+                        self.state.teardown_call_media();
+                    }
+                    CallSessionPhase::Active { call_id: cid, .. } if cid == &call_id => {
+                        self.state.spatial_avatars.retain(|p| p.user_id != user_id);
+                        self.state.remote_webcam_frames.remove(&user_id);
+                        self.state.remote_screen_frames.remove(&user_id);
+                        if let Some(ref p2p) = self.state.p2p {
+                            p2p.remove_peer(&user_id);
+                        }
+                        if self.state.spatial_avatars.len() <= 1 {
+                            self.state.teardown_call_media();
+                            self.state.status_banner =
+                                Some("La llamada ha finalizado.".to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WsPacket::P2pOffer {
+                call_id,
+                conversacion_id,
+                from_user_id,
+                to_user_id,
+                public_addr,
+                local_addr,
+                x25519_pubkey_hex,
+            } => {
+                if to_user_id != self.state.local_user.id || from_user_id == self.state.local_user.id
+                {
+                    return;
+                }
+                let active_matches = matches!(
+                    &self.state.call_phase,
+                    CallSessionPhase::Active { call_id: cid, .. }
+                    | CallSessionPhase::OutgoingRinging { call_id: cid, .. }
+                        if cid == &call_id
+                );
+                if active_matches {
+                    if let Some(ref p2p) = self.state.p2p {
+                        p2p.register_peer(
+                            &from_user_id,
+                            public_addr.as_deref(),
+                            local_addr.as_deref(),
+                            &x25519_pubkey_hex,
+                        );
+                    }
+                    if let Some(ref scr) = self.state.screen_capture {
+                        scr.set_packet_sink(self.make_p2p_screen_sink());
+                        scr.request_keyframe();
+                    }
+                    self.state
+                        .audio_engine
+                        .set_call_tx_sink(self.make_p2p_audio_sink());
+                    if !self
+                        .state
+                        .spatial_avatars
+                        .iter()
+                        .any(|p| p.user_id == from_user_id)
+                    {
+                        let (name, handle, av) = self
+                            .state
+                            .todos_usuarios
+                            .iter()
+                            .find(|u| u.id == from_user_id)
+                            .map_or_else(
+                                || ("Participante".to_owned(), "usuario".to_owned(), None),
+                                |u| {
+                                    (
+                                        u.nombre.clone(),
+                                        u.id_publico.clone(),
+                                        u.url_foto_perfil.clone(),
+                                    )
+                                },
+                            );
+                        self.state.upsert_remote_call_participant(
+                            &from_user_id,
+                            &name,
+                            &handle,
+                            av.as_deref(),
+                        );
+                        self.send_p2p_offer_to(&call_id, &conversacion_id, &from_user_id);
+                    }
+                }
+            }
+            WsPacket::CallStateUpdate {
+                call_id,
+                user_id,
+                x,
+                z,
+                is_muted,
+                has_camera,
+                is_sharing_screen,
+                ..
+            } => {
+                if user_id == self.state.local_user.id {
+                    return;
+                }
+                if matches!(&self.state.call_phase, CallSessionPhase::Active { call_id: cid, .. } if cid == &call_id)
+                {
+                    let room_id = self.state.spatial_room_id;
+                    if let Some(peer) = self
+                        .state
+                        .spatial_avatars
+                        .iter_mut()
+                        .find(|p| p.user_id == user_id)
+                    {
+                        if let Ok(pos) = Position3D::try_new(room_id, x, 0.0, z) {
+                            peer.position = pos;
+                        }
+                        peer.is_muted = is_muted;
+                        peer.has_camera = has_camera;
+                        peer.is_sharing_screen = is_sharing_screen;
+                    }
+                    if !has_camera {
+                        self.state.remote_webcam_frames.remove(&user_id);
+                    }
+                    if !is_sharing_screen {
+                        self.state.remote_screen_frames.remove(&user_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_start_outgoing_call(&mut self, with_video: bool) -> Task<EchoUiMessage> {
+        let Some(conv) = self.state.active_conversacion().cloned() else {
+            self.state.status_banner =
+                Some("Selecciona primero una conversación o amigo para llamar.".to_owned());
+            return Task::none();
+        };
+        if !matches!(self.state.call_phase, CallSessionPhase::Idle) {
+            return self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D);
+        }
+
+        let call_id = format!("call_{}", Uuid::now_v7().simple());
+        match P2pMediaSession::start() {
+            Ok(session) => {
+                self.state.p2p = Some(session);
+                self.state
+                    .audio_engine
+                    .set_call_tx_sink(self.make_p2p_audio_sink());
+                if let Some(ref scr) = self.state.screen_capture {
+                    scr.set_packet_sink(self.make_p2p_screen_sink());
+                    scr.request_keyframe();
+                }
+            }
+            Err(err) => {
+                self.state.status_banner = Some(err);
+                return Task::none();
+            }
+        }
+
+        self.state.call_phase = CallSessionPhase::OutgoingRinging {
+            call_id: call_id.clone(),
+            conversacion_id: conv.id.clone(),
+            target_title: conv.titulo,
+            with_video,
+        };
+        self.state.ensure_local_call_participant();
+        self.state.audio_engine.set_ringtone_mode(RINGTONE_OUTGOING);
+
+        // If user clicked Video call and already has a webcam chosen, start it; otherwise stay camera-off until user selects one!
+        if with_video {
+            if let Some(cam_idx) = self.state.selected_webcam {
+                self.handle_select_webcam(Some(cam_idx));
+            }
+        }
+
+        if let Some(ref ws) = self.state.ws {
+            ws.send(WsPacket::CallInvite {
+                call_id,
+                conversacion_id: conv.id,
+                caller_id: self.state.local_user.id.clone(),
+                caller_name: self.state.local_user.nombre.clone(),
+                caller_avatar: self.state.local_user.url_foto_perfil.clone(),
+                with_video,
+                audio_mode: self.state.device_config.modo_audio_llamada.clone(),
+            });
+        }
+        self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D)
+    }
+
+    fn handle_accept_incoming_call(&mut self) -> Task<EchoUiMessage> {
+        let CallSessionPhase::IncomingRinging {
+            call_id,
+            conversacion_id,
+            caller_id,
+            caller_name,
+            caller_avatar,
+            audio_mode,
+            ..
+        } = self.state.call_phase.clone()
+        else {
+            return Task::none();
+        };
+
+        self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
+        match P2pMediaSession::start() {
+            Ok(session) => {
+                self.state.p2p = Some(session);
+                self.state
+                    .audio_engine
+                    .set_call_tx_sink(self.make_p2p_audio_sink());
+                if let Some(ref scr) = self.state.screen_capture {
+                    scr.set_packet_sink(self.make_p2p_screen_sink());
+                    scr.request_keyframe();
+                }
+            }
+            Err(err) => {
+                self.state.status_banner = Some(err);
+                self.state.teardown_call_media();
+                return Task::none();
+            }
+        }
+
+        if audio_mode == "2D" || audio_mode == "3D" {
+            self.state.device_config.modo_audio_llamada = audio_mode;
+        }
+        self.state.audio_engine.set_in_call(true);
+        self.state.call_phase = CallSessionPhase::Active {
+            call_id: call_id.clone(),
+            conversacion_id: conversacion_id.clone(),
+            title: caller_name.clone(),
+        };
+        self.state.ensure_local_call_participant();
+        self.state.upsert_remote_call_participant(
+            &caller_id,
+            &caller_name,
+            "participante",
+            caller_avatar.as_deref(),
+        );
+
+        if let Some(ref ws) = self.state.ws {
+            ws.send(WsPacket::CallAccept {
+                call_id: call_id.clone(),
+                conversacion_id: conversacion_id.clone(),
+                user_id: self.state.local_user.id.clone(),
+                user_name: self.state.local_user.nombre.clone(),
+                user_handle: self.state.local_user.id_publico.clone(),
+                user_avatar: self.state.local_user.url_foto_perfil.clone(),
+            });
+        }
+        self.send_p2p_offer_to(&call_id, &conversacion_id, &caller_id);
+        self.broadcast_local_call_state();
+        self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D)
+    }
+
+    fn handle_reject_incoming_call(&mut self) {
+        if let CallSessionPhase::IncomingRinging {
+            call_id,
+            conversacion_id,
+            ..
+        } = self.state.call_phase.clone()
+        {
+            if let Some(ref ws) = self.state.ws {
+                ws.send(WsPacket::CallReject {
+                    call_id,
+                    conversacion_id,
+                    user_id: self.state.local_user.id.clone(),
+                });
+            }
+        }
+        self.state.teardown_call_media();
+    }
+
+    fn handle_hangup_active_call(&mut self) {
+        match self.state.call_phase.clone() {
+            CallSessionPhase::OutgoingRinging {
+                call_id,
+                conversacion_id,
+                ..
+            }
+            | CallSessionPhase::Active {
+                call_id,
+                conversacion_id,
+                ..
+            } => {
+                if let Some(ref ws) = self.state.ws {
+                    ws.send(WsPacket::CallHangup {
+                        call_id,
+                        conversacion_id,
+                        user_id: self.state.local_user.id.clone(),
+                    });
+                }
+            }
+            CallSessionPhase::IncomingRinging { .. } => {
+                self.handle_reject_incoming_call();
+                return;
+            }
+            CallSessionPhase::Idle => {}
+        }
+        self.state.teardown_call_media();
+    }
+
+    fn handle_select_webcam(&mut self, cam_opt: Option<u32>) {
+        if let Some(prev) = self.state.webcam_capture.take() {
+            prev.stop();
+        }
+        self.state.local_webcam_frame = None;
+        self.state.selected_webcam = cam_opt;
+
+        if let Some(idx) = cam_opt {
+            match WebcamCaptureHandle::start(idx) {
+                Ok(handle) => {
+                    self.state.webcam_capture = Some(handle);
+                }
+                Err(err) => {
+                    self.state.selected_webcam = None;
+                    self.state.status_banner = Some(err);
+                }
+            }
+        }
+
+        if let Some(local) = self
+            .state
+            .spatial_avatars
+            .iter_mut()
+            .find(|p| p.user_id == self.state.local_user.id)
+        {
+            local.has_camera = self.state.selected_webcam.is_some();
+        }
+        self.broadcast_local_call_state();
+    }
+
+    fn send_p2p_offer_to(&self, call_id: &str, conversacion_id: &str, to_user_id: &str) {
+        let (Some(ref ws), Some(ref p2p)) = (&self.state.ws, &self.state.p2p) else {
+            return;
+        };
+        ws.send(WsPacket::P2pOffer {
+            call_id: call_id.to_owned(),
+            conversacion_id: conversacion_id.to_owned(),
+            from_user_id: self.state.local_user.id.clone(),
+            to_user_id: to_user_id.to_owned(),
+            public_addr: p2p.public_addr.clone(),
+            local_addr: p2p.local_addr.clone(),
+            x25519_pubkey_hex: p2p.public_key_hex.clone(),
+        });
+    }
+
+    fn broadcast_local_call_state(&self) {
+        let CallSessionPhase::Active {
+            ref call_id,
+            ref conversacion_id,
+            ..
+        } = self.state.call_phase
+        else {
+            return;
+        };
+        let Some(ref ws) = self.state.ws else {
+            return;
+        };
+        let local = self
+            .state
+            .spatial_avatars
+            .iter()
+            .find(|p| p.user_id == self.state.local_user.id);
+        let (x, z, is_muted, has_camera, is_sharing_screen) = local.map_or(
+            (
+                0.0,
+                0.0,
+                false,
+                self.state.selected_webcam.is_some(),
+                self.state.screen_capture.is_some(),
+            ),
+            |p| {
+                (
+                    p.position.x,
+                    p.position.z,
+                    p.is_muted,
+                    p.has_camera,
+                    p.is_sharing_screen,
+                )
+            },
+        );
+        ws.send(WsPacket::CallStateUpdate {
+            call_id: call_id.clone(),
+            conversacion_id: conversacion_id.clone(),
+            user_id: self.state.local_user.id.clone(),
+            x,
+            z,
+            is_muted,
+            has_camera,
+            is_sharing_screen,
+        });
+    }
+
+    fn refresh_audio_mixer_gains(&self) {
+        let is_3d = self.state.device_config.modo_audio_llamada == "3D";
+        let mut mix_map = HashMap::new();
+
+        if is_3d {
+            for (peer, cue) in self.state.compute_active_binaural_cues() {
+                let vol = (peer.volume_pct / 100.0).clamp(0.0, 2.0);
+                let pan = cue.azimuth_radians.sin().clamp(-1.0, 1.0);
+                let atten = cue.gain_attenuation.clamp(0.05, 1.0);
+                let left_gain = ((1.0 - pan) * 0.5).sqrt() * atten * vol;
+                let right_gain = ((1.0 + pan) * 0.5).sqrt() * atten * vol;
+                mix_map.insert(
+                    peer.user_id.clone(),
+                    PeerMixParams {
+                        left_gain,
+                        right_gain,
+                    },
+                );
+            }
+        } else {
+            for peer in &self.state.spatial_avatars {
+                if peer.user_id == self.state.local_user.id {
+                    continue;
+                }
+                let vol = (peer.volume_pct / 100.0).clamp(0.0, 2.0);
+                mix_map.insert(
+                    peer.user_id.clone(),
+                    PeerMixParams {
+                        left_gain: vol,
+                        right_gain: vol,
+                    },
+                );
+            }
+        }
+
+        self.state.audio_engine.update_peer_mix(mix_map);
+    }
+
+    // =========================================================================
+    // PROFILE, CHAT, GROUPS, FRIENDS, HARDWARE & CALENDAR ACTIONS
+    // =========================================================================
+
+    #[allow(clippy::too_many_lines)]
+    fn update_workspace_actions(&mut self, message: EchoUiMessage) -> Task<EchoUiMessage> {
+        match message {
+            EchoUiMessage::OpenMyProfileModal => {
+                self.state.active_context_menu = None;
+                self.state.profile_name_input = self.state.local_user.nombre.clone();
+                self.state.profile_handle_input = self.state.local_user.id_publico.clone();
+                self.state.profile_email_input = self.state.local_user.correo.clone();
+                self.state.profile_bio_input = self
+                    .state
+                    .local_user
+                    .descripcion
+                    .clone()
+                    .unwrap_or_default();
+                self.state.profile_color_input = self
+                    .state
+                    .local_user
+                    .url_foto_perfil
+                    .clone()
+                    .unwrap_or_else(|| "#6366F1".to_owned());
+                let origin = self.clicked_origin(
+                    self.state.window_width * 0.5 - 64.0,
+                    34.0,
+                    40.0,
+                    40.0,
+                    20.0,
+                    ModalSourceKind::MyProfileAvatar,
+                );
+                return self.open_modal_animated(ActiveModal::MyProfile, origin);
+            }
+            EchoUiMessage::ProfileNameChanged(val) => {
+                self.state.profile_name_input = val;
+            }
+            EchoUiMessage::ProfileHandleChanged(val) => {
+                self.state.profile_handle_input = val;
+            }
+            EchoUiMessage::ProfileEmailChanged(val) => {
+                self.state.profile_email_input = val;
+            }
+            EchoUiMessage::ProfileBioChanged(val) => {
+                self.state.profile_bio_input = val;
+            }
+            EchoUiMessage::ProfileColorSelected(hex) => {
+                self.state.profile_color_input = hex;
+            }
+            EchoUiMessage::PickProfileAvatarFile => {
+                return Task::perform(pick_image_with_rfd(), EchoUiMessage::ProfileAvatarFilePicked);
+            }
+            EchoUiMessage::ProfileAvatarFilePicked(Some(path)) => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        let _ = api.upload_avatar(&path).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::ProfileAvatarFilePicked(None) => {}
+            EchoUiMessage::SaveMyProfileSubmitted => {
+                let api = self.state.api.clone();
+                let nombre = self.state.profile_name_input.clone();
+                let handle = self.state.profile_handle_input.clone();
+                let correo = self.state.profile_email_input.clone();
+                let bio = self.state.profile_bio_input.clone();
+                let estado_id = self.state.local_user.estado_id.clone();
+                let color = self.state.profile_color_input.clone();
+                self.close_modal_animated();
+                return Task::perform(
+                    async move {
+                        let _ = api
+                            .update_profile(&nombre, &handle, &correo, &bio, &estado_id, &color)
+                            .await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::ChangeLocalStatus(estado_id) => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.update_status(&estado_id).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::InspectUserByHandle(handle) => {
+                self.state.active_context_menu = None;
+                self.state.modal_origin = self.clicked_origin(
+                    self.state.window_width * 0.5,
+                    self.state.window_height * 0.35,
+                    180.0,
+                    44.0,
+                    14.0,
+                    ModalSourceKind::ExternalContact,
+                );
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move { api.inspect_user(&handle).await },
+                    EchoUiMessage::UserInspectedResult,
+                );
+            }
+            EchoUiMessage::InspectUserById(uid) => {
+                self.state.active_context_menu = None;
+                self.state.modal_origin = self.clicked_origin(
+                    self.state.window_width * 0.5,
+                    self.state.window_height * 0.35,
+                    180.0,
+                    44.0,
+                    14.0,
+                    ModalSourceKind::ExternalContact,
+                );
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move { api.inspect_user(&uid).await },
+                    EchoUiMessage::UserInspectedResult,
+                );
+            }
+            EchoUiMessage::SelectConversacion(conv_id) => {
+                let effective_pane = self
+                    .state
+                    .pending_pane_slide
+                    .as_ref()
+                    .map_or(self.state.active_pane, |p| p.target_pane);
+                let current_conv_id = self
+                    .state
+                    .pending_chat_slide
+                    .as_ref()
+                    .map_or(self.state.active_conversacion_id.clone(), |p| {
+                        p.target_conv_id.clone()
+                    });
+
+                if self.state.responsive().overlay_sidebar && self.state.left_sidebar_open {
+                    self.state.left_sidebar_open = false;
+                    self.state.sidebar_spring.set_target(0.0);
+                    self.state.last_animation_instant = None;
+                }
+
+                // If currently on ChatFeed and switching to a different chat, animate a vertical slide
+                // strictly INSIDE the right chat panel (UP for lower chat, DOWN for upper chat).
+                if effective_pane == ActiveWorkspacePane::ChatFeed
+                    && !current_conv_id.is_empty()
+                    && current_conv_id != conv_id
+                {
+                    let old_idx = self
+                        .state
+                        .conversaciones
+                        .iter()
+                        .position(|c| c.id == current_conv_id);
+                    let new_idx = self
+                        .state
+                        .conversaciones
+                        .iter()
+                        .position(|c| c.id == conv_id);
+                    let direction = match (old_idx, new_idx) {
+                        (Some(o), Some(n)) if n < o => -1.0_f32, // Moving UP in list -> slide DOWN
+                        _ => 1.0_f32,                            // Moving DOWN in list -> slide UP
+                    };
+                    return self.start_chat_slide_to(conv_id, direction);
+                }
+
+                // Coming from another top tab (Friends / Calendar / Call) or re-clicking active chat:
+                // swap conversation data immediately and trigger horizontal tab slide if needed.
+                self.apply_selected_conversation_data(&conv_id);
+                let api = self.state.api.clone();
+                let cid = conv_id.clone();
+                let mark_task = Task::perform(
+                    async move {
+                        let _ = api.mark_conversation(&cid, true).await;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+                let mut tasks = vec![self.spawn_load_active_conversation(), mark_task];
+                if effective_pane != ActiveWorkspacePane::ChatFeed {
+                    tasks.push(self.transition_to_pane(ActiveWorkspacePane::ChatFeed));
+                } else {
+                    tasks.push(self.focus_composer_at_end_task());
+                }
+                return Task::batch(tasks);
+            }
+            EchoUiMessage::MarkConversationRead(conv_id) => {
+                self.state.active_context_menu = None;
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.mark_conversation(&conv_id, true).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::MarkConversationUnread(conv_id) => {
+                self.state.active_context_menu = None;
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.mark_conversation(&conv_id, false).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::SearchQueryChanged(query) => {
+                self.state.search_query = query;
+                return self.spawn_load_active_conversation();
+            }
+            EchoUiMessage::FilterByClusterTag(tag_opt) => {
+                self.state.active_context_menu = None;
+                if self.state.active_cluster_filter == tag_opt {
+                    self.state.active_cluster_filter = None;
+                } else {
+                    self.state.active_cluster_filter = tag_opt;
+                }
+                return self.spawn_load_active_conversation();
+            }
+            EchoUiMessage::ToggleRightInspector => {
+                self.state.active_context_menu = None;
+                let modal_task = self.open_group_info_modal();
+                return Task::batch([modal_task, self.spawn_sync_workspace()]);
+            }
+            EchoUiMessage::ToggleNewGroupForm => {
+                self.state.active_context_menu = None;
+                let origin = self.clicked_origin(
+                    280.0,
+                    102.0,
+                    80.0,
+                    30.0,
+                    10.0,
+                    ModalSourceKind::NewChatButton,
+                );
+                return self.open_modal_animated(ActiveModal::CreateGroupOrChat, origin);
+            }
+            EchoUiMessage::NewGroupNameChanged(val) => {
+                self.state.new_group_name = val;
+            }
+            EchoUiMessage::NewGroupDescChanged(val) => {
+                self.state.new_group_desc = val;
+            }
+            EchoUiMessage::ToggleSelectGroupMember(uid) => {
+                if self.state.selected_group_members.contains(&uid) {
+                    self.state.selected_group_members.remove(&uid);
+                } else {
+                    self.state.selected_group_members.insert(uid);
+                }
+            }
+            EchoUiMessage::CreateGroupSubmitted => {
+                return self.handle_create_group();
+            }
+            EchoUiMessage::OpenNativeFilePicker => {
+                return Task::perform(pick_files_with_rfd(), EchoUiMessage::NativeFilesPicked);
+            }
+            EchoUiMessage::SubmitMessage => {
+                return self.handle_submit_message();
+            }
+            EchoUiMessage::StartVoiceRecording => {
+                if !self.state.active_conversacion_id.is_empty() && !self.state.is_recording_voice {
+                    self.state.audio_engine.start_voice_note_recording(
+                        self.state.device_config.audio_sample_rate_hz,
+                        self.state.device_config.audio_bit_depth,
+                    );
+                    self.state.is_recording_voice = true;
+                    self.state.voice_record_elapsed_secs = 0.0;
+                    self.state.voice_record_bars.clear();
+                    self.state.active_voice_playback = None;
+                }
+            }
+            EchoUiMessage::CancelVoiceRecording => {
+                self.state.audio_engine.cancel_voice_note_recording();
+                self.state.is_recording_voice = false;
+                self.state.voice_record_elapsed_secs = 0.0;
+                self.state.voice_record_bars.clear();
+                return self.focus_composer_task();
+            }
+            EchoUiMessage::FinishAndSendVoiceRecording => {
+                return self.handle_finish_and_send_voice_note();
+            }
+            EchoUiMessage::TogglePlayVoiceNote { msg_id, file_path } => {
+                let p = PathBuf::from(&file_path);
+                if !p.exists() {
+                    self.state.status_banner =
+                        Some("El audio todavía se está descargando...".to_owned());
+                    return Task::none();
+                }
+                self.state
+                    .audio_engine
+                    .set_voice_playback_speed(self.state.voice_playback_speed);
+                match self.state.audio_engine.toggle_play_voice_note(&msg_id, &p) {
+                    Ok(_) => {
+                        self.state.active_voice_playback =
+                            self.state.audio_engine.voice_playback_status();
+                    }
+                    Err(err) => {
+                        self.state.status_banner = Some(err);
+                    }
+                }
+            }
+            EchoUiMessage::SeekVoiceNote {
+                msg_id,
+                file_path,
+                progress,
+            } => {
+                let p = PathBuf::from(&file_path);
+                if !p.exists() {
+                    return Task::none();
+                }
+                self.state
+                    .audio_engine
+                    .set_voice_playback_speed(self.state.voice_playback_speed);
+                match self
+                    .state
+                    .audio_engine
+                    .seek_voice_note(&msg_id, &p, progress)
+                {
+                    Ok(_) => {
+                        self.state.active_voice_playback =
+                            self.state.audio_engine.voice_playback_status();
+                    }
+                    Err(err) => {
+                        self.state.status_banner = Some(err);
+                    }
+                }
+            }
+            EchoUiMessage::CycleVoicePlaybackSpeed => {
+                const SPEEDS: [f32; 6] = [1.0, 1.1, 1.25, 1.5, 2.0, 2.5];
+                let cur = self.state.voice_playback_speed;
+                let next = SPEEDS
+                    .iter()
+                    .copied()
+                    .find(|&s| s > cur + 0.02)
+                    .unwrap_or(SPEEDS[0]);
+                self.state.voice_playback_speed = next;
+                self.state.audio_engine.set_voice_playback_speed(next);
+            }
+            EchoUiMessage::JumpToMessage(target_id) => {
+                return self.handle_jump_to_message(&target_id);
+            }
+            other => {
+                return self.update_group_social_and_media(other);
+            }
+        }
+        Task::none()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn update_group_social_and_media(&mut self, message: EchoUiMessage) -> Task<EchoUiMessage> {
+        match message {
+            EchoUiMessage::EditGroupNameChanged(val) => {
+                self.state.edit_group_name_input = val;
+            }
+            EchoUiMessage::EditGroupDescChanged(val) => {
+                self.state.edit_group_desc_input = val;
+            }
+            EchoUiMessage::EditGroupColorSelected(hex) => {
+                self.state.edit_group_color_input = hex;
+            }
+            EchoUiMessage::SaveGroupInfoSubmitted => {
+                let api = self.state.api.clone();
+                let cid = self.state.active_conversacion_id.clone();
+                let name = self.state.edit_group_name_input.clone();
+                let desc = self.state.edit_group_desc_input.clone();
+                let color = self.state.edit_group_color_input.clone();
+                return Task::perform(
+                    async move {
+                        api.update_conversation(&cid, &name, &desc, &color).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::AddMemberToActiveGroup(uid) => {
+                let api = self.state.api.clone();
+                let cid = self.state.active_conversacion_id.clone();
+                return Task::perform(
+                    async move {
+                        api.add_member(&cid, &uid).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::PromoteMemberToAdmin(uid) => {
+                self.state.active_context_menu = None;
+                let api = self.state.api.clone();
+                let cid = self.state.active_conversacion_id.clone();
+                return Task::perform(
+                    async move {
+                        api.change_member_role(&cid, &uid, "rol_admin").await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::DemoteAdminToMember(uid) => {
+                self.state.active_context_menu = None;
+                let api = self.state.api.clone();
+                let cid = self.state.active_conversacion_id.clone();
+                return Task::perform(
+                    async move {
+                        api.change_member_role(&cid, &uid, "rol_member").await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::TransferGroupOwnership(uid) => {
+                self.state.active_context_menu = None;
+                let api = self.state.api.clone();
+                let cid = self.state.active_conversacion_id.clone();
+                return Task::perform(
+                    async move {
+                        api.change_member_role(&cid, &uid, "rol_owner").await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::ExpelMemberFromActiveGroup(target_uid) => {
+                self.state.active_context_menu = None;
+                let api = self.state.api.clone();
+                let cid = self.state.active_conversacion_id.clone();
+                return Task::perform(
+                    async move {
+                        api.kick_member(&cid, &target_uid).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::DeleteActiveGroupForAll => {
+                self.state.active_context_menu = None;
+                self.close_modal_animated();
+                let api = self.state.api.clone();
+                let cid = self.state.active_conversacion_id.clone();
+                return Task::perform(
+                    async move {
+                        api.delete_group(&cid).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::LeaveActiveGroup => {
+                self.state.active_context_menu = None;
+                self.close_modal_animated();
+                let api = self.state.api.clone();
+                let cid = self.state.active_conversacion_id.clone();
+                return Task::perform(
+                    async move {
+                        api.leave_conversation(&cid).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::ComposerInputChanged(val) => {
+                self.state.composer_input = val;
+            }
+            EchoUiMessage::SelectMentionAutocomplete(handle) => {
+                self.complete_mention_in_composer(&handle);
+                return self.focus_composer_at_end_task();
+            }
+            EchoUiMessage::NativeFilesPicked(paths) => {
+                for path in paths {
+                    match StagedAttachment::from_path(path) {
+                        Ok(staged) => {
+                            self.state.staged_attachments.push(staged);
+                        }
+                        Err(err) => {
+                            self.state.status_banner = Some(err);
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::HandleCtrlVPaste => {
+                if self.state.is_authenticated
+                    && self.state.active_pane == ActiveWorkspacePane::ChatFeed
+                    && matches!(self.state.active_modal, ActiveModal::None)
+                    && self.state.image_lightbox.is_none()
+                    && self.state.call_fullscreen_video.is_none()
+                {
+                    return self.handle_ctrl_v_clipboard_paste(true);
+                }
+            }
+            EchoUiMessage::RemoveStagedAttachment(idx) => {
+                if idx < self.state.staged_attachments.len() {
+                    self.state.staged_attachments.remove(idx);
+                }
+            }
+            EchoUiMessage::OpenAttachmentPath(path_str) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("rundll32")
+                        .args(["shell32.dll,ShellExec_RunDLL", &path_str])
+                        .spawn();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = std::process::Command::new("xdg-open").arg(&path_str).spawn();
+                }
+            }
+            EchoUiMessage::CopyMessageText(txt) => {
+                self.state.active_context_menu = None;
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(txt);
+                }
+            }
+            EchoUiMessage::DeleteMessage(msg_id) => {
+                self.state.active_context_menu = None;
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.delete_message(&msg_id).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::SetReplyTarget(target) => {
+                self.state.active_context_menu = None;
+                if let Some(ref rid) = target {
+                    let target_msg = self.state.mensajes.iter().find(|m| &m.id == rid);
+                    let author = target_msg
+                        .map_or("mensaje", |m| m.autor_nombre.as_str())
+                        .to_owned();
+                    let snippet = target_msg.map_or_else(String::new, |m| {
+                        format_reply_banner_snippet(&m.contenido)
+                    });
+                    self.state.reply_banner_snapshot = Some((author, snippet));
+                    self.state.reply_target_id = target;
+                    self.state.reply_banner_spring.set_target(1.0);
+                } else {
+                    self.state.reply_target_id = None;
+                    self.state.reply_banner_spring.set_target(0.0);
+                }
+                self.state.last_animation_instant = None;
+                return self.focus_composer_task();
+            }
+            EchoUiMessage::InsertMentionHandle(handle) => {
+                self.state.active_context_menu = None;
+                self.append_token_to_composer(&format!("@{handle}"));
+                return self.focus_composer_at_end_task();
+            }
+            EchoUiMessage::InsertClusterTag(tag) => {
+                self.state.active_context_menu = None;
+                self.append_token_to_composer(&tag);
+                return self.focus_composer_at_end_task();
+            }
+            EchoUiMessage::FriendHandleInputChanged(val) => {
+                self.state.friend_handle_input = val;
+            }
+            EchoUiMessage::SendFriendRequestSubmitted => {
+                let handle = self.state.friend_handle_input.trim().to_owned();
+                if handle.is_empty() {
+                    return Task::none();
+                }
+                self.state.friend_handle_input.clear();
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.send_friend_request(&handle).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::SendFriendRequestToHandle(handle) => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.send_friend_request(&handle).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::AcceptFriendRequest(requester_id) => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.accept_friend_request(&requester_id).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::RejectFriendRequest(requester_id) => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.reject_or_cancel_request(&requester_id).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::CancelSentFriendRequest(target_id) => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.reject_or_cancel_request(&target_id).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::RemoveFriend(friend_id) => {
+                if matches!(self.state.active_modal, ActiveModal::UserProfile(_)) {
+                    self.close_modal_animated();
+                }
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.remove_friend(&friend_id).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::OpenFriendDirectChat(friend_uid) => {
+                self.close_modal_animated();
+                self.state.active_context_menu = None;
+                return self.open_or_create_friend_dm(&friend_uid);
+            }
+            other => {
+                return self.update_call_hardware_and_calendar(other);
+            }
+        }
+        Task::none()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn update_call_hardware_and_calendar(
+        &mut self,
+        message: EchoUiMessage,
+    ) -> Task<EchoUiMessage> {
+        match message {
+            EchoUiMessage::SetCallAudioMode(mode) => {
+                self.state.device_config.modo_audio_llamada = mode;
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.refresh_audio_mixer_gains();
+            }
+            EchoUiMessage::SetParticipantVolume {
+                user_id,
+                volume_pct,
+            } => {
+                if let Some(peer) = self
+                    .state
+                    .spatial_avatars
+                    .iter_mut()
+                    .find(|p| p.user_id == user_id)
+                {
+                    peer.volume_pct = volume_pct.clamp(0.0, 200.0);
+                }
+                self.refresh_audio_mixer_gains();
+            }
+            EchoUiMessage::MoveSpatialAvatarTo { x, z } => {
+                self.state.ensure_local_call_participant();
+                self.set_local_avatar_position(x, z);
+                self.broadcast_local_call_state();
+                self.refresh_audio_mixer_gains();
+            }
+            EchoUiMessage::NudgeSpatialAvatar { dx, dz } => {
+                self.state.ensure_local_call_participant();
+                self.nudge_local_avatar(dx, dz);
+                self.broadcast_local_call_state();
+                self.refresh_audio_mixer_gains();
+            }
+            EchoUiMessage::SimulateFriendsMovement => {}
+            EchoUiMessage::ToggleLocalMute => {
+                self.state.ensure_local_call_participant();
+                let mut new_muted = false;
+                if let Some(p) = self
+                    .state
+                    .spatial_avatars
+                    .iter_mut()
+                    .find(|a| a.user_id == self.state.local_user.id)
+                {
+                    if self.state.is_deafened {
+                        // Unmuting while deafened automatically undeafens too (Discord convention)
+                        self.state.is_deafened = false;
+                        self.state.audio_engine.set_deafened(false);
+                        p.is_muted = false;
+                    } else {
+                        p.is_muted = !p.is_muted;
+                    }
+                    new_muted = p.is_muted;
+                }
+                self.state.audio_engine.set_mic_muted(new_muted);
+                self.broadcast_local_call_state();
+            }
+            EchoUiMessage::ToggleLocalDeafen => {
+                self.state.ensure_local_call_participant();
+                self.state.is_deafened = !self.state.is_deafened;
+                let new_deafened = self.state.is_deafened;
+                let mut new_muted = false;
+                if let Some(p) = self
+                    .state
+                    .spatial_avatars
+                    .iter_mut()
+                    .find(|a| a.user_id == self.state.local_user.id)
+                {
+                    if new_deafened {
+                        self.state.pre_deafen_muted = p.is_muted;
+                        p.is_muted = true;
+                    } else {
+                        p.is_muted = self.state.pre_deafen_muted;
+                    }
+                    new_muted = p.is_muted;
+                }
+                self.state.audio_engine.set_deafened(new_deafened);
+                self.state.audio_engine.set_mic_muted(new_muted);
+                self.broadcast_local_call_state();
+            }
+            EchoUiMessage::ToggleLocalScreenShare => {
+                self.state.ensure_local_call_participant();
+                let starting = self.state.screen_capture.is_none();
+                if starting {
+                    let cfg = &self.state.device_config;
+                    let sink = self.make_p2p_screen_sink();
+                    match ScreenCaptureHandle::start(
+                        cfg.res_captura_ancho,
+                        cfg.res_captura_alto,
+                        cfg.fps,
+                        cfg.bitrate_mbps,
+                        &cfg.codec_preferido,
+                        sink,
+                    ) {
+                        Ok(handle) => {
+                            self.state.screen_capture = Some(handle);
+                            self.state.sync_screen_share_preview_mode();
+                        }
+                        Err(err) => {
+                            self.state.status_banner = Some(err);
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    if let Some(prev) = self.state.screen_capture.take() {
+                        prev.stop();
+                    }
+                    self.state.local_screen_frame = None;
+                }
+                if let Some(p) = self
+                    .state
+                    .spatial_avatars
+                    .iter_mut()
+                    .find(|a| a.user_id == self.state.local_user.id)
+                {
+                    p.is_sharing_screen = self.state.screen_capture.is_some();
+                }
+                self.broadcast_local_call_state();
+            }
+            EchoUiMessage::SelectPreferredCodec(codec) => {
+                self.state.device_config.codec_preferido = codec;
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.restart_screen_share_if_active();
+            }
+            EchoUiMessage::SelectNativeMonitorProfile(mw, mh) => {
+                self.state.device_config.monitor_ancho_nativo = mw;
+                self.state.device_config.monitor_alto_nativo = mh;
+                self.state.device_config.res_captura_ancho = mw;
+                self.state.device_config.res_captura_alto = mh;
+                self.state.custom_res_input = mh.to_string();
+                self.state.resolution_warning = None;
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.restart_screen_share_if_active();
+            }
+            EchoUiMessage::SelectResolutionPreset(pw, ph) => {
+                self.state.custom_resolution_enabled = false;
+                self.state.device_config.res_captura_ancho = pw;
+                self.state.device_config.res_captura_alto = ph;
+                self.state.resolution_warning = None;
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.restart_screen_share_if_active();
+            }
+            EchoUiMessage::ToggleCustomResolutionMode => {
+                self.state.custom_resolution_enabled = !self.state.custom_resolution_enabled;
+                self.state.custom_res_input = match self.state.editable_res_axis {
+                    EditableResolutionAxis::VerticalHeight => {
+                        self.state.device_config.res_captura_alto.to_string()
+                    }
+                    EditableResolutionAxis::HorizontalWidth => {
+                        self.state.device_config.res_captura_ancho.to_string()
+                    }
+                };
+            }
+            EchoUiMessage::SelectEditableResolutionAxis(axis) => {
+                self.state.editable_res_axis = axis;
+                self.state.custom_res_input = match axis {
+                    EditableResolutionAxis::VerticalHeight => {
+                        self.state.device_config.res_captura_alto.to_string()
+                    }
+                    EditableResolutionAxis::HorizontalWidth => {
+                        self.state.device_config.res_captura_ancho.to_string()
+                    }
+                };
+            }
+            EchoUiMessage::CustomResolutionInputChanged(val) => {
+                self.state.custom_res_input = val;
+            }
+            EchoUiMessage::ApplyCustomResolution => {
+                let raw_val = self
+                    .state
+                    .custom_res_input
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(0);
+                let (w, h, was_clamped) = match self.state.editable_res_axis {
+                    EditableResolutionAxis::VerticalHeight => {
+                        self.state.device_config.compute_from_height(raw_val)
+                    }
+                    EditableResolutionAxis::HorizontalWidth => {
+                        self.state.device_config.compute_from_width(raw_val)
+                    }
+                };
+                self.state.device_config.res_captura_ancho = w;
+                self.state.device_config.res_captura_alto = h;
+                self.state.custom_res_input = match self.state.editable_res_axis {
+                    EditableResolutionAxis::VerticalHeight => h.to_string(),
+                    EditableResolutionAxis::HorizontalWidth => w.to_string(),
+                };
+                self.state.resolution_warning = if was_clamped {
+                    Some(format!(
+                        "La resolución mínima permitida equivale a 720p verticales. Ajustado automáticamente a {w}x{h}."
+                    ))
+                } else {
+                    None
+                };
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.restart_screen_share_if_active();
+            }
+            EchoUiMessage::SelectCaptureFps(fps) => {
+                self.state.device_config.fps = fps.clamp(24, 120);
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.restart_screen_share_if_active();
+            }
+            EchoUiMessage::SelectCaptureBitrateMbps(br) => {
+                self.state.device_config.bitrate_mbps = br.clamp(2, 25);
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.restart_screen_share_if_active();
+            }
+            EchoUiMessage::SelectAudioSampleRate(hz) => {
+                self.state.device_config.audio_sample_rate_hz = hz;
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.state.audio_engine.set_audio_quality(
+                    self.state.device_config.audio_sample_rate_hz,
+                    self.state.device_config.audio_bit_depth,
+                );
+            }
+            EchoUiMessage::SelectAudioBitDepth(bits) => {
+                self.state.device_config.audio_bit_depth = bits;
+                let _ = self
+                    .state
+                    .db
+                    .save_configuracion_dispositivo(&self.state.device_config);
+                self.state.audio_engine.set_audio_quality(
+                    self.state.device_config.audio_sample_rate_hz,
+                    self.state.device_config.audio_bit_depth,
+                );
+            }
+            EchoUiMessage::SpringPhysicsTick(dt) => {
+                self.state.sidebar_spring.step(dt);
+                self.state.inspector_spring.step(dt);
+                if let Some(flight) = self.state.sending_flight.as_mut() {
+                    flight.spring.step(dt);
+                    if flight.spring.is_at_rest() {
+                        self.state.sending_flight = None;
+                    }
+                }
+            }
+            other => {
+                return self.update_calendar_actions(other);
+            }
+        }
+        Task::none()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn update_calendar_actions(&mut self, message: EchoUiMessage) -> Task<EchoUiMessage> {
+        match message {
+            EchoUiMessage::SelectWeeklyScheduleTab(hid) => {
+                self.state.load_horario_into_editor(&hid);
+            }
+            EchoUiMessage::WeeklyScheduleNameChanged(val) => {
+                self.state.horario_name_input = val;
+            }
+            EchoUiMessage::WeeklyScheduleStartChanged(val) => {
+                self.state.horario_start_input = val;
+            }
+            EchoUiMessage::WeeklyScheduleEndChanged(val) => {
+                self.state.horario_end_input = val;
+            }
+            EchoUiMessage::ToggleWeeklyScheduleDay(code) => {
+                if self.state.horario_days_set.contains(&code) {
+                    self.state.horario_days_set.remove(&code);
+                } else {
+                    self.state.horario_days_set.insert(code);
+                }
+            }
+            EchoUiMessage::CreateWeeklyScheduleSubmitted => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        let _ = api
+                            .create_schedule("Nueva Rutina", "L,M,X,J,V", "10:00", "14:00")
+                            .await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::SaveActiveWeeklySchedule => {
+                let ordered_days: Vec<&str> = ["L", "M", "X", "J", "V", "S", "D"]
+                    .into_iter()
+                    .filter(|c| self.state.horario_days_set.contains(*c))
+                    .collect();
+                let dias_csv = ordered_days.join(",");
+                let api = self.state.api.clone();
+                let selected_id = self.state.selected_horario_id.clone();
+                let name = self.state.horario_name_input.clone();
+                let start = self.state.horario_start_input.clone();
+                let end = self.state.horario_end_input.clone();
+
+                return Task::perform(
+                    async move {
+                        if selected_id.is_empty() {
+                            let _ = api.create_schedule(&name, &dias_csv, &start, &end).await?;
+                        } else {
+                            api.update_schedule(&selected_id, &name, &dias_csv, &start, &end)
+                                .await?;
+                        }
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::DeleteWeeklySchedule(hid) => {
+                self.state.selected_horario_id.clear();
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.delete_schedule(&hid).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::NavigateCalendarMonth(delta) => {
+                let total_months = self.state.calendar_year * 12
+                    + i32::try_from(self.state.calendar_month).unwrap_or(11)
+                    - 1
+                    + delta;
+                self.state.calendar_year = total_months.div_euclid(12);
+                self.state.calendar_month =
+                    u32::try_from(total_months.rem_euclid(12) + 1).unwrap_or(11);
+                self.state.selected_calendar_day = 1;
+            }
+            EchoUiMessage::SelectCalendarDay(day) => {
+                self.state.selected_calendar_day = day;
+                let date_str = format!(
+                    "{:04}-{:02}-{:02}",
+                    self.state.calendar_year, self.state.calendar_month, day
+                );
+                if self.state.busy_all_day {
+                    self.state.busy_start_input = format!("{date_str} 00:00");
+                    self.state.busy_end_input = format!("{date_str} 23:59");
+                } else {
+                    self.state.busy_start_input = format!("{date_str} 11:00");
+                    self.state.busy_end_input = format!("{date_str} 13:00");
+                }
+            }
+            EchoUiMessage::ToggleBusyAllDay => {
+                self.state.busy_all_day = !self.state.busy_all_day;
+                let date_str = format!(
+                    "{:04}-{:02}-{:02}",
+                    self.state.calendar_year,
+                    self.state.calendar_month,
+                    self.state.selected_calendar_day
+                );
+                if self.state.busy_all_day {
+                    self.state.busy_start_input = format!("{date_str} 00:00");
+                    self.state.busy_end_input = format!("{date_str} 23:59");
+                } else {
+                    self.state.busy_start_input = format!("{date_str} 11:00");
+                    self.state.busy_end_input = format!("{date_str} 13:00");
+                }
+            }
+            EchoUiMessage::SelectCalendarComparisonTarget(conv_id) => {
+                self.state.calendar_compare_conv_id.clone_from(&conv_id);
+                let api = self.state.api.clone();
+                let conv_id_cb = conv_id.clone();
+                return Task::perform(
+                    async move {
+                        let parts = api.list_participants(&conv_id).await?;
+                        Ok((Vec::new(), parts))
+                    },
+                    move |res| EchoUiMessage::ActiveConvLoaded(conv_id_cb.clone(), res),
+                );
+            }
+            EchoUiMessage::BusyStartChanged(val) => {
+                self.state.busy_start_input = val;
+            }
+            EchoUiMessage::BusyEndChanged(val) => {
+                self.state.busy_end_input = val;
+            }
+            EchoUiMessage::BusyReasonChanged(val) => {
+                self.state.busy_reason_input = val;
+            }
+            EchoUiMessage::AddBusyDateSubmitted => {
+                let api = self.state.api.clone();
+                let start = self.state.busy_start_input.clone();
+                let end = self.state.busy_end_input.clone();
+                let reason = self.state.busy_reason_input.clone();
+                self.state.busy_reason_input.clear();
+                return Task::perform(
+                    async move {
+                        api.create_busy_date(&start, &end, &reason).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::DeleteBusyDate(busy_id) => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.delete_busy_date(&busy_id).await?;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::ToggleCalendarIntegration(_prov_id) => {
+                self.state.status_banner = Some(
+                    "Las integraciones OAuth de calendario externo se configuran en tu servidor."
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    // =========================================================================
+    // HELPERS
+    // =========================================================================
+
+    fn make_p2p_screen_sink(&self) -> Option<EncodedPacketSink> {
+        let p2p = self.state.p2p.as_ref().map(Arc::clone)?;
+        Some(Arc::new(move |wire_bytes: &[u8]| {
+            p2p.send_video_jpeg(true, wire_bytes);
+        }))
+    }
+
+    fn make_p2p_audio_sink(&self) -> Option<CallAudioTxSink> {
+        let p2p = self.state.p2p.as_ref().map(Arc::clone)?;
+        Some(Arc::new(move |sr_hz: u32, bits: u32, samples: &[f32]| {
+            p2p.send_audio_hifi(sr_hz, bits, samples);
+        }))
+    }
+
+    fn restart_screen_share_if_active(&mut self) {
+        if let Some(prev) = self.state.screen_capture.take() {
+            prev.stop();
+            let sink = self.make_p2p_screen_sink();
+            let cfg = &self.state.device_config;
+            if let Ok(handle) = ScreenCaptureHandle::start(
+                cfg.res_captura_ancho,
+                cfg.res_captura_alto,
+                cfg.fps,
+                cfg.bitrate_mbps,
+                &cfg.codec_preferido,
+                sink,
+            ) {
+                self.state.screen_capture = Some(handle);
+                self.state.sync_screen_share_preview_mode();
+            }
+        }
+    }
+
+    fn handle_composer_pasted(&mut self, new_text: String) -> Task<EchoUiMessage> {
+        // When the user presses Ctrl+V inside the focused composer, check clipboard for
+        // images (e.g. "Copiar imagen" from Chrome/Edge/Firefox) or Explorer files FIRST!
+        let media_task = self.try_paste_clipboard_media_only();
+        match media_task {
+            ClipboardPasteOutcome::Staged => return Task::none(),
+            ClipboardPasteOutcome::AsyncTask(t) => return t,
+            ClipboardPasteOutcome::NoMedia => {}
+        }
+        // Otherwise normal text/emoji paste!
+        self.state.composer_input = new_text;
+        Task::none()
+    }
+
+    fn handle_ctrl_v_clipboard_paste(&mut self, allow_text_append: bool) -> Task<EchoUiMessage> {
+        match self.try_paste_clipboard_media_only() {
+            ClipboardPasteOutcome::Staged => return Task::none(),
+            ClipboardPasteOutcome::AsyncTask(t) => return t,
+            ClipboardPasteOutcome::NoMedia => {}
+        }
+
+        if allow_text_append {
+            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                if let Ok(text_clip) = clipboard.get_text() {
+                    let trimmed = text_clip.trim();
+                    if !trimmed.is_empty() && !self.state.composer_input.ends_with(trimmed) {
+                        self.state.composer_input.push_str(trimmed);
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn try_paste_clipboard_media_only(&mut self) -> ClipboardPasteOutcome {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            return ClipboardPasteOutcome::NoMedia;
+        };
+
+        // 1. Files copied from Windows Explorer (`CF_HDROP`)
+        if let Ok(file_list) = clipboard.get().file_list() {
+            if !file_list.is_empty() {
+                let mut touched = false;
+                for path in file_list {
+                    if path.is_file() {
+                        touched = true;
+                        match StagedAttachment::from_path(path) {
+                            Ok(staged) => {
+                                self.state.staged_attachments.push(staged);
+                                self.state.status_banner = None;
+                            }
+                            Err(err) => {
+                                self.state.status_banner = Some(err);
+                            }
+                        }
+                    }
+                }
+                if touched {
+                    return ClipboardPasteOutcome::Staged;
+                }
+            }
+        }
+
+        // 2. Bitmap / DIB image copied from web browser ("Copiar imagen") or screenshot tool
+        if let Ok(img_data) = clipboard.get_image() {
+            let dir = attachment_cache_dir();
+            let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+            let w = u32::try_from(img_data.width).unwrap_or(0);
+            let h = u32::try_from(img_data.height).unwrap_or(0);
+            if w > 0 && h > 0 {
+                if let Some(rgba_img) =
+                    image::RgbaImage::from_raw(w, h, img_data.bytes.into_owned())
+                {
+                    let png_dest = dir.join(format!("clipboard_{ts}.png"));
+                    if rgba_img.save(&png_dest).is_ok() {
+                        // If uncompressed PNG exceeds 15 MB, automatically fall back to crisp JPEG
+                        let final_dest = if std::fs::metadata(&png_dest)
+                            .is_ok_and(|m| m.len() > MAX_ATTACHMENT_BYTES)
+                        {
+                            let _ = std::fs::remove_file(&png_dest);
+                            let jpg_dest = dir.join(format!("clipboard_{ts}.jpg"));
+                            let dyn_img = image::DynamicImage::ImageRgba8(rgba_img);
+                            if dyn_img
+                                .to_rgb8()
+                                .save_with_format(&jpg_dest, image::ImageFormat::Jpeg)
+                                .is_ok()
+                            {
+                                jpg_dest
+                            } else {
+                                png_dest
+                            }
+                        } else {
+                            png_dest
+                        };
+
+                        match StagedAttachment::from_path(final_dest) {
+                            Ok(staged) => {
+                                self.state.staged_attachments.push(staged);
+                                self.state.status_banner = None;
+                                return ClipboardPasteOutcome::Staged;
+                            }
+                            Err(err) => {
+                                self.state.status_banner = Some(err);
+                                return ClipboardPasteOutcome::Staged;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Browser HTML clipboard containing `<img src="https://...">` when plain text is empty
+        let plain_empty = clipboard
+            .get_text()
+            .map_or(true, |t| t.trim().is_empty());
+        if plain_empty {
+            if let Ok(html) = clipboard.get().html() {
+                if let Some(img_url) = extract_img_src_from_html(&html) {
+                    return ClipboardPasteOutcome::AsyncTask(Task::perform(
+                        download_clipboard_image_url(img_url),
+                        EchoUiMessage::ClipboardImageDownloaded,
+                    ));
+                }
+            }
+        }
+
+        // 4. Plain-text file path copied as string
+        if let Ok(text_clip) = clipboard.get_text() {
+            let mut staged_any_file = false;
+            for line in text_clip.lines() {
+                let trimmed = line.trim().trim_matches('"');
+                if !trimmed.is_empty() {
+                    let candidate = PathBuf::from(trimmed);
+                    if candidate.is_file() {
+                        staged_any_file = true;
+                        match StagedAttachment::from_path(candidate) {
+                            Ok(staged) => {
+                                self.state.staged_attachments.push(staged);
+                                self.state.status_banner = None;
+                            }
+                            Err(err) => {
+                                self.state.status_banner = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+            if staged_any_file {
+                return ClipboardPasteOutcome::Staged;
+            }
+        }
+
+        ClipboardPasteOutcome::NoMedia
+    }
+
+    fn copy_image_file_to_clipboard(&mut self, path_str: &str) {
+        let path = PathBuf::from(path_str);
+        let Ok(img) = image::open(&path) else {
+            self.state.status_banner =
+                Some("No se pudo decodificar la imagen para copiarla al portapapeles.".to_owned());
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let data = arboard::ImageData {
+            width: usize::try_from(w).unwrap_or(0),
+            height: usize::try_from(h).unwrap_or(0),
+            bytes: Cow::Owned(rgba.into_raw()),
+        };
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_image(data)) {
+            Ok(()) => {
+                self.state.status_banner = Some("Imagen copiada al portapapeles.".to_owned());
+            }
+            Err(_) => {
+                self.state.status_banner =
+                    Some("No se pudo copiar la imagen al portapapeles.".to_owned());
+            }
+        }
+    }
+
+    fn collect_unfetched_social_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        for m in &self.state.mensajes {
+            if m.parsed_attachment().is_some() {
+                continue;
+            }
+            for u in extract_urls_from_text(&m.contenido) {
+                if is_rich_social_platform(&u)
+                    && !self.state.link_previews.contains_key(&u)
+                    && !urls.iter().any(|existing: &String| existing == &u)
+                {
+                    urls.push(u);
+                }
+            }
+        }
+        urls
+    }
+
+    fn clicked_origin(
+        &self,
+        fallback_cx: f32,
+        fallback_cy: f32,
+        width: f32,
+        height: f32,
+        radius: f32,
+        source: ModalSourceKind,
+    ) -> ModalOriginRect {
+        let raw_x = f32::from_bits(LAST_CURSOR_X_BITS.load(Ordering::Relaxed));
+        let raw_y = f32::from_bits(LAST_CURSOR_Y_BITS.load(Ordering::Relaxed));
+        let has_cursor = raw_x > 1.0 || raw_y > 1.0;
+        let cx = if has_cursor { raw_x } else { fallback_cx }
+            .clamp(width * 0.5 + 8.0, (self.state.window_width - width * 0.5 - 8.0).max(40.0));
+        let cy = if has_cursor { raw_y } else { fallback_cy }
+            .clamp(height * 0.5 + 8.0, (self.state.window_height - height * 0.5 - 8.0).max(40.0));
+        ModalOriginRect {
+            x: (cx - width * 0.5).max(0.0),
+            y: (cy - height * 0.5).max(0.0),
+            width,
+            height,
+            radius,
+            source,
+        }
+    }
+
+    fn open_modal_animated(
+        &mut self,
+        modal: ActiveModal,
+        fallback_origin: ModalOriginRect,
+    ) -> Task<EchoUiMessage> {
+        // If already displaying a modal (e.g. switching from UserProfile -> MyProfile),
+        // keep the existing blurred backdrop intact instead of screenshotting the previous modal.
+        if !matches!(self.state.active_modal, ActiveModal::None) && !self.state.modal_closing {
+            self.state.active_modal = modal;
+            self.state.modal_spring.set_target(1.0);
+            self.state.last_animation_instant = None;
+            return Task::none();
+        }
+
+        let source_id_opt = match fallback_origin.source {
+            ModalSourceKind::MyProfileAvatar => Some(self.state.my_profile_btn_id.clone()),
+            ModalSourceKind::NewChatButton => Some(self.state.new_chat_btn_id.clone()),
+            ModalSourceKind::ChatHeaderTitle => Some(self.state.chat_header_title_id.clone()),
+            ModalSourceKind::ExternalContact | ModalSourceKind::None => None,
+        };
+
+        self.state.pending_modal_open = Some((modal, fallback_origin));
+        if let Some(cid) = source_id_opt {
+            // Step 1: Query exact pixel-perfect layout bounds of the clicked widget!
+            container::visible_bounds(cid).map(EchoUiMessage::ModalOriginBoundsReady)
+        } else {
+            Task::done(EchoUiMessage::ModalOriginBoundsReady(None))
+        }
+    }
+
+    fn close_modal_animated(&mut self) {
+        if self.state.pending_modal_open.take().is_some()
+            && matches!(self.state.active_modal, ActiveModal::None)
+        {
+            self.state.hidden_morph_source = ModalSourceKind::None;
+        }
+        if !matches!(self.state.active_modal, ActiveModal::None) {
+            self.state.modal_closing = true;
+            self.state.modal_spring.set_target(0.0);
+            self.state.last_animation_instant = None;
+        }
+    }
+
+    fn open_group_info_modal(&mut self) -> Task<EchoUiMessage> {
+        if let Some((title, desc, color)) = self.state.active_conversacion().map(|c| {
+            (
+                c.titulo.clone(),
+                c.descripcion.clone().unwrap_or_default(),
+                c.url_foto
+                    .clone()
+                    .unwrap_or_else(|| "#6366F1".to_owned()),
+            )
+        }) {
+            self.state.edit_group_name_input = title;
+            self.state.edit_group_desc_input = desc;
+            self.state.edit_group_color_input = color;
+        }
+        self.state.modal_show_calendar = false;
+        self.state.modal_cal_year = self.state.now.year();
+        self.state.modal_cal_month = self.state.now.month();
+        self.state.modal_cal_day = self.state.now.day();
+        let origin = self.clicked_origin(
+            480.0,
+            104.0,
+            180.0,
+            48.0,
+            10.0,
+            ModalSourceKind::ChatHeaderTitle,
+        );
+        self.open_modal_animated(ActiveModal::GroupInfoAndMembers, origin)
+    }
+
+    fn handle_create_group(&mut self) -> Task<EchoUiMessage> {
+        let mut members = vec![self.state.local_user.id.clone()];
+        for uid in &self.state.selected_group_members {
+            if !members.contains(uid) {
+                members.push(uid.clone());
+            }
+        }
+        let group_name = if self.state.new_group_name.trim().is_empty() {
+            format!("Grupo ({})", members.len())
+        } else {
+            self.state.new_group_name.trim().to_owned()
+        };
+        let group_desc = self.state.new_group_desc.trim().to_owned();
+
+        self.state.new_group_name.clear();
+        self.state.new_group_desc.clear();
+        self.state.selected_group_members.clear();
+        self.close_modal_animated();
+
+        let api = self.state.api.clone();
+        Task::perform(
+            async move {
+                let cid = api
+                    .create_conversation(&group_name, &group_desc, true, &members)
+                    .await?;
+                Ok(Some(cid))
+            },
+            EchoUiMessage::NetworkActionResult,
+        )
+    }
+
+    fn handle_submit_message(&mut self) -> Task<EchoUiMessage> {
+        if self.state.active_conversacion_id.is_empty() {
+            return Task::none();
+        }
+        let conv_id = self.state.active_conversacion_id.clone();
+        let caption = self.state.composer_input.trim().to_owned();
+
+        // Never send anything when pressing Enter with an empty or whitespace-only message!
+        if caption.is_empty() && self.state.staged_attachments.is_empty() {
+            return self.focus_composer_task();
+        }
+
+        let reply_to = self.state.reply_target_id.take();
+        if reply_to.is_some() {
+            self.state.reply_banner_spring.set_target(0.0);
+            self.state.last_animation_instant = None;
+        }
+        let api = self.state.api.clone();
+
+        if !self.state.staged_attachments.is_empty() {
+            let staged_list: Vec<StagedAttachment> =
+                self.state.staged_attachments.drain(..).collect();
+            self.state.composer_input.clear();
+
+            let mut tasks = vec![self.focus_composer_task()];
+            for (idx, staged) in staged_list.into_iter().enumerate() {
+                let api_c = api.clone();
+                let cid = conv_id.clone();
+                let item_caption = if idx == 0 {
+                    caption.clone()
+                } else {
+                    String::new()
+                };
+                let r_to = if idx == 0 { reply_to.clone() } else { None };
+                tasks.push(Task::perform(
+                    async move {
+                        let up = api_c.upload_attachment(&cid, &staged.source_path).await?;
+                        let tipo_id = if up.is_image { "medios" } else { "documento" };
+                        let payload = format!(
+                            "ATTACHMENT|{}|{}|{}|{}",
+                            up.url, up.file_name, up.size_bytes, item_caption
+                        );
+                        api_c
+                            .send_message(&cid, &payload, r_to.as_deref(), tipo_id)
+                            .await
+                    },
+                    EchoUiMessage::MessageSentResult,
+                ));
+            }
+            return Task::batch(tasks);
+        }
+
+        let tipo = if reply_to.is_some() {
+            "tipo_hilo"
+        } else {
+            "tipo_texto"
+        };
+
+        self.state.composer_input.clear();
+        let send_task = Task::perform(
+            async move {
+                api.send_message(&conv_id, &caption, reply_to.as_deref(), tipo)
+                    .await
+            },
+            EchoUiMessage::MessageSentResult,
+        );
+        Task::batch([send_task, self.focus_composer_task()])
+    }
+
+    fn handle_finish_and_send_voice_note(&mut self) -> Task<EchoUiMessage> {
+        self.state.is_recording_voice = false;
+        self.state.voice_record_elapsed_secs = 0.0;
+        self.state.voice_record_bars.clear();
+
+        if self.state.active_conversacion_id.is_empty() {
+            self.state.audio_engine.cancel_voice_note_recording();
+            return Task::none();
+        }
+        let Some(recorded) = self.state.audio_engine.finish_voice_note_recording() else {
+            return self.focus_composer_task();
+        };
+        if recorded.wav_bytes.is_empty()
+            || u64::try_from(recorded.wav_bytes.len()).unwrap_or(u64::MAX) > MAX_ATTACHMENT_BYTES
+        {
+            self.state.status_banner =
+                Some("La nota de voz superó el límite de 15 MB o quedó vacía.".to_owned());
+            return self.focus_composer_task();
+        }
+
+        let conv_id = self.state.active_conversacion_id.clone();
+        let reply_to = self.state.reply_target_id.take();
+        if reply_to.is_some() {
+            self.state.reply_banner_spring.set_target(0.0);
+            self.state.last_animation_instant = None;
+        }
+        let api = self.state.api.clone();
+
+        let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+        let file_name = format!("nota_voz_{ts}.wav");
+        let local_wav_path = attachment_cache_dir().join(&file_name);
+        if std::fs::write(&local_wav_path, &recorded.wav_bytes).is_err() {
+            self.state.status_banner =
+                Some("No se pudo guardar temporalmente la nota de voz.".to_owned());
+            return self.focus_composer_task();
+        }
+
+        let bars_csv: String = recorded
+            .waveform_bars
+            .iter()
+            .map(|&b| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let pct = (b.clamp(0.08, 1.0) * 100.0).round() as u8;
+                pct.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let voice_meta = format!(
+            "VOICE_NOTE|{:.1}|{}|{}|{}",
+            recorded.duration_secs, recorded.sample_rate_hz, recorded.bit_depth, bars_csv
+        );
+
+        let send_task = Task::perform(
+            async move {
+                let up = api.upload_attachment(&conv_id, &local_wav_path).await?;
+                let payload = format!(
+                    "ATTACHMENT|{}|{}|{}|{}",
+                    up.url, file_name, up.size_bytes, voice_meta
+                );
+                api.send_message(&conv_id, &payload, reply_to.as_deref(), "documento")
+                    .await
+            },
+            EchoUiMessage::MessageSentResult,
+        );
+        Task::batch([send_task, self.focus_composer_task()])
+    }
+
+    fn handle_jump_to_message(&mut self, target_id: &str) -> Task<EchoUiMessage> {
+        let Some(target_idx) = self.state.mensajes.iter().position(|m| m.id == target_id) else {
+            self.state.status_banner =
+                Some("El mensaje original no está visible en el filtro actual.".to_owned());
+            return Task::none();
+        };
+
+        // Estimate cumulative height of each message so the scroll offset lands right on the target!
+        let mut heights: Vec<f32> = Vec::with_capacity(self.state.mensajes.len());
+        let mut total_h = 0.0_f32;
+        for m in &self.state.mensajes {
+            let h = if let Some(att) = m.parsed_attachment() {
+                if att.is_image {
+                    280.0
+                } else if att.is_voice_or_audio() {
+                    104.0
+                } else {
+                    108.0
+                }
+            } else if extract_urls_from_text(&m.contenido)
+                .iter()
+                .any(|u| is_rich_social_platform(u))
+            {
+                260.0
+            } else {
+                let extra_reply = if m.id_mensaje_respondido.is_some() {
+                    48.0
+                } else {
+                    0.0
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let lines = ((m.contenido.chars().count() as f32) / 48.0).ceil().max(1.0);
+                66.0 + lines * 20.0 + extra_reply
+            };
+            heights.push(h);
+            total_h += h;
+        }
+
+        let before_h: f32 = heights.iter().take(target_idx).sum();
+        let target_h = heights.get(target_idx).copied().unwrap_or(80.0);
+        let viewport_h = self.state.viewport.viewport_height_px.max(300.0);
+        let max_scroll = (total_h - viewport_h).max(1.0);
+        // Center target message in the viewport
+        let desired_top = (before_h + target_h * 0.5 - viewport_h * 0.5).clamp(0.0, max_scroll);
+        let rel_y = (desired_top / max_scroll).clamp(0.0, 1.0);
+
+        self.state.highlighted_message = Some((target_id.to_owned(), Instant::now()));
+        scrollable::snap_to(
+            self.state.chat_scroll_id.clone(),
+            scrollable::RelativeOffset { x: 0.0, y: rel_y },
+        )
+    }
+
+    fn can_accept_composer_text(&self) -> bool {
+        self.state.is_authenticated
+            && self.state.active_pane == ActiveWorkspacePane::ChatFeed
+            && !self.state.active_conversacion_id.is_empty()
+            && matches!(self.state.active_modal, ActiveModal::None)
+            && self.state.image_lightbox.is_none()
+            && self.state.call_fullscreen_video.is_none()
+    }
+
+    fn can_autofocus_composer(&self) -> bool {
+        self.can_accept_composer_text()
+            && !self.state.emoji_picker_open
+            && self.state.active_context_menu.is_none()
+    }
+
+    fn focus_composer_task(&self) -> Task<EchoUiMessage> {
+        if self.can_autofocus_composer() {
+            text_input::focus(self.state.composer_input_id.clone())
+        } else {
+            Task::none()
+        }
+    }
+
+    fn focus_composer_at_end_task(&self) -> Task<EchoUiMessage> {
+        if self.can_accept_composer_text() {
+            Task::batch([
+                text_input::focus(self.state.composer_input_id.clone()),
+                text_input::move_cursor_to_end(self.state.composer_input_id.clone()),
+            ])
+        } else {
+            Task::none()
+        }
+    }
+
+    fn sync_windows_ime_caret(&self) {
+        if let Some(raw_hwnd) = self.state.native_window_raw_id {
+            #[allow(clippy::cast_possible_truncation)]
+            let x = (self.state.window_width * 0.42) as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let y = (self.state.window_height - 76.0).max(80.0) as i32;
+            update_windows_ime_caret_position(raw_hwnd, x, y);
+        }
+    }
+
+    fn start_send_flight_animation(
+        &mut self,
+        message_id: String,
+        body_text: String,
+        reply_author: Option<String>,
+        reply_snippet: Option<String>,
+    ) {
+        let mut spring = DampedSpring::new(0.0, SpringConfig::MESSAGE_SEND);
+        spring.set_target(1.0);
+        self.state.sending_flight = Some(SendingMessageAnimation {
+            message_id,
+            conversacion_id: self.state.active_conversacion_id.clone(),
+            body_text,
+            reply_author,
+            reply_snippet,
+            spring,
+        });
+        self.state.last_animation_instant = None;
+    }
+
+    fn complete_mention_in_composer(&mut self, handle: &str) {
+        let trimmed_end = self.state.composer_input.trim_end();
+        if let Some(last_at_idx) = trimmed_end.rfind('@') {
+            self.state.composer_input.truncate(last_at_idx);
+        }
+        self.state.composer_input.push('@');
+        self.state.composer_input.push_str(handle);
+        self.state.composer_input.push(' ');
+    }
+
+    fn sync_nav_pill_spring(&mut self, target_pane: ActiveWorkspacePane) {
+        let from_pane = self
+            .state
+            .pending_pane_slide
+            .as_ref()
+            .map_or(self.state.active_pane, |p| p.target_pane);
+
+        if target_pane == ActiveWorkspacePane::SpatialRoom3D {
+            self.state.nav_pill_spring.set_target(2.35);
+            self.state.nav_pill_alpha_spring.set_target(0.0);
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let target_idx = target_pane.tab_order() as f32;
+            if from_pane == ActiveWorkspacePane::SpatialRoom3D
+                && self.state.nav_pill_alpha_spring.value() < 0.25
+            {
+                self.state.nav_pill_spring = DampedSpring::new(2.35, SpringConfig::NAV_PILL_GLIDE);
+            }
+            self.state.nav_pill_spring.set_target(target_idx);
+            self.state.nav_pill_alpha_spring.set_target(1.0);
+        }
+        self.state.last_animation_instant = None;
+    }
+
+    fn transition_to_pane(&mut self, target_pane: ActiveWorkspacePane) -> Task<EchoUiMessage> {
+        let from_pane = self
+            .state
+            .pending_pane_slide
+            .as_ref()
+            .map_or(self.state.active_pane, |p| p.target_pane);
+        self.sync_nav_pill_spring(target_pane);
+        self.state.active_context_menu = None;
+        self.state.sending_flight = None;
+        self.state.status_banner = None;
+
+        if target_pane == from_pane {
+            self.state.sync_screen_share_preview_mode();
+            return if target_pane == ActiveWorkspacePane::ChatFeed {
+                self.focus_composer_task()
+            } else {
+                Task::none()
+            };
+        }
+
+        // Right tab (higher tab_order) -> slide right-to-left (`+1.0`).
+        // Left tab (lower tab_order) -> slide left-to-right (`-1.0`).
+        let direction = if target_pane.tab_order() > from_pane.tab_order() {
+            1.0_f32
+        } else {
+            -1.0_f32
+        };
+
+        self.state.pane_slide_seq = self.state.pane_slide_seq.wrapping_add(1);
+        let seq = self.state.pane_slide_seq;
+        self.state.pending_pane_slide = Some(PendingPaneSlide {
+            seq,
+            target_pane,
+            direction,
+            bounds: None,
+            bounds_ready: false,
+            screenshot: None,
+            screenshot_ready: false,
+        });
+
+        let bounds_task = container::visible_bounds(self.state.workspace_body_id.clone())
+            .map(move |rect| EchoUiMessage::PaneSlideBoundsReady(seq, rect));
+        let shot_task = if let Some(wid) = self.state.main_window_id {
+            window::screenshot(wid)
+                .map(move |shot| EchoUiMessage::PaneSlideScreenshotReady(seq, Some(shot)))
+        } else {
+            window::get_latest().then(move |id_opt| match id_opt {
+                Some(id) => window::screenshot(id)
+                    .map(move |shot| EchoUiMessage::PaneSlideScreenshotReady(seq, Some(shot))),
+                None => Task::done(EchoUiMessage::PaneSlideScreenshotReady(seq, None)),
+            })
+        };
+
+        Task::batch([bounds_task, shot_task])
+    }
+
+    fn commit_pending_pane_slide(&mut self) -> Task<EchoUiMessage> {
+        let Some(pending) = self.state.pending_pane_slide.take() else {
+            return Task::none();
+        };
+
+        let cropped = match (pending.bounds, pending.screenshot) {
+            (Some(rect), Some(shot)) => crop_screenshot_to_handle(
+                &shot.bytes,
+                shot.size.width,
+                shot.size.height,
+                shot.scale_factor,
+                rect,
+            ),
+            _ => None,
+        };
+
+        self.state.active_pane = pending.target_pane;
+        self.state.chat_slide_snapshot = None;
+        self.state.chat_slide_spring = DampedSpring::new(1.0, SpringConfig::SLIDE_GLIDE);
+        self.state.pane_slide_snapshot = cropped;
+        self.state.pane_slide_dir = pending.direction;
+        self.state.pane_slide_spring = DampedSpring::new(0.0, SpringConfig::SLIDE_GLIDE);
+        self.state.pane_slide_spring.set_target(1.0);
+        self.state.last_animation_instant = None;
+        self.state.sync_screen_share_preview_mode();
+
+        if pending.target_pane == ActiveWorkspacePane::ChatFeed {
+            scrollable::snap_to(
+                self.state.chat_scroll_id.clone(),
+                scrollable::RelativeOffset::END,
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_selected_conversation_data(&mut self, conv_id: &str) {
+        // Save outgoing chat into RAM cache before switching
+        if !self.state.active_conversacion_id.is_empty()
+            && self.state.active_cluster_filter.is_none()
+            && self.state.search_query.trim().is_empty()
+            && !self.state.mensajes.is_empty()
+        {
+            self.state.cached_messages_by_conv.insert(
+                self.state.active_conversacion_id.clone(),
+                self.state.mensajes.clone(),
+            );
+            if !self.state.participantes.is_empty() {
+                self.state.cached_participants_by_conv.insert(
+                    self.state.active_conversacion_id.clone(),
+                    self.state.participantes.clone(),
+                );
+            }
+        }
+
+        self.state.active_conversacion_id = conv_id.to_owned();
+        self.state.active_cluster_filter = None;
+        self.state.reply_target_id = None;
+        self.state.reply_banner_snapshot = None;
+        self.state.reply_banner_spring = DampedSpring::new(0.0, SpringConfig::MODAL_POP);
+        self.state.active_context_menu = None;
+        self.state.sending_flight = None;
+
+        if let Some(c) = self
+            .state
+            .conversaciones
+            .iter_mut()
+            .find(|c| c.id == conv_id)
+        {
+            c.mensajes_no_leidos = 0;
+        }
+
+        self.state.mensajes = self
+            .state
+            .cached_messages_by_conv
+            .get(conv_id)
+            .cloned()
+            .unwrap_or_default();
+        self.state.participantes = self
+            .state
+            .cached_participants_by_conv
+            .get(conv_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut clusters = BTreeSet::new();
+        for m in &self.state.mensajes {
+            for tag in &m.etiquetas_cluster {
+                clusters.insert(tag.clone());
+            }
+        }
+        self.state.available_clusters = clusters.into_iter().collect();
+        self.state.rebuild_known_users();
+    }
+
+    fn start_chat_slide_to(&mut self, target_conv_id: String, direction: f32) -> Task<EchoUiMessage> {
+        self.state.chat_slide_seq = self.state.chat_slide_seq.wrapping_add(1);
+        let seq = self.state.chat_slide_seq;
+        self.state.pending_chat_slide = Some(PendingChatSlide {
+            seq,
+            target_conv_id: target_conv_id.clone(),
+            direction,
+            bounds: None,
+            bounds_ready: false,
+            screenshot: None,
+            screenshot_ready: false,
+        });
+
+        let bounds_task = container::visible_bounds(self.state.chat_slide_container_id.clone())
+            .map(move |rect| EchoUiMessage::ChatSlideBoundsReady(seq, rect));
+        let shot_task = if let Some(wid) = self.state.main_window_id {
+            window::screenshot(wid)
+                .map(move |shot| EchoUiMessage::ChatSlideScreenshotReady(seq, Some(shot)))
+        } else {
+            window::get_latest().then(move |id_opt| match id_opt {
+                Some(id) => window::screenshot(id)
+                    .map(move |shot| EchoUiMessage::ChatSlideScreenshotReady(seq, Some(shot))),
+                None => Task::done(EchoUiMessage::ChatSlideScreenshotReady(seq, None)),
+            })
+        };
+
+        let load_task = self.spawn_load_conversation(target_conv_id.clone());
+        let api = self.state.api.clone();
+        let mark_task = Task::perform(
+            async move {
+                let _ = api.mark_conversation(&target_conv_id, true).await;
+                Ok(None)
+            },
+            EchoUiMessage::NetworkActionResult,
+        );
+
+        Task::batch([bounds_task, shot_task, load_task, mark_task])
+    }
+
+    fn commit_pending_chat_slide(&mut self) -> Task<EchoUiMessage> {
+        let Some(pending) = self.state.pending_chat_slide.take() else {
+            return Task::none();
+        };
+
+        let cropped = match (pending.bounds, pending.screenshot) {
+            (Some(rect), Some(shot)) => crop_screenshot_to_handle(
+                &shot.bytes,
+                shot.size.width,
+                shot.size.height,
+                shot.scale_factor,
+                rect,
+            ),
+            _ => None,
+        };
+
+        self.apply_selected_conversation_data(&pending.target_conv_id);
+        self.state.active_pane = ActiveWorkspacePane::ChatFeed;
+        self.state.chat_slide_snapshot = cropped;
+        self.state.chat_slide_dir = pending.direction;
+        self.state.chat_slide_spring = DampedSpring::new(0.0, SpringConfig::SLIDE_GLIDE);
+        self.state.chat_slide_spring.set_target(1.0);
+        self.state.last_animation_instant = None;
+
+        Task::batch([
+            scrollable::snap_to(
+                self.state.chat_scroll_id.clone(),
+                scrollable::RelativeOffset::END,
+            ),
+            self.focus_composer_at_end_task(),
+        ])
+    }
+
+    fn open_or_create_friend_dm(&mut self, friend_uid: &str) -> Task<EchoUiMessage> {
+        let friend_name = self
+            .state
+            .todos_usuarios
+            .iter()
+            .find(|u| u.id == friend_uid)
+            .map_or_else(|| "Chat Directo".to_owned(), |u| u.nombre.clone());
+
+        if let Some(existing) = self
+            .state
+            .conversaciones
+            .iter()
+            .find(|c| !c.es_grupo() && c.titulo.eq_ignore_ascii_case(&friend_name))
+            .cloned()
+        {
+            self.apply_selected_conversation_data(&existing.id);
+            let pane_task = self.transition_to_pane(ActiveWorkspacePane::ChatFeed);
+            return Task::batch([
+                pane_task,
+                self.spawn_load_active_conversation(),
+                self.focus_composer_at_end_task(),
+            ]);
+        }
+
+        let api = self.state.api.clone();
+        let members = vec![self.state.local_user.id.clone(), friend_uid.to_owned()];
+        Task::perform(
+            async move {
+                let cid = api
+                    .create_conversation(&friend_name, "Conversación directa", false, &members)
+                    .await?;
+                Ok(Some(cid))
+            },
+            EchoUiMessage::NetworkActionResult,
+        )
+    }
+
+    fn append_token_to_composer(&mut self, token: &str) {
+        if !self.state.composer_input.is_empty() && !self.state.composer_input.ends_with(' ') {
+            self.state.composer_input.push(' ');
+        }
+        self.state.composer_input.push_str(token);
+        self.state.composer_input.push(' ');
+    }
+
+    fn set_local_avatar_position(&mut self, x: f32, z: f32) {
+        let room_id = self.state.spatial_room_id;
+        let local_id = self.state.local_user.id.clone();
+        if let Some(p) = self
+            .state
+            .spatial_avatars
+            .iter_mut()
+            .find(|a| a.user_id == local_id)
+        {
+            if let Ok(new_pos) = Position3D::try_new(room_id, x, p.position.y, z) {
+                p.position = new_pos;
+            }
+        }
+    }
+
+    fn nudge_local_avatar(&mut self, dx: f32, dz: f32) {
+        let room_id = self.state.spatial_room_id;
+        let local_id = self.state.local_user.id.clone();
+        if let Some(p) = self
+            .state
+            .spatial_avatars
+            .iter_mut()
+            .find(|a| a.user_id == local_id)
+        {
+            if let Ok(new_pos) =
+                Position3D::try_new(room_id, p.position.x + dx, p.position.y, p.position.z + dz)
+            {
+                p.position = new_pos;
+            }
+        }
+    }
+}
+
+fn spawn_download_avatar(api: EchoApiClient, server_url: String) -> Task<EchoUiMessage> {
+    let fname = server_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("avatar.png")
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_', "_");
+    let dest = avatar_cache_dir().join(fname);
+
+    Task::perform(
+        async move {
+            if !dest.exists() {
+                if let Ok(bytes) = api.download_bytes(&server_url).await {
+                    let _ = tokio::fs::write(&dest, bytes).await;
+                }
+            }
+            (server_url, dest)
+        },
+        |(url, path)| EchoUiMessage::AvatarCached(url, path),
+    )
+}
+
+fn spawn_decode_gif_frames(path_key: String, local_path: PathBuf) -> Task<EchoUiMessage> {
+    Task::perform(
+        async move {
+            let frames = tokio::task::spawn_blocking(move || decode_gif_animation_frames(&local_path))
+                .await
+                .unwrap_or_default();
+            (path_key, frames)
+        },
+        |(k, frames)| EchoUiMessage::GifDecoded(k, frames),
+    )
+}
+
+fn decode_gif_animation_frames(path: &std::path::Path) -> Vec<(iced_image::Handle, u64)> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = std::io::BufReader::new(file);
+    let Ok(decoder) = image::codecs::gif::GifDecoder::new(reader) else {
+        return Vec::new();
+    };
+    let Ok(raw_frames) = decoder.into_frames().collect_frames() else {
+        return Vec::new();
+    };
+    if raw_frames.len() <= 1 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(raw_frames.len().min(240));
+    for f in raw_frames.into_iter().take(240) {
+        let (num, den) = f.delay().numer_denom_ms();
+        let raw_ms = if den == 0 {
+            100_u64
+        } else {
+            u64::from(num) / u64::from(den)
+        };
+        // Per browser GIF89a spec, delays < 20ms default to 100ms
+        let delay_ms = if raw_ms < 20 { 100 } else { raw_ms.min(5_000) };
+
+        let buf = f.into_buffer();
+        let (w, h) = buf.dimensions();
+        let mut final_buf = if w > 480 {
+            let new_h = ((u64::from(h) * 480) / u64::from(w.max(1))).max(1) as u32;
+            image::imageops::resize(&buf, 480, new_h, image::imageops::FilterType::Triangle)
+        } else {
+            buf
+        };
+        let (fw, fh) = final_buf.dimensions();
+        #[allow(clippy::cast_precision_loss)]
+        let radius = (18.0 * (fw as f32 / 320.0)).clamp(12.0, 36.0);
+        round_rgba_corners(final_buf.as_mut(), fw, fh, radius);
+        let handle = iced_image::Handle::from_rgba(fw, fh, final_buf.into_raw());
+        out.push((handle, delay_ms));
+    }
+    out
+}
+
+fn spawn_build_rounded_image(path_key: String, local_path: PathBuf) -> Task<EchoUiMessage> {
+    Task::perform(
+        async move {
+            let handle =
+                tokio::task::spawn_blocking(move || build_rounded_chat_image_handle(&local_path))
+                    .await
+                    .ok()
+                    .flatten();
+            (path_key, handle)
+        },
+        |(k, h)| EchoUiMessage::RoundedImageReady(k, h),
+    )
+}
+
+fn format_reply_banner_snippet(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("ATTACHMENT|") {
+        let mut parts = rest.splitn(4, '|');
+        let _path = parts.next();
+        let fname = parts.next().unwrap_or("Archivo");
+        let _sz = parts.next();
+        let cap = parts.next().unwrap_or("");
+        if let Some(vrest) = cap.strip_prefix("VOICE_NOTE|") {
+            let secs = vrest
+                .split('|')
+                .next()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s = secs.round() as u32;
+            format!("Nota de voz ({}:{:02})", s / 60, s % 60)
+        } else if cap.trim().is_empty() {
+            format!("[Adjunto: {fname}]")
+        } else {
+            format!("[{fname}] {cap}")
+        }
+    } else {
+        raw.chars().take(72).collect()
+    }
+}
+
+fn spawn_download_attachment(
+    api: EchoApiClient,
+    server_url: String,
+    file_name: String,
+) -> Task<EchoUiMessage> {
+    let safe_id = server_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("att")
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+    let safe_name = file_name
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-', "_");
+    let dest = attachment_cache_dir().join(format!("{safe_id}_{safe_name}"));
+
+    Task::perform(
+        async move {
+            if !dest.exists() {
+                if let Ok(bytes) = api.download_bytes(&server_url).await {
+                    let _ = tokio::fs::write(&dest, bytes).await;
+                }
+            }
+            (server_url, dest)
+        },
+        |(url, path)| EchoUiMessage::AttachmentCached(url, path),
+    )
+}
+
+async fn pick_files_with_rfd() -> Vec<PathBuf> {
+    let files = rfd::AsyncFileDialog::new()
+        .set_title("Adjuntar imágenes o archivos desde el PC")
+        .pick_files()
+        .await;
+
+    files.map_or_else(Vec::new, |list| {
+        list.into_iter()
+            .map(|handle| handle.path().to_path_buf())
+            .collect()
+    })
+}
+
+async fn pick_image_with_rfd() -> Option<PathBuf> {
+    let file = rfd::AsyncFileDialog::new()
+        .set_title("Seleccionar foto de perfil (PNG, JPG, WEBP)")
+        .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp"])
+        .pick_file()
+        .await?;
+    Some(file.path().to_path_buf())
+}
+
+enum ClipboardPasteOutcome {
+    Staged,
+    AsyncTask(Task<EchoUiMessage>),
+    NoMedia,
+}
+
+fn spawn_unfurl_social_link(url: String) -> Task<EchoUiMessage> {
+    let cache_dir = unfurl_cache_dir();
+    Task::perform(
+        async move {
+            let card = unfurl_social_link(&url, &cache_dir).await;
+            (url, card)
+        },
+        |(u, card)| EchoUiMessage::LinkUnfurled(u, card),
+    )
+}
+
+async fn save_image_dialog(source_path: PathBuf, suggested_name: String) -> Result<String, String> {
+    let Some(dest_handle) = rfd::AsyncFileDialog::new()
+        .set_title("Guardar imagen como...")
+        .set_file_name(&suggested_name)
+        .save_file()
+        .await
+    else {
+        return Ok(String::new());
+    };
+    tokio::fs::copy(&source_path, dest_handle.path())
+        .await
+        .map_err(|e| format!("No se pudo guardar la imagen: {e}"))?;
+    Ok(format!("Imagen guardada en {}", dest_handle.path().display()))
+}
+
+fn contains_emoji_or_symbol(s: &str) -> bool {
+    s.chars().any(|c| {
+        let cp = c as u32;
+        matches!(
+            cp,
+            0x00A9
+                | 0x00AE
+                | 0x200D
+                | 0x203C
+                | 0x2049
+                | 0x20E3
+                | 0x2122
+                | 0x2139
+                | 0x2190..=0x21FF
+                | 0x2300..=0x23FF
+                | 0x25A0..=0x25FF
+                | 0x2600..=0x27BF
+                | 0x2934..=0x2935
+                | 0x2B00..=0x2BFF
+                | 0x3030
+                | 0x303D
+                | 0x3297
+                | 0x3299
+                | 0xFE0F
+                | 0x1F000..=0x1FAFF
+        )
+    })
+}
+
+fn open_safe_external_url(raw_url: &str) {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return;
+    }
+    let clean = parsed.as_str();
+    if clean.contains(['\n', '\r', '"']) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // `rundll32 url.dll,FileProtocolHandler <url>` invokes Win32 `ShellExecuteW` directly
+        // without cmd.exe shell parsing, so URLs with `?`, `&`, `=` open cleanly in the default browser
+        // (unlike `explorer.exe`, which falls back to opening the Documents folder).
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", clean])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(clean).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(clean).spawn();
+    }
+}
+
+fn extract_img_src_from_html(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let img_pos = lower.find("<img")?;
+    let rest_low = &lower[img_pos..];
+    let rest_orig = &html[img_pos..];
+    let src_pos = rest_low.find("src=")?;
+    let after = &rest_orig[src_pos + 4..];
+    let quote = after.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find(quote)?;
+    let candidate = inner[..end].replace("&amp;", "&");
+    if candidate.starts_with("https://") || candidate.starts_with("http://") {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+async fn download_clipboard_image_url(url_str: String) -> Result<PathBuf, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("Error iniciando descarga: {e}"))?;
+    let resp = client
+        .get(&url_str)
+        .send()
+        .await
+        .map_err(|e| format!("No se pudo descargar la imagen copiada: {e}"))?;
+    if !resp.status().is_success() {
+        return Err("El servidor web rechazó la descarga de la imagen copiada.".to_owned());
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Error leyendo imagen copiada: {e}"))?;
+    if bytes.is_empty() || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_ATTACHMENT_BYTES {
+        return Err("La imagen copiada supera el límite máximo de 15 MB.".to_owned());
+    }
+    let ext = match image::guess_format(&bytes) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::Jpeg) => "jpg",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(image::ImageFormat::Gif) => "gif",
+        _ => {
+            if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A {
+                "jxl"
+            } else if std::str::from_utf8(&bytes).is_ok_and(|s| s.to_ascii_lowercase().contains("<svg")) {
+                "svg"
+            } else {
+                return Err("El enlace copiado no es una imagen compatible.".to_owned());
+            }
+        }
+    };
+    let ts = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let dest = attachment_cache_dir().join(format!("web_{ts}.{ext}"));
+    tokio::fs::write(&dest, &bytes)
+        .await
+        .map_err(|e| format!("No se pudo guardar la imagen temporal: {e}"))?;
+    Ok(dest)
+}

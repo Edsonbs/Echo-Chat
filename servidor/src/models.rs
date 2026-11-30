@@ -1,0 +1,296 @@
+//! Strongly typed JSON DTOs shared by REST API endpoints and WebSocket real-time events.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EstadoDto {
+    pub id: String,
+    pub nombre: String,
+    pub descripcion: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsuarioDto {
+    pub id: String,
+    pub nombre: String,
+    pub correo: String,
+    pub fecha_creacion: String,
+    pub descripcion: Option<String>,
+    pub estado_id: String,
+    pub estado_nombre: String,
+    pub url_foto_perfil: Option<String>,
+    pub id_publico: String,
+    pub ultima_conexion: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversacionDto {
+    pub id: String,
+    pub fecha_creacion: String,
+    pub titulo: String,
+    pub url_foto: Option<String>,
+    pub id_propietario: Option<String>,
+    pub descripcion: Option<String>,
+    pub total_participantes: usize,
+    pub ultimo_mensaje_preview: Option<String>,
+    pub ultima_actividad: Option<String>,
+    pub estado_id: String,
+    pub mensajes_no_leidos: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParticipanteDto {
+    pub usuario: UsuarioDto,
+    pub fecha_union: String,
+    pub rol_id: String,
+    pub rol_nombre: String,
+    pub id_ultimo_mensaje_leido: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MensajeDto {
+    pub id: String,
+    pub id_autor: String,
+    pub autor_nombre: String,
+    pub autor_id_publico: String,
+    pub id_conversacion: String,
+    pub contenido: String,
+    pub fecha_envio: String,
+    pub id_mensaje_respondido: Option<String>,
+    pub respuesta_autor_nombre: Option<String>,
+    pub respuesta_contenido_preview: Option<String>,
+    pub id_tipo_mensaje: String,
+    pub tipo_mensaje_nombre: String,
+    pub etiquetas_cluster: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmigoDto {
+    pub amigo: UsuarioDto,
+    pub fecha_inicio: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SolicitudDto {
+    pub id_solicitante: String,
+    pub nombre_solicitante: String,
+    pub id_publico_solicitante: String,
+    pub descripcion_solicitante: Option<String>,
+    pub id_solicitado: String,
+    pub nombre_solicitado: String,
+    pub id_publico_solicitado: String,
+    pub fecha_envio: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FechaOcupadaDto {
+    pub id: String,
+    pub id_usuario: String,
+    pub usuario_nombre: String,
+    pub fecha_inicio: String,
+    pub fecha_fin: String,
+    pub motivo: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HorarioSemanalDto {
+    pub id: String,
+    pub id_usuario: String,
+    pub usuario_nombre: String,
+    pub nombre_horario: String,
+    pub dias_semana: String,
+    pub hora_inicio: String,
+    pub hora_fin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProveedorCalendarioDto {
+    pub id_proveedor: String,
+    pub nombre: String,
+    pub descripcion: Option<String>,
+    pub integracion_id: Option<String>,
+    pub fecha_expiracion: Option<String>,
+}
+
+/// Complete workspace snapshot returned by `GET /api/v1/sync` (minimizes roundtrips on slow networks).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSnapshotDto {
+    pub local_user: UsuarioDto,
+    pub estados: Vec<EstadoDto>,
+    pub conversaciones: Vec<ConversacionDto>,
+    pub amigos: Vec<AmigoDto>,
+    pub solicitudes_pendientes: Vec<SolicitudDto>,
+    pub solicitudes_enviadas: Vec<SolicitudDto>,
+    pub horarios_semanales: Vec<HorarioSemanalDto>,
+    pub fechas_ocupadas: Vec<FechaOcupadaDto>,
+    pub proveedores_calendario: Vec<ProveedorCalendarioDto>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterRequest {
+    pub nombre: String,
+    pub id_publico: String,
+    pub correo: String,
+    pub contrasena: String,
+    pub descripcion: Option<String>,
+    pub url_foto_perfil: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginRequest {
+    pub correo: String,
+    pub contrasena: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthResponse {
+    pub token: String,
+    pub user: UsuarioDto,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProfileRequest {
+    pub nombre: String,
+    pub id_publico: String,
+    pub correo: String,
+    pub descripcion: String,
+    pub estado_id: String,
+    pub url_foto_perfil: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateStatusRequest {
+    pub estado_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateConversationRequest {
+    pub nombre: String,
+    pub descripcion: String,
+    pub es_grupo: bool,
+    pub participant_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateConversationRequest {
+    pub nombre: String,
+    pub descripcion: String,
+    pub url_foto: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendMessageRequest {
+    pub contenido: String,
+    pub id_mensaje_respondido: Option<String>,
+    pub id_tipo_mensaje: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FriendHandleRequest {
+    pub handle: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemberActionRequest {
+    pub user_id: String,
+    pub rol_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScheduleRequest {
+    pub nombre_horario: String,
+    pub dias_semana: String,
+    pub hora_inicio: String,
+    pub hora_fin: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BusyDateRequest {
+    pub fecha_inicio: String,
+    pub fecha_fin: String,
+    pub motivo: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UploadAttachmentResponse {
+    pub archivo_id: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub is_image: bool,
+    pub url: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UploadAvatarResponse {
+    pub url_foto_perfil: String,
+}
+
+/// Real-time events exchanged over `/ws` (zero media bytes ever touch the server!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsPacket {
+    /// Client -> Server initial authentication frame (alternative to Authorization header).
+    Auth { token: String },
+    /// Server -> Client confirmation after valid authentication.
+    Authenticated { user_id: String },
+    /// Server -> Client notification to refresh chats/messages/friends/presence.
+    SyncRequired { reason: String },
+    /// Server -> Client live incoming chat message push.
+    NewMessage { mensaje: MensajeDto },
+    /// Client <-> Server: initiate an audio or video call in a conversation.
+    CallInvite {
+        call_id: String,
+        conversacion_id: String,
+        caller_id: String,
+        caller_name: String,
+        caller_avatar: Option<String>,
+        with_video: bool,
+        audio_mode: String,
+    },
+    /// Client <-> Server: accept an incoming call and join the direct P2P mesh.
+    CallAccept {
+        call_id: String,
+        conversacion_id: String,
+        user_id: String,
+        user_name: String,
+        user_handle: String,
+        user_avatar: Option<String>,
+    },
+    /// Client <-> Server: decline an incoming call.
+    CallReject {
+        call_id: String,
+        conversacion_id: String,
+        user_id: String,
+    },
+    /// Client <-> Server: leave or hang up an active call.
+    CallHangup {
+        call_id: String,
+        conversacion_id: String,
+        user_id: String,
+    },
+    /// Client <-> Server: tiny direct P2P NAT traversal & E2EE key exchange signaling
+    /// (STUN public endpoint + LAN endpoint + X25519 ephemeral public key).
+    P2pOffer {
+        call_id: String,
+        conversacion_id: String,
+        from_user_id: String,
+        to_user_id: String,
+        public_addr: Option<String>,
+        local_addr: Option<String>,
+        x25519_pubkey_hex: String,
+    },
+    /// Client <-> Server: live 3D room coordinate & mute/camera/screen state sync.
+    CallStateUpdate {
+        call_id: String,
+        conversacion_id: String,
+        user_id: String,
+        x: f32,
+        z: f32,
+        is_muted: bool,
+        has_camera: bool,
+        is_sharing_screen: bool,
+    },
+    /// Keepalive ping/pong.
+    Ping,
+    Pong,
+}

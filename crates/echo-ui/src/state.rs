@@ -1,0 +1,2271 @@
+//! Cohesive Elm / MVU application state powered by online `echo-server` sync (`echo-net`),
+//! encrypted direct P2P media (`X25519 + ChaCha20-Poly1305`), native `cpal` audio & ringtones,
+//! webcam selection (`nokhwa`), native screen share (`xcap`), and local hardware settings persistence.
+//!
+//! Contains ZERO pre-created demo users, ZERO demo groups, and ZERO fake call participants.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::{DateTime, Datelike, Local, NaiveDate, Weekday};
+use echo_domain::ids::RoomId;
+use echo_domain::spatial::{
+    compute_binaural_cue, BinauralCue, ListenerOrientation, Position3D, RoomAcoustics,
+};
+use echo_media::audio::{
+    list_available_microphones, AudioEngineHandle, MicDeviceInfo, VoicePlaybackStatus,
+};
+use echo_media::capture::{
+    detect_gpu_hardware_info, detect_primary_monitor_resolution, list_available_webcams,
+    PreviewRequest, RemoteVideoDecoderHandle, ScreenCaptureHandle, WebcamCaptureHandle,
+    WebcamDeviceInfo,
+};
+use echo_net::client::EchoApiClient;
+use echo_net::p2p::P2pMediaSession;
+use echo_net::protocol::{
+    AmigoDto, ConversacionDto, EstadoDto, FechaOcupadaDto, HorarioSemanalDto, MensajeDto,
+    ParticipanteDto, ProveedorCalendarioDto, SolicitudDto, UsuarioDto, WorkspaceSnapshotDto,
+};
+use echo_net::ws::WsConnectionHandle;
+use echo_storage::models::{
+    AmigoDetail, ConfiguracionDispositivoRecord, ConversacionSummary, EstadoRecord,
+    FechaOcupadaDetail, HorarioSemanalRecord, MensajeDetail, ParticipanteDetail,
+    ProveedorCalendarioStatus, RolGrupoNivel, SolicitudDetail, UsuarioRecord,
+};
+use echo_storage::repository::EchoSqliteDatabase;
+use echo_unfurl::UnfurledLinkCard;
+use iced::widget::{container, image as iced_image, scrollable, text_input};
+
+use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EditableResolutionAxis};
+use crate::responsive::ResponsiveMetrics;
+use crate::session::{app_data_dir, load_saved_session, DEFAULT_SERVER_URL};
+use crate::spring::{DampedSpring, SpringConfig};
+use crate::viewport::VirtualViewport;
+
+/// Maximum allowed attachment size (15 MB), strictly enforced before uploading to conserve MiniPC storage.
+pub const MAX_ATTACHMENT_BYTES: u64 = 15 * 1024 * 1024;
+
+/// Pre-decoded looping animated GIF frames (`(zero-copy Handle, cumulative_end_ms)`).
+#[derive(Debug, Clone)]
+pub struct DecodedGifFrames {
+    /// Sequence of `(Handle, frame_delay_ms)`.
+    pub frames: Vec<(iced_image::Handle, u64)>,
+    /// Total loop duration in milliseconds (always >= 20).
+    pub total_ms: u64,
+}
+
+impl DecodedGifFrames {
+    /// Returns the exact frame handle to display at `elapsed_ms` in an infinite loop.
+    #[must_use]
+    pub fn frame_at(&self, elapsed_ms: u64) -> Option<&iced_image::Handle> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let target = elapsed_ms % self.total_ms.max(20);
+        let mut acc = 0_u64;
+        for (handle, delay) in &self.frames {
+            acc = acc.saturating_add(*delay);
+            if target < acc {
+                return Some(handle);
+            }
+        }
+        self.frames.last().map(|(h, _)| h)
+    }
+}
+
+/// Zero-copy GPU-cached video frame handle (`iced_image::Handle` is ref-counted so `view()`
+/// clones in O(1) without copying raw pixels or re-uploading textures to `wgpu`).
+#[derive(Debug, Clone)]
+pub struct LiveVideoFrame {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Ref-counted `iced` RGBA texture handle.
+    pub handle: iced_image::Handle,
+}
+
+impl LiveVideoFrame {
+    /// Builds a zero-copy GPU texture handle once when a new video frame arrives.
+    #[must_use]
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            handle: iced_image::Handle::from_rgba(width, height, rgba),
+        }
+    }
+}
+
+/// Target video stream displayed in full-window mode during a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallFullscreenTarget {
+    /// Local user's own webcam stream.
+    LocalWebcam,
+    /// Local user's own screen share stream.
+    LocalScreen,
+    /// Remote participant's webcam stream (`user_id`).
+    RemoteWebcam(String),
+    /// Remote participant's screen share stream (`user_id`).
+    RemoteScreen(String),
+}
+
+/// Active fullscreen image lightbox viewer state (pure mouse-wheel zoom + left-click drag pan + click-outside exit).
+#[derive(Debug, Clone)]
+pub struct ImageLightboxState {
+    /// Local file path of the displayed image.
+    pub file_path: PathBuf,
+    /// Original filename.
+    pub file_name: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Display format badge (`PNG`, `JPEG`, `WEBP`, `JPEG-XL`, `HEIC`, `SVG`).
+    pub format_label: String,
+    /// Current zoom multiplier (`0.4..=6.0`, default `1.0`).
+    pub zoom: f32,
+    /// Horizontal pan offset in logical pixels (dragged via left mouse button).
+    pub pan_x: f32,
+    /// Vertical pan offset in logical pixels (dragged via left mouse button).
+    pub pan_y: f32,
+    /// Natural image width in pixels (used for exact click-outside hit testing).
+    pub natural_w: u32,
+    /// Natural image height in pixels.
+    pub natural_h: u32,
+}
+
+/// Active tab on the Login / Registration screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthTab {
+    /// Existing account email/handle + password sign-in.
+    Login,
+    /// Brand-new account creation with optional profile photo.
+    Register,
+}
+
+/// Real-time call lifecycle state (ringing, active P2P call, or idle).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallSessionPhase {
+    /// No call ringing or active.
+    Idle,
+    /// Outgoing call ringing remote participant(s) while ringback tone plays.
+    OutgoingRinging {
+        /// Unique call identifier.
+        call_id: String,
+        /// Target conversation ID.
+        conversacion_id: String,
+        /// Target conversation display name.
+        target_title: String,
+        /// Whether initiated as a video call.
+        with_video: bool,
+    },
+    /// Incoming call ringing locally while harmonic ringtone plays (Accept / Reject).
+    IncomingRinging {
+        /// Unique call identifier.
+        call_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Caller user ID.
+        caller_id: String,
+        /// Caller display name.
+        caller_name: String,
+        /// Caller avatar path or color hex.
+        caller_avatar: Option<String>,
+        /// Whether caller invited with video.
+        with_video: bool,
+        /// `"2D"` or `"3D"`.
+        audio_mode: String,
+    },
+    /// Active connected P2P call.
+    Active {
+        /// Unique call identifier.
+        call_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Conversation display name.
+        title: String,
+    },
+}
+
+/// Modal overlay currently displayed on top of the main two-island workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveModal {
+    /// No modal overlay is open.
+    None,
+    /// Modal for viewing/editing the local user's profile, uploading a profile photo, or logging out.
+    MyProfile,
+    /// Modal displaying another user's profile.
+    UserProfile(Box<UsuarioRecord>),
+    /// Modal for starting a 1v1 chat or creating a new group from real friends.
+    CreateGroupOrChat,
+    /// Modal for viewing/editing group info, roles, adding/expelling members, or leaving/deleting the group.
+    GroupInfoAndMembers,
+}
+
+/// Identifies which source UI element was clicked to launch a morphing modal,
+/// so that exact element hides in place while its shared morph layer flies to center and back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModalSourceKind {
+    /// No source element hidden.
+    None,
+    /// User's own profile photo button in the top floating navigation pill.
+    MyProfileAvatar,
+    /// `"+ Nuevo"` button in the left `"Mensajes"` sidebar header.
+    NewChatButton,
+    /// Group or contact avatar + name button in the chat feed header.
+    ChatHeaderTitle,
+    /// Contact/friend card clicked elsewhere (Friends list, `@mention`, message avatar).
+    ExternalContact,
+}
+
+/// Exact origin rectangle in logical window coordinates of the button/element clicked to launch a modal,
+/// enabling pixel-exact shared-element morphing from `(x, y, width, height)` to screen center and back.
+#[derive(Debug, Clone, Copy)]
+pub struct ModalOriginRect {
+    /// Exact top-left X coordinate of the source widget in logical pixels.
+    pub x: f32,
+    /// Exact top-left Y coordinate of the source widget in logical pixels.
+    pub y: f32,
+    /// Exact width of the source widget in logical pixels.
+    pub width: f32,
+    /// Exact height of the source widget in logical pixels.
+    pub height: f32,
+    /// Origin element corner radius in logical pixels.
+    pub radius: f32,
+    /// Which source element launched this modal.
+    pub source: ModalSourceKind,
+}
+
+impl Default for ModalOriginRect {
+    fn default() -> Self {
+        Self {
+            x: 660.0,
+            y: 428.0,
+            width: 120.0,
+            height: 44.0,
+            radius: 16.0,
+            source: ModalSourceKind::None,
+        }
+    }
+}
+
+/// Real file or clipboard image staged in the preview bar above the message composer before sending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedAttachment {
+    /// Local path on disk.
+    pub source_path: PathBuf,
+    /// Real file name.
+    pub file_name: String,
+    /// Real file size in bytes.
+    pub size_bytes: u64,
+    /// `true` if `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif`.
+    pub is_image: bool,
+}
+
+impl StagedAttachment {
+    /// Constructs a [`StagedAttachment`] by inspecting a real file path on disk,
+    /// enforcing the **15 MB limit** and strictly **blocking video files**.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing Spanish error string if the file is unreadable, a video, or exceeds 15 MB.
+    pub fn from_path(path: PathBuf) -> Result<Self, String> {
+        let meta = std::fs::metadata(&path)
+            .map_err(|_| "No se pudo leer el archivo seleccionado.".to_owned())?;
+        if meta.len() == 0 {
+            return Err("El archivo está vacío.".to_owned());
+        }
+        if meta.len() > MAX_ATTACHMENT_BYTES {
+            return Err("El archivo supera el límite máximo de 15 MB.".to_owned());
+        }
+        if is_video_file(&path) {
+            return Err(
+                "Los vídeos no están permitidos para ahorrar almacenamiento en el servidor."
+                    .to_owned(),
+            );
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archivo")
+            .replace('|', "_");
+        let is_image = is_supported_image_name(&file_name);
+
+        Ok(Self {
+            source_path: path,
+            file_name,
+            size_bytes: meta.len(),
+            is_image,
+        })
+    }
+
+    /// Formats `self.size_bytes` in human-readable `B`, `KB`, or `MB`.
+    #[must_use]
+    pub fn formatted_size(&self) -> String {
+        format_file_size(self.size_bytes)
+    }
+}
+
+/// Returns `true` if `file_name` has a supported image extension (`JPG`, `JPEG`, `JPEG-XL`, `HEIC`, `WEBP`, `PNG`, `SVG`, `GIF`).
+#[must_use]
+pub fn is_supported_image_name(file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".jxl")
+        || lower.ends_with(".heic")
+        || lower.ends_with(".heif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".gif")
+}
+
+/// Returns `true` if `path` is a video file (checked by extension AND binary magic bytes).
+#[must_use]
+pub fn is_video_file(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp" | "3g2" | "mpg"
+            | "mpeg" | "ogv" | "ts" | "mts" | "m2ts" | "vob" | "rmvb"
+    ) {
+        return true;
+    }
+    if let Ok(mut f) = std::fs::File::open(path) {
+        use std::io::Read;
+        let mut hdr = [0_u8; 16];
+        if let Ok(n) = f.read(&mut hdr) {
+            if n >= 4 && hdr[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+                return true;
+            }
+            if n >= 12 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"AVI " {
+                return true;
+            }
+            if n >= 4 && &hdr[0..3] == b"FLV" && hdr[3] == 0x01 {
+                return true;
+            }
+            if n >= 12 && &hdr[4..8] == b"ftyp" {
+                let brand = &hdr[8..12];
+                if matches!(
+                    brand,
+                    b"isom"
+                        | b"iso2"
+                        | b"iso5"
+                        | b"iso6"
+                        | b"mp41"
+                        | b"mp42"
+                        | b"M4V "
+                        | b"qt  "
+                        | b"avc1"
+                        | b"3gp4"
+                        | b"3gp5"
+                        | b"3gp6"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Loads an image from disk, center-crops to a square, resizes to `128x128`, and applies a crisp
+/// sub-pixel anti-aliased circular alpha mask so profile photos render perfectly circular everywhere.
+#[must_use]
+pub fn build_circular_avatar_handle(path: &std::path::Path) -> Option<iced_image::Handle> {
+    let img = image::open(path).ok()?;
+    let side = img.width().min(img.height()).max(1);
+    let x0 = (img.width().saturating_sub(side)) / 2;
+    let y0 = (img.height().saturating_sub(side)) / 2;
+    let square = img.crop_imm(x0, y0, side, side);
+    let mut rgba = square
+        .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+
+    let center = 63.5_f32;
+    let radius = 63.0_f32;
+    for y in 0..128_u32 {
+        for x in 0..128_u32 {
+            #[allow(clippy::cast_precision_loss)]
+            let dx = x as f32 - center;
+            #[allow(clippy::cast_precision_loss)]
+            let dy = y as f32 - center;
+            let dist = dx.hypot(dy);
+            let coverage = (radius + 0.5 - dist).clamp(0.0, 1.0);
+            let px = rgba.get_pixel_mut(x, y);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let new_alpha = (f32::from(px[3]) * coverage).round() as u8;
+            px[3] = new_alpha;
+        }
+    }
+
+    Some(iced_image::Handle::from_rgba(128, 128, rgba.into_raw()))
+}
+
+/// Applies razor-sharp sub-pixel anti-aliased rounded corners (`radius_px`) in-place to an `RGBA8`
+/// image buffer by masking only the 4 corner squares (`O(r^2)` — microsecond cost!).
+pub fn round_rgba_corners(rgba: &mut [u8], width: u32, height: u32, radius_px: f32) {
+    if width < 4 || height < 4 || radius_px <= 0.5 {
+        return;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let max_r = (width.min(height) as f32 * 0.45).max(1.0);
+    let r = radius_px.min(max_r);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let r_ceil = (r.ceil() as u32 + 1).min(width / 2).min(height / 2);
+
+    let w_usize = width as usize;
+    let corners: [(u32, u32, f32, f32); 4] = [
+        // Top-left
+        (0, 0, r, r),
+        // Top-right
+        #[allow(clippy::cast_precision_loss)]
+        (width - r_ceil, 0, width as f32 - r, r),
+        // Bottom-left
+        #[allow(clippy::cast_precision_loss)]
+        (0, height - r_ceil, r, height as f32 - r),
+        // Bottom-right
+        #[allow(clippy::cast_precision_loss)]
+        (width - r_ceil, height - r_ceil, width as f32 - r, height as f32 - r),
+    ];
+
+    for (x0, y0, cx, cy) in corners {
+        for dy in 0..r_ceil {
+            let py = y0 + dy;
+            #[allow(clippy::cast_precision_loss)]
+            let fy = py as f32 + 0.5;
+            let outside_y = (y0 == 0 && fy < cy) || (y0 > 0 && fy > cy);
+            if !outside_y {
+                continue;
+            }
+            let diff_y = fy - cy;
+            for dx in 0..r_ceil {
+                let px = x0 + dx;
+                #[allow(clippy::cast_precision_loss)]
+                let fx = px as f32 + 0.5;
+                let outside_x = (x0 == 0 && fx < cx) || (x0 > 0 && fx > cx);
+                if !outside_x {
+                    continue;
+                }
+                let dist = (fx - cx).hypot(diff_y);
+                if dist <= r - 0.5 {
+                    continue;
+                }
+                let coverage = (r + 0.5 - dist).clamp(0.0, 1.0);
+                let idx = (py as usize * w_usize + px as usize) * 4 + 3;
+                if let Some(alpha) = rgba.get_mut(idx) {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let new_a = (f32::from(*alpha) * coverage).round() as u8;
+                    *alpha = new_a;
+                }
+            }
+        }
+    }
+}
+
+/// Decodes a shared chat image on a background worker, caps chat-bubble preview size cleanly
+/// (`max 720px` wide) while preserving aspect ratio, and applies crisp `18px`-equivalent rounded corners
+/// matching Echo's message bubbles.
+#[must_use]
+pub fn build_rounded_chat_image_handle(path: &std::path::Path) -> Option<iced_image::Handle> {
+    let img = image::open(path).ok()?;
+    let (orig_w, orig_h) = (img.width().max(1), img.height().max(1));
+    let scaled = if orig_w > 720 || orig_h > 960 {
+        img.resize(720, 960, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut rgba = scaled.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    // Scale corner radius proportionally so when rendered at ~320px width in chat it equals `18px`
+    #[allow(clippy::cast_precision_loss)]
+    let radius = (18.0 * (w as f32 / 320.0)).clamp(12.0, 42.0);
+    round_rgba_corners(rgba.as_mut(), w, h, radius);
+    Some(iced_image::Handle::from_rgba(w, h, rgba.into_raw()))
+}
+
+/// Builds a 4-level progressive real Gaussian blur pyramid (`[subtle, medium, deep, lush]`)
+/// from the live `wgpu` window RGBA8 screenshot in ~1 ms using an `O(N)` running-sum separable blur
+/// over a 1/4-resolution buffer (GPU bilinear upscaling makes it silky smooth at any DPI).
+///
+/// When `erase_origin` is provided (`(origin_rect, dpi_scale_factor)`), the source widget's exact
+/// physical-pixel bounding box is seamlessly painted with its clean underlying surface color BEFORE
+/// blurring, ensuring ZERO leftover avatar/button ghosting inside the blurred backdrop or during close.
+#[must_use]
+pub fn build_blurred_backdrop_levels(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    erase_origin: Option<(ModalOriginRect, f64)>,
+) -> Option<[iced_image::Handle; 4]> {
+    if src_w < 8 || src_h < 8 || src_rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return None;
+    }
+
+    // Target ~360px wide preserving exact window aspect ratio (~80k pixels -> < 1 ms total!)
+    let target_w = 360_u32.min(src_w).max(64);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let target_h = ((u64::from(src_h) * u64::from(target_w)) / u64::from(src_w))
+        .clamp(48, 320) as u32;
+
+    let bw = target_w as usize;
+    let bh = target_h as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+
+    // Optional physical-pixel exclusion box + exact underlying surface RGB for the morphing widget
+    let erase_box: Option<(usize, usize, usize, usize, [u8; 3])> =
+        erase_origin.and_then(|(orig, scale)| {
+            if orig.source == ModalSourceKind::None {
+                return None;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let sf = (scale.max(0.5)) as f32;
+            let pad = 3.0 * sf;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ex0 = ((orig.x * sf - pad).floor().max(0.0) as usize).min(sw);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ey0 = ((orig.y * sf - pad).floor().max(0.0) as usize).min(sh);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ex1 = (((orig.x + orig.width) * sf + pad).ceil().max(0.0) as usize).min(sw);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ey1 = (((orig.y + orig.height) * sf + pad).ceil().max(0.0) as usize).min(sh);
+
+            let fill_rgb = match orig.source {
+                ModalSourceKind::MyProfileAvatar => [20_u8, 20, 24], // TOP_NAV_SURFACE (#141418)
+                ModalSourceKind::ChatHeaderTitle | ModalSourceKind::NewChatButton => {
+                    [18_u8, 18, 21] // ISLAND_SURFACE (#121215)
+                }
+                ModalSourceKind::ExternalContact => [24_u8, 24, 27], // ZINC_900 (#18181b)
+                ModalSourceKind::None => return None,
+            };
+            Some((ex0, ey0, ex1, ey1, fill_rgb))
+        });
+
+    // Fast 2x2 area-sampled downsample into our working RGBA8 buffer (erasing the morph source cleanly)
+    let mut cur = vec![255_u8; bw * bh * 4];
+    for y in 0..bh {
+        let sy0 = (y * sh) / bh;
+        let sy1 = ((y * sh + sh / 2) / bh).min(sh - 1);
+        for x in 0..bw {
+            let sx0 = (x * sw) / bw;
+            let sx1 = ((x * sw + sw / 2) / bw).min(sw - 1);
+            let dst = (y * bw + x) * 4;
+
+            if let Some((ex0, ey0, ex1, ey1, fill_rgb)) = erase_box {
+                let in_x = (sx0 >= ex0 && sx0 < ex1) || (sx1 >= ex0 && sx1 < ex1);
+                let in_y = (sy0 >= ey0 && sy0 < ey1) || (sy1 >= ey0 && sy1 < ey1);
+                if in_x && in_y {
+                    cur[dst] = fill_rgb[0];
+                    cur[dst + 1] = fill_rgb[1];
+                    cur[dst + 2] = fill_rgb[2];
+                    cur[dst + 3] = 255;
+                    continue;
+                }
+            }
+
+            let i00 = (sy0 * sw + sx0) * 4;
+            let i10 = (sy0 * sw + sx1) * 4;
+            let i01 = (sy1 * sw + sx0) * 4;
+            let i11 = (sy1 * sw + sx1) * 4;
+            for c in 0..3 {
+                let avg = (u32::from(src_rgba[i00 + c])
+                    + u32::from(src_rgba[i10 + c])
+                    + u32::from(src_rgba[i01 + c])
+                    + u32::from(src_rgba[i11 + c])
+                    + 2)
+                    / 4;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    cur[dst + c] = avg as u8;
+                }
+            }
+            cur[dst + 3] = 255;
+        }
+    }
+
+    let mut scratch = vec![255_u8; bw * bh * 4];
+
+    // Cumulative separable box-blur passes -> converges mathematically to true Gaussian blur!
+    // Level 0: subtle (~5px screen blur)
+    box_blur_rgba_separable(&mut cur, &mut scratch, bw, bh, 2);
+    box_blur_rgba_separable(&mut cur, &mut scratch, bw, bh, 2);
+    let lvl0 = iced_image::Handle::from_rgba(target_w, target_h, cur.clone());
+
+    // Level 1: medium (~11px screen blur)
+    box_blur_rgba_separable(&mut cur, &mut scratch, bw, bh, 3);
+    box_blur_rgba_separable(&mut cur, &mut scratch, bw, bh, 3);
+    let lvl1 = iced_image::Handle::from_rgba(target_w, target_h, cur.clone());
+
+    // Level 2: deep (~18px screen blur)
+    box_blur_rgba_separable(&mut cur, &mut scratch, bw, bh, 4);
+    box_blur_rgba_separable(&mut cur, &mut scratch, bw, bh, 4);
+    let lvl2 = iced_image::Handle::from_rgba(target_w, target_h, cur.clone());
+
+    // Level 3: lush frosted Gaussian blur (~26px screen blur)
+    box_blur_rgba_separable(&mut cur, &mut scratch, bw, bh, 5);
+    box_blur_rgba_separable(&mut cur, &mut scratch, bw, bh, 5);
+    let lvl3 = iced_image::Handle::from_rgba(target_w, target_h, cur);
+
+    Some([lvl0, lvl1, lvl2, lvl3])
+}
+
+/// Crops a logical-pixel `rect` from a high-DPI `wgpu` RGBA8 window screenshot (`scale_factor`)
+/// into a crisp native-resolution [`iced_image::Handle`] in `< 0.5 ms` for silky GPU slide transitions.
+#[must_use]
+pub fn crop_screenshot_to_handle(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    scale_factor: f64,
+    rect: iced::Rectangle,
+) -> Option<iced_image::Handle> {
+    if src_w < 8 || src_h < 8 || src_rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let sf = scale_factor.max(0.5) as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let max_x = src_w.saturating_sub(1) as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let max_y = src_h.saturating_sub(1) as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let sw_f = src_w as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let sh_f = src_h as f32;
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let x0 = (rect.x * sf).round().clamp(0.0, max_x) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let y0 = (rect.y * sf).round().clamp(0.0, max_y) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let x1 = ((rect.x + rect.width) * sf).round().clamp(0.0, sw_f) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let y1 = ((rect.y + rect.height) * sf).round().clamp(0.0, sh_f) as u32;
+
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw < 4 || ch < 4 {
+        return None;
+    }
+
+    let row_bytes = cw as usize * 4;
+    let sw = src_w as usize;
+    let mut out = vec![0_u8; row_bytes * ch as usize];
+    for row in 0..ch as usize {
+        let src_start = ((y0 as usize + row) * sw + x0 as usize) * 4;
+        let dst_start = row * row_bytes;
+        out[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src_rgba[src_start..src_start + row_bytes]);
+    }
+    Some(iced_image::Handle::from_rgba(cw, ch, out))
+}
+
+/// Fast `O(W * H)` running-sum separable box blur (horizontal + vertical) on RGBA8 pixels.
+fn box_blur_rgba_separable(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w < 2 || h < 2 {
+        return;
+    }
+    let rad = radius.min(w - 1).min(h - 1);
+    #[allow(clippy::cast_possible_truncation)]
+    let div = (rad * 2 + 1) as u32;
+    let half_div = div / 2;
+
+    // Horizontal pass: buf -> tmp
+    for y in 0..h {
+        let row_off = y * w;
+        let first = row_off * 4;
+        let mut r_sum = u32::from(buf[first]) * (rad as u32 + 1);
+        let mut g_sum = u32::from(buf[first + 1]) * (rad as u32 + 1);
+        let mut b_sum = u32::from(buf[first + 2]) * (rad as u32 + 1);
+        for k in 1..=rad {
+            let idx = (row_off + k.min(w - 1)) * 4;
+            r_sum += u32::from(buf[idx]);
+            g_sum += u32::from(buf[idx + 1]);
+            b_sum += u32::from(buf[idx + 2]);
+        }
+        for x in 0..w {
+            let out = (row_off + x) * 4;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                tmp[out] = ((r_sum + half_div) / div) as u8;
+                tmp[out + 1] = ((g_sum + half_div) / div) as u8;
+                tmp[out + 2] = ((b_sum + half_div) / div) as u8;
+                tmp[out + 3] = 255;
+            }
+            let x_out = x.saturating_sub(rad);
+            let x_in = (x + rad + 1).min(w - 1);
+            let i_out = (row_off + x_out) * 4;
+            let i_in = (row_off + x_in) * 4;
+            r_sum = r_sum + u32::from(buf[i_in]) - u32::from(buf[i_out]);
+            g_sum = g_sum + u32::from(buf[i_in + 1]) - u32::from(buf[i_out + 1]);
+            b_sum = b_sum + u32::from(buf[i_in + 2]) - u32::from(buf[i_out + 2]);
+        }
+    }
+
+    // Vertical pass: tmp -> buf
+    for x in 0..w {
+        let first = x * 4;
+        let mut r_sum = u32::from(tmp[first]) * (rad as u32 + 1);
+        let mut g_sum = u32::from(tmp[first + 1]) * (rad as u32 + 1);
+        let mut b_sum = u32::from(tmp[first + 2]) * (rad as u32 + 1);
+        for k in 1..=rad {
+            let idx = (k.min(h - 1) * w + x) * 4;
+            r_sum += u32::from(tmp[idx]);
+            g_sum += u32::from(tmp[idx + 1]);
+            b_sum += u32::from(tmp[idx + 2]);
+        }
+        for y in 0..h {
+            let out = (y * w + x) * 4;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                buf[out] = ((r_sum + half_div) / div) as u8;
+                buf[out + 1] = ((g_sum + half_div) / div) as u8;
+                buf[out + 2] = ((b_sum + half_div) / div) as u8;
+                buf[out + 3] = 255;
+            }
+            let y_out = y.saturating_sub(rad);
+            let y_in = (y + rad + 1).min(h - 1);
+            let i_out = (y_out * w + x) * 4;
+            let i_in = (y_in * w + x) * 4;
+            r_sum = r_sum + u32::from(tmp[i_in]) - u32::from(tmp[i_out]);
+            g_sum = g_sum + u32::from(tmp[i_in + 1]) - u32::from(tmp[i_out + 1]);
+            b_sum = b_sum + u32::from(tmp[i_in + 2]) - u32::from(tmp[i_out + 2]);
+        }
+    }
+}
+
+/// Formats a byte count into `B`, `KB`, or `MB`.
+#[must_use]
+pub fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        #[allow(clippy::cast_precision_loss)]
+        let mb = bytes as f64 / 1_048_576.0;
+        format!("{mb:.1} MB")
+    } else if bytes >= 1024 {
+        let kb = bytes / 1024;
+        format!("{kb} KB")
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Hourly slot breakdown (`start_hour..start_hour+1`) for the Group Availability Comparator (Module 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HourlySlotBreakdown {
+    /// Formatted time window (`"09:00 - 10:00"`).
+    pub label: String,
+    /// Names and reasons of members who are busy during this slot (empty if 100% of the group is free).
+    pub busy_members: Vec<(String, String)>,
+}
+
+/// Real connected participant node inside the 2D/3D Call Stage.
+#[derive(Debug, Clone)]
+pub struct SpatialAvatarNode {
+    /// User primary key (`USUARIOS.id`).
+    pub user_id: String,
+    /// Human display name (`USUARIOS.nombre`).
+    pub nombre: String,
+    /// Public handle (`@id_publico`).
+    pub id_publico: String,
+    /// Avatar photo path or fallback accent color.
+    pub color_hex: String,
+    /// Current 3D coordinate `(x, y, z)` in meters.
+    pub position: Position3D,
+    /// Head orientation for `HRTF` binaural calculation.
+    pub orientation: ListenerOrientation,
+    /// Whether the participant's microphone is muted.
+    pub is_muted: bool,
+    /// Whether the participant currently has an active webcam stream.
+    pub has_camera: bool,
+    /// Whether the participant is sharing their screen.
+    pub is_sharing_screen: bool,
+    /// Individual user volume percentage (`0.0..=200.0`, default `100.0`).
+    pub volume_pct: f32,
+}
+
+/// Pending horizontal workspace tab slide waiting on 1-frame bounds + outgoing screenshot capture.
+#[derive(Debug, Clone)]
+pub struct PendingPaneSlide {
+    /// Monotonic sequence number so superseded clicks ignore stale callbacks.
+    pub seq: u64,
+    /// Target workspace tab to reveal.
+    pub target_pane: ActiveWorkspacePane,
+    /// Slide direction (`+1.0` = right-to-left, `-1.0` = left-to-right).
+    pub direction: f32,
+    /// Exact logical rectangle of `workspace_body_id`.
+    pub bounds: Option<iced::Rectangle>,
+    /// Whether `PaneSlideBoundsReady` arrived.
+    pub bounds_ready: bool,
+    /// Captured framebuffer of the outgoing tab.
+    pub screenshot: Option<iced::window::Screenshot>,
+    /// Whether `PaneSlideScreenshotReady` arrived.
+    pub screenshot_ready: bool,
+}
+
+/// Pending vertical chat-to-chat slide waiting on 1-frame chat-panel bounds + outgoing screenshot capture.
+#[derive(Debug, Clone)]
+pub struct PendingChatSlide {
+    /// Monotonic sequence number so superseded clicks ignore stale callbacks.
+    pub seq: u64,
+    /// Target conversation ID to reveal.
+    pub target_conv_id: String,
+    /// Slide direction (`+1.0` = slide UP to chat below, `-1.0` = slide DOWN to chat above).
+    pub direction: f32,
+    /// Exact logical rectangle of `chat_slide_container_id`.
+    pub bounds: Option<iced::Rectangle>,
+    /// Whether `ChatSlideBoundsReady` arrived.
+    pub bounds_ready: bool,
+    /// Captured framebuffer of the outgoing chat panel.
+    pub screenshot: Option<iced::window::Screenshot>,
+    /// Whether `ChatSlideScreenshotReady` arrived.
+    pub screenshot_ready: bool,
+}
+
+/// Transient spring-driven flight animation transitioning a newly sent message
+/// smoothly from the bottom composer input bar up into its outgoing chat bubble.
+#[derive(Debug, Clone)]
+pub struct SendingMessageAnimation {
+    /// Persisted `MENSAJES.id` of the message currently gliding into place.
+    pub message_id: String,
+    /// Conversation ID where the message was sent.
+    pub conversacion_id: String,
+    /// Display text rendered inside the gliding bubble during flight.
+    pub body_text: String,
+    /// Optional replied-to author name.
+    pub reply_author: Option<String>,
+    /// Optional replied-to snippet.
+    pub reply_snippet: Option<String>,
+    /// Critically-damped harmonic spring interpolating `0.0` (composer) -> `1.0` (chat bubble).
+    pub spring: DampedSpring,
+}
+
+/// Complete unidirectional UI state for the online Echo Chat native client.
+#[allow(clippy::struct_excessive_bools)]
+pub struct EchoUiState {
+    /// Local hardware preferences SQLite store (`CONFIGURACION_DISPOSITIVO` only — ZERO demo users!).
+    pub db: EchoSqliteDatabase,
+    /// Whether the user has an active authenticated session against `echo-server`.
+    pub is_authenticated: bool,
+    /// `true` while validating a persisted session token on startup.
+    pub auth_validating_saved_session: bool,
+    /// Active tab on the Login / Register screen.
+    pub auth_tab: AuthTab,
+    /// Configured `echo-server` URL (`https://echo.tudominio.com` or `http://127.0.0.1:8080`).
+    pub server_url_input: String,
+    /// Registration display name input.
+    pub auth_name_input: String,
+    /// Registration `@handle` input.
+    pub auth_handle_input: String,
+    /// Login / registration email input.
+    pub auth_email_input: String,
+    /// Login / registration password input.
+    pub auth_password_input: String,
+    /// Registration password confirmation input.
+    pub auth_password_confirm_input: String,
+    /// Registration bio input.
+    pub auth_bio_input: String,
+    /// Registration fallback avatar color.
+    pub auth_color_input: String,
+    /// Optional local profile photo selected during registration.
+    pub auth_avatar_file: Option<PathBuf>,
+    /// `true` while an auth HTTP request is in flight.
+    pub auth_busy: bool,
+    /// Last authentication or server connection error shown cleanly to the user.
+    pub auth_error: Option<String>,
+    /// Active HTTPS REST client bound to `server_url` and session bearer token.
+    pub api: EchoApiClient,
+    /// Active real-time WebSocket signaling connection handle.
+    pub ws: Option<WsConnectionHandle>,
+    /// Whether the real-time WebSocket is currently connected.
+    pub ws_connected: bool,
+    /// Local authenticated user profile (`USUARIOS`).
+    pub local_user: UsuarioRecord,
+    /// Known real users (friends + participants of your conversations — ZERO fake users!).
+    pub todos_usuarios: Vec<UsuarioRecord>,
+    /// Status definitions from `ESTADOS`.
+    pub estados: Vec<EstadoRecord>,
+    /// Conversations (`CONVERSACION`) in which `local_user` participates.
+    pub conversaciones: Vec<ConversacionSummary>,
+    /// Currently selected `CONVERSACION.id`.
+    pub active_conversacion_id: String,
+    /// Active view inside the right main island.
+    pub active_pane: ActiveWorkspacePane,
+    /// Whether the left sidebar island is expanded (`true`) or collapsed (`false`).
+    pub left_sidebar_open: bool,
+    /// Active modal overlay.
+    pub active_modal: ActiveModal,
+    /// Active right-click floating context menu target.
+    pub active_context_menu: Option<ContextMenuTarget>,
+    /// Local downloaded avatar image cache (`server_url_path -> local_file_path`).
+    pub avatar_cache: HashMap<String, PathBuf>,
+    /// Pre-masked circular GPU avatar handles (`server_url_path -> circular RGBA Handle`).
+    pub avatar_handles: HashMap<String, iced_image::Handle>,
+    /// Circular preview handle for a registration avatar picked before account creation.
+    pub auth_avatar_preview_handle: Option<iced_image::Handle>,
+    /// Local downloaded attachment cache (`server_url_path -> local_file_path`).
+    pub attachment_cache: HashMap<String, PathBuf>,
+    /// Decoded looping animated GIF frames (`local_path_string -> Option<DecodedGifFrames>`).
+    /// `None` indicates decoding is currently in flight in the background.
+    pub gif_animations: HashMap<String, Option<DecodedGifFrames>>,
+    /// Cached sub-pixel rounded-corner GPU texture handles for shared chat images.
+    /// `None` indicates background rounding is currently in flight.
+    pub rounded_image_handles: HashMap<String, Option<iced_image::Handle>>,
+    /// Epoch instant used to advance looping GIF frames smoothly.
+    pub gif_epoch: Instant,
+    /// `true` while actively recording a voice note in the chat composer.
+    pub is_recording_voice: bool,
+    /// Live elapsed seconds of the active voice-note recording.
+    pub voice_record_elapsed_secs: f32,
+    /// Live normalized RMS waveform bars (`0.0..=1.0`) shown inside the recording bar.
+    pub voice_record_bars: Vec<f32>,
+    /// Currently playing or paused inline chat voice note status.
+    pub active_voice_playback: Option<VoicePlaybackStatus>,
+    /// Selected playback speed multiplier for voice notes (`1.0`, `1.1`, `1.25`, `1.5`, `2.0`, `2.5`).
+    pub voice_playback_speed: f32,
+    /// Temporarily highlighted message `(msg_id, started_at)` after clicking a reply quote.
+    pub highlighted_message: Option<(String, Instant)>,
+    /// Cached unfurled rich social link previews (`url -> Option<UnfurledLinkCard>`).
+    pub link_previews: HashMap<String, Option<UnfurledLinkCard>>,
+    /// Message ID of the image currently hovered in chat (to reveal subtle format + weight footer).
+    pub hovered_image_msg_id: Option<String>,
+    /// Active fullscreen zoomable image lightbox overlay.
+    pub image_lightbox: Option<ImageLightboxState>,
+    /// Whether the built-in categorized Emoji Picker popup is open above the composer.
+    pub emoji_picker_open: bool,
+    /// Active category index (`0..8`) in the Emoji Picker.
+    pub emoji_category_idx: usize,
+    /// Live search query inside the Emoji Picker.
+    pub emoji_search_query: String,
+    /// Draft profile inputs in `MyProfile` modal.
+    pub profile_name_input: String,
+    /// Draft `@id_publico` in `MyProfile` modal.
+    pub profile_handle_input: String,
+    /// Draft email in `MyProfile` modal.
+    pub profile_email_input: String,
+    /// Draft bio in `MyProfile` modal.
+    pub profile_bio_input: String,
+    /// Draft avatar color/url in `MyProfile` modal.
+    pub profile_color_input: String,
+    /// Messages (`MENSAJES`) for the active conversation.
+    pub mensajes: Vec<MensajeDetail>,
+    /// Participants (`PARTICIPANTES` + `ROLES`) in the active conversation.
+    pub participantes: Vec<ParticipanteDetail>,
+    /// In-memory per-conversation message cache so vertical chat slide transitions display real messages immediately.
+    pub cached_messages_by_conv: HashMap<String, Vec<MensajeDetail>>,
+    /// In-memory per-conversation participant cache for instant header/status display during chat slides.
+    pub cached_participants_by_conv: HashMap<String, Vec<ParticipanteDetail>>,
+    /// Distinct `#marca` cluster tags present across the current conversation.
+    pub available_clusters: Vec<String>,
+    /// Live search query text box in `#chatSidebar`.
+    pub search_query: String,
+    /// Active `#hashtag` filter clicked inline from a message.
+    pub active_cluster_filter: Option<String>,
+    /// Message composer text buffer.
+    pub composer_input: String,
+    /// Real files/images staged before sending.
+    pub staged_attachments: Vec<StagedAttachment>,
+    /// Optional `MENSAJES.id` being replied to.
+    pub reply_target_id: Option<String>,
+    /// Draft name for a new group.
+    pub new_group_name: String,
+    /// Draft description for a new group.
+    pub new_group_desc: String,
+    /// Selected friend user IDs when creating a new group.
+    pub selected_group_members: BTreeSet<String>,
+    /// Draft group name in `GroupInfoAndMembers` modal.
+    pub edit_group_name_input: String,
+    /// Draft group description in `GroupInfoAndMembers` modal.
+    pub edit_group_desc_input: String,
+    /// Draft group color in `GroupInfoAndMembers` modal.
+    pub edit_group_color_input: String,
+    /// Accepted friends (`AMIGOS`).
+    pub amigos: Vec<AmigoDetail>,
+    /// Incoming pending friend requests (`SOLICITUDES`).
+    pub solicitudes_pendientes: Vec<SolicitudDetail>,
+    /// Outgoing sent friend requests (`SOLICITUDES`).
+    pub solicitudes_enviadas: Vec<SolicitudDetail>,
+    /// Input buffer for sending a friend request by `@id_publico`.
+    pub friend_handle_input: String,
+    /// Hardware & screen-share/audio configuration (`CONFIGURACION_DISPOSITIVO`).
+    pub device_config: ConfiguracionDispositivoRecord,
+    /// Whether custom single-axis resolution calculator mode is active.
+    pub custom_resolution_enabled: bool,
+    /// Editable resolution axis.
+    pub editable_res_axis: EditableResolutionAxis,
+    /// Text buffer for custom resolution axis.
+    pub custom_res_input: String,
+    /// Warning message when clamped to 720p minimum.
+    pub resolution_warning: Option<String>,
+    /// Recurring weekly schedule profiles (`HORARIOS_SEMANALES`).
+    pub horarios_semanales: Vec<HorarioSemanalRecord>,
+    /// Currently selected `HORARIOS_SEMANALES.id` tab.
+    pub selected_horario_id: String,
+    /// Draft schedule name.
+    pub horario_name_input: String,
+    /// Active days of the week.
+    pub horario_days_set: BTreeSet<String>,
+    /// Start time (`HH:MM`).
+    pub horario_start_input: String,
+    /// End time (`HH:MM`).
+    pub horario_end_input: String,
+    /// Active calendar year.
+    pub calendar_year: i32,
+    /// Active calendar month.
+    pub calendar_month: u32,
+    /// Selected day of month.
+    pub selected_calendar_day: u32,
+    /// Whether "Todo el día" is toggled for adding a busy block.
+    pub busy_all_day: bool,
+    /// Conversation ID selected for Module 3 Group Comparator.
+    pub calendar_compare_conv_id: String,
+    /// Participants of `calendar_compare_conv_id`.
+    pub comparison_participantes: Vec<ParticipanteDetail>,
+    /// Busy date blocks (`FECHAS_OCUPADAS`).
+    pub fechas_ocupadas: Vec<FechaOcupadaDetail>,
+    /// External calendar providers.
+    pub proveedores_calendario: Vec<ProveedorCalendarioStatus>,
+    /// Busy block start input.
+    pub busy_start_input: String,
+    /// Busy block end input.
+    pub busy_end_input: String,
+    /// Busy block reason input.
+    pub busy_reason_input: String,
+    /// Sidebar smooth collapse/expand spring.
+    pub sidebar_spring: DampedSpring,
+    /// Inspector/drawer spring.
+    pub inspector_spring: DampedSpring,
+    /// Smooth expand/zoom in-out spring (`0.0` closed -> `1.0` open) for all floating modals.
+    pub modal_spring: DampedSpring,
+    /// `true` while the currently displayed modal is playing its reverse zoom-out exit animation.
+    pub modal_closing: bool,
+    /// Exact screen origin of the clicked element (top avatar, `"Nuevo"` button, or chat header title)
+    /// that launched the active modal, so it morphs from that button to screen center and back.
+    pub modal_origin: ModalOriginRect,
+    /// 4-level progressive real Gaussian blur textures built from the live window framebuffer (`[light..deep]`).
+    pub modal_blur_levels: Option<[iced_image::Handle; 4]>,
+    /// Modal waiting for exact layout bounds (`container::visible_bounds`) + clean screenshot before launching morph.
+    pub pending_modal_open: Option<(ActiveModal, ModalOriginRect)>,
+    /// Source element currently hidden in-place (preserving exact layout space) while morphing to/from center.
+    pub hidden_morph_source: ModalSourceKind,
+    /// Stable widget ID for the top-nav profile avatar container (for pixel-exact bounds query).
+    pub my_profile_btn_id: container::Id,
+    /// Stable widget ID for the sidebar `"+ Nuevo"` button container (for pixel-exact bounds query).
+    pub new_chat_btn_id: container::Id,
+    /// Stable widget ID for the chat header group/user title button container (for pixel-exact bounds query).
+    pub chat_header_title_id: container::Id,
+    /// Cached Iced main window ID used for zero-roundtrip `window::screenshot` blur capture.
+    pub main_window_id: Option<iced::window::Id>,
+    /// Smooth zoom-in / zoom-out spring (`0.0` -> `1.0`) for fullscreen image lightbox.
+    pub lightbox_spring: DampedSpring,
+    /// `true` while the fullscreen image lightbox is playing its reverse zoom-out exit animation.
+    pub lightbox_closing: bool,
+    /// Smooth slide in-out spring (`0.0` hidden -> `1.0` visible) for the composer reply banner.
+    pub reply_banner_spring: DampedSpring,
+    /// Cached `(author_name, snippet)` kept alive during the reply banner's reverse slide-out animation.
+    pub reply_banner_snapshot: Option<(String, String)>,
+    /// Smoothly animated tab index (`0.0` Chat .. `2.0` Calendar) driving the sliding circular focus highlight inside the top nav pill.
+    pub nav_pill_spring: DampedSpring,
+    /// Smooth opacity (`0.0..=1.0`) of the circular focus highlight inside the main top nav pill (fades out cleanly when on the right-side Call pill).
+    pub nav_pill_alpha_spring: DampedSpring,
+    /// Stable widget ID for the main workspace body below the top floating pills (for horizontal tab slide clipping & capture).
+    pub workspace_body_id: container::Id,
+    /// Horizontal tab slide progress spring (`0.0` start -> `1.0` settled).
+    pub pane_slide_spring: DampedSpring,
+    /// Horizontal tab slide direction (`+1.0` right-to-left, `-1.0` left-to-right).
+    pub pane_slide_dir: f32,
+    /// Cropped native-DPI GPU snapshot of the outgoing tab sliding out horizontally.
+    pub pane_slide_snapshot: Option<iced_image::Handle>,
+    /// Monotonic sequence counter for horizontal tab slide captures.
+    pub pane_slide_seq: u64,
+    /// Pending horizontal tab slide awaiting 1-frame capture completion.
+    pub pending_pane_slide: Option<PendingPaneSlide>,
+    /// Stable widget ID for the interior of the right chat panel (for vertical chat-to-chat slide clipping & capture).
+    pub chat_slide_container_id: container::Id,
+    /// Vertical chat-to-chat slide progress spring (`0.0` start -> `1.0` settled).
+    pub chat_slide_spring: DampedSpring,
+    /// Vertical chat-to-chat slide direction (`+1.0` slide UP to lower chat, `-1.0` slide DOWN to upper chat).
+    pub chat_slide_dir: f32,
+    /// Cropped native-DPI GPU snapshot of the outgoing chat sliding out vertically inside the chat panel.
+    pub chat_slide_snapshot: Option<iced_image::Handle>,
+    /// Monotonic sequence counter for vertical chat slide captures.
+    pub chat_slide_seq: u64,
+    /// Pending vertical chat slide awaiting 1-frame capture completion.
+    pub pending_chat_slide: Option<PendingChatSlide>,
+    /// Active send-message flight animation.
+    pub sending_flight: Option<SendingMessageAnimation>,
+    /// Previous VSync frame timestamp for frame-rate-independent spring stepping.
+    pub last_animation_instant: Option<Instant>,
+    /// Current logical window width.
+    pub window_width: f32,
+    /// Current logical window height.
+    pub window_height: f32,
+    /// Current local wall-clock time for dynamic relative timestamps.
+    pub now: DateTime<Local>,
+    /// Chat feed scrollable widget ID.
+    pub chat_scroll_id: scrollable::Id,
+    /// Maximum vertical scroll offset in pixels reported by the chat feed scrollable.
+    pub chat_scroll_max_y: f32,
+    /// `true` while browser-style middle-click auto-scroll is active in the chat feed.
+    pub chat_autoscroll_active: bool,
+    /// Anchor point where the user middle-clicked to start auto-scrolling.
+    pub chat_autoscroll_origin: Option<iced::Point>,
+    /// Live cursor position while middle-click auto-scroll is active.
+    pub chat_autoscroll_cursor: Option<iced::Point>,
+    /// Last VSync timestamp used for frame-rate-independent auto-scroll velocity.
+    pub chat_autoscroll_last_tick: Option<Instant>,
+    /// Whether Group Info or User Profile modal is showing the shared availability calendar tab.
+    pub modal_show_calendar: bool,
+    /// Active year in the Group Info / Contact shared availability calendar modal.
+    pub modal_cal_year: i32,
+    /// Active month (`1..=12`) in the Group Info / Contact shared availability calendar modal.
+    pub modal_cal_month: u32,
+    /// Selected day (`1..=31`) in the Group Info / Contact shared availability calendar modal.
+    pub modal_cal_day: u32,
+    /// Message composer `text_input` ID so focus can be cleanly restored after `Windows + .` emoji panel.
+    pub composer_input_id: text_input::Id,
+    /// GPU viewport tracker.
+    pub viewport: VirtualViewport,
+    /// Real-time call phase (Idle, OutgoingRinging, IncomingRinging, Active).
+    pub call_phase: CallSessionPhase,
+    /// Whether the local user has deafened call audio ("Ensordecer").
+    pub is_deafened: bool,
+    /// Previous microphone mute state saved before deafening, so un-deafening restores it cleanly.
+    pub pre_deafen_muted: bool,
+    /// Native `cpal` audio engine (harmonic ringtone + real mic + 2D/3D HRTF mixer).
+    pub audio_engine: AudioEngineHandle,
+    /// Active direct E2EE P2P UDP media transport session during an active call.
+    pub p2p: Option<Arc<P2pMediaSession>>,
+    /// Real webcams detected on this PC.
+    pub available_webcams: Vec<WebcamDeviceInfo>,
+    /// Currently selected webcam (`None` = "Sin cámara / Desactivada", `Some(idx)` = active camera).
+    pub selected_webcam: Option<u32>,
+    /// Real microphones detected on this PC.
+    pub available_microphones: Vec<MicDeviceInfo>,
+    /// Currently selected microphone (`None` = OS system default, `Some(name)` = chosen device).
+    pub selected_microphone: Option<String>,
+    /// Optional fullscreen video target during a call (local/remote webcam or screen share).
+    pub call_fullscreen_video: Option<CallFullscreenTarget>,
+    /// Current zoom multiplier for fullscreen call video (`0.5..=6.0`, default `1.0`).
+    pub call_fullscreen_zoom: f32,
+    /// Horizontal pan offset in logical pixels for fullscreen call video.
+    pub call_fullscreen_pan_x: f32,
+    /// Vertical pan offset in logical pixels for fullscreen call video.
+    pub call_fullscreen_pan_y: f32,
+    /// Whether the Echo application window currently has OS foreground focus.
+    pub window_is_focused: bool,
+    /// Cached native OS window handle (`HWND` on Windows) used for Windows IMM32/TSF (`Win + .`).
+    pub native_window_raw_id: Option<u64>,
+    /// Dedicated background hardware video decoder worker for incoming remote P2P streams.
+    pub remote_video_decoder: RemoteVideoDecoderHandle,
+    /// Active background webcam capture worker (only running when `selected_webcam.is_some()`).
+    pub webcam_capture: Option<WebcamCaptureHandle>,
+    /// Active background zero-copy GPU hardware screen-share capture & encoder worker.
+    pub screen_capture: Option<ScreenCaptureHandle>,
+    /// Latest local webcam GPU texture handle for zero-copy preview.
+    pub local_webcam_frame: Option<LiveVideoFrame>,
+    /// Latest local screen share GPU texture handle for zero-copy preview.
+    pub local_screen_frame: Option<LiveVideoFrame>,
+    /// Latest remote peers' webcam GPU texture handles (`user_id -> LiveVideoFrame`).
+    pub remote_webcam_frames: HashMap<String, LiveVideoFrame>,
+    /// Latest remote peers' screen-share GPU texture handles (`user_id -> LiveVideoFrame`).
+    pub remote_screen_frames: HashMap<String, LiveVideoFrame>,
+    /// 3D room identifier.
+    pub spatial_room_id: RoomId,
+    /// Acoustic parameters of the 3D Spatial Room.
+    pub room_acoustics: RoomAcoustics,
+    /// Real participants currently in the active call (empty when idle — ZERO fake participants!).
+    pub spatial_avatars: Vec<SpatialAvatarNode>,
+    /// Transient feedback or error banner shown inside the app.
+    pub status_banner: Option<String>,
+}
+
+impl std::fmt::Debug for EchoUiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EchoUiState")
+            .field("is_authenticated", &self.is_authenticated)
+            .field("server_url", &self.server_url_input)
+            .field("active_conversacion_id", &self.active_conversacion_id)
+            .field("call_phase", &self.call_phase)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for EchoUiState {
+    fn default() -> Self {
+        Self::new_boot()
+    }
+}
+
+impl EchoUiState {
+    /// Boots the client cleanly with ZERO pre-created demo data, loading saved session metadata
+    /// and hardware configuration from `%LOCALAPPDATA%\EchoChat`.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn new_boot() -> Self {
+        let local_cfg_db_path = app_data_dir().join("client_prefs.db");
+        let db = EchoSqliteDatabase::initialize(&local_cfg_db_path).unwrap_or_default();
+        let mut device_config = db
+            .get_or_init_configuracion_dispositivo()
+            .unwrap_or_else(|_| fallback_device_config());
+
+        // Auto-detect real GPU hardware & primary monitor native resolution on boot
+        let mut cfg_changed = false;
+        if let Some(hw) = detect_gpu_hardware_info() {
+            if !hw.adapter_name.is_empty() && device_config.gpu_nombre != hw.adapter_name {
+                device_config.gpu_nombre = hw.adapter_name;
+                cfg_changed = true;
+            }
+        }
+        if let Some((mon_w, mon_h)) = detect_primary_monitor_resolution() {
+            if mon_w >= 1280 && mon_h >= 720 && device_config.monitor_ancho_nativo != mon_w {
+                device_config.monitor_ancho_nativo = mon_w;
+                device_config.monitor_alto_nativo = mon_h;
+                device_config.res_captura_ancho = mon_w;
+                device_config.res_captura_alto = mon_h;
+                cfg_changed = true;
+            }
+        }
+        if device_config.fps > 120 {
+            device_config.fps = 120;
+            cfg_changed = true;
+        }
+        if cfg_changed {
+            let _ = db.save_configuracion_dispositivo(&device_config);
+        }
+
+        let saved = load_saved_session();
+        let server_url = DEFAULT_SERVER_URL.to_owned();
+        let (token_opt, validating) = match saved {
+            Some(s)
+                if !s.token.trim().is_empty()
+                    && s.server_url.trim_end_matches('/') == DEFAULT_SERVER_URL =>
+            {
+                (Some(s.token), true)
+            }
+            _ => (None, false),
+        };
+
+        let api = EchoApiClient::new(&server_url, token_opt);
+        let now = Local::now();
+        let today_date = now.format("%Y-%m-%d").to_string();
+        let custom_res_input = device_config.res_captura_alto.to_string();
+
+        let mut default_days = BTreeSet::new();
+        for d in ["L", "M", "X", "J", "V"] {
+            default_days.insert(d.to_owned());
+        }
+
+        let available_webcams = list_available_webcams();
+        let available_microphones = list_available_microphones();
+        let audio_engine = AudioEngineHandle::start();
+        audio_engine.set_audio_quality(
+            device_config.audio_sample_rate_hz,
+            device_config.audio_bit_depth,
+        );
+
+        Self {
+            db,
+            is_authenticated: false,
+            auth_validating_saved_session: validating,
+            auth_tab: AuthTab::Login,
+            server_url_input: server_url,
+            auth_name_input: String::new(),
+            auth_handle_input: String::new(),
+            auth_email_input: String::new(),
+            auth_password_input: String::new(),
+            auth_password_confirm_input: String::new(),
+            auth_bio_input: String::new(),
+            auth_color_input: "#6366F1".to_owned(),
+            auth_avatar_file: None,
+            auth_busy: validating,
+            auth_error: None,
+            api,
+            ws: None,
+            ws_connected: false,
+            local_user: empty_user(),
+            todos_usuarios: Vec::new(),
+            estados: default_estados_catalog(),
+            conversaciones: Vec::new(),
+            active_conversacion_id: String::new(),
+            active_pane: ActiveWorkspacePane::ChatFeed,
+            left_sidebar_open: true,
+            active_modal: ActiveModal::None,
+            active_context_menu: None,
+            avatar_cache: HashMap::new(),
+            avatar_handles: HashMap::new(),
+            auth_avatar_preview_handle: None,
+            attachment_cache: HashMap::new(),
+            gif_animations: HashMap::new(),
+            rounded_image_handles: HashMap::new(),
+            gif_epoch: Instant::now(),
+            is_recording_voice: false,
+            voice_record_elapsed_secs: 0.0,
+            voice_record_bars: Vec::new(),
+            active_voice_playback: None,
+            voice_playback_speed: 1.0,
+            highlighted_message: None,
+            link_previews: HashMap::new(),
+            hovered_image_msg_id: None,
+            image_lightbox: None,
+            emoji_picker_open: false,
+            emoji_category_idx: 0,
+            emoji_search_query: String::new(),
+            profile_name_input: String::new(),
+            profile_handle_input: String::new(),
+            profile_email_input: String::new(),
+            profile_bio_input: String::new(),
+            profile_color_input: "#6366F1".to_owned(),
+            mensajes: Vec::new(),
+            participantes: Vec::new(),
+            cached_messages_by_conv: HashMap::new(),
+            cached_participants_by_conv: HashMap::new(),
+            available_clusters: Vec::new(),
+            search_query: String::new(),
+            active_cluster_filter: None,
+            composer_input: String::new(),
+            staged_attachments: Vec::new(),
+            reply_target_id: None,
+            new_group_name: String::new(),
+            new_group_desc: String::new(),
+            selected_group_members: BTreeSet::new(),
+            edit_group_name_input: String::new(),
+            edit_group_desc_input: String::new(),
+            edit_group_color_input: "#6366F1".to_owned(),
+            amigos: Vec::new(),
+            solicitudes_pendientes: Vec::new(),
+            solicitudes_enviadas: Vec::new(),
+            friend_handle_input: String::new(),
+            device_config,
+            custom_resolution_enabled: false,
+            editable_res_axis: EditableResolutionAxis::VerticalHeight,
+            custom_res_input,
+            resolution_warning: None,
+            horarios_semanales: Vec::new(),
+            selected_horario_id: String::new(),
+            horario_name_input: "Trabajo".to_owned(),
+            horario_days_set: default_days,
+            horario_start_input: "09:30".to_owned(),
+            horario_end_input: "17:30".to_owned(),
+            calendar_year: now.year(),
+            calendar_month: now.month(),
+            selected_calendar_day: now.day(),
+            busy_all_day: false,
+            calendar_compare_conv_id: String::new(),
+            comparison_participantes: Vec::new(),
+            fechas_ocupadas: Vec::new(),
+            proveedores_calendario: Vec::new(),
+            busy_start_input: format!("{today_date} 11:00"),
+            busy_end_input: format!("{today_date} 13:00"),
+            busy_reason_input: "Cita / Evento".to_owned(),
+            sidebar_spring: DampedSpring::new(1.0, SpringConfig::SIDEBAR_GLIDE),
+            inspector_spring: DampedSpring::new(0.0, SpringConfig::SNAPPY_DRAWER),
+            modal_spring: DampedSpring::new(0.0, SpringConfig::HERO_MORPH),
+            modal_closing: false,
+            modal_origin: ModalOriginRect::default(),
+            modal_blur_levels: None,
+            pending_modal_open: None,
+            hidden_morph_source: ModalSourceKind::None,
+            my_profile_btn_id: container::Id::unique(),
+            new_chat_btn_id: container::Id::unique(),
+            chat_header_title_id: container::Id::unique(),
+            main_window_id: None,
+            lightbox_spring: DampedSpring::new(0.0, SpringConfig::MODAL_POP),
+            lightbox_closing: false,
+            reply_banner_spring: DampedSpring::new(0.0, SpringConfig::MODAL_POP),
+            reply_banner_snapshot: None,
+            nav_pill_spring: DampedSpring::new(0.0, SpringConfig::NAV_PILL_GLIDE),
+            nav_pill_alpha_spring: DampedSpring::new(1.0, SpringConfig::NAV_PILL_GLIDE),
+            workspace_body_id: container::Id::unique(),
+            pane_slide_spring: DampedSpring::new(1.0, SpringConfig::SLIDE_GLIDE),
+            pane_slide_dir: 1.0,
+            pane_slide_snapshot: None,
+            pane_slide_seq: 0,
+            pending_pane_slide: None,
+            chat_slide_container_id: container::Id::unique(),
+            chat_slide_spring: DampedSpring::new(1.0, SpringConfig::SLIDE_GLIDE),
+            chat_slide_dir: 1.0,
+            chat_slide_snapshot: None,
+            chat_slide_seq: 0,
+            pending_chat_slide: None,
+            sending_flight: None,
+            last_animation_instant: None,
+            window_width: 1440.0,
+            window_height: 900.0,
+            now,
+            chat_scroll_id: scrollable::Id::unique(),
+            chat_scroll_max_y: 0.0,
+            chat_autoscroll_active: false,
+            chat_autoscroll_origin: None,
+            chat_autoscroll_cursor: None,
+            chat_autoscroll_last_tick: None,
+            modal_show_calendar: false,
+            modal_cal_year: now.year(),
+            modal_cal_month: now.month(),
+            modal_cal_day: now.day(),
+            composer_input_id: text_input::Id::unique(),
+            viewport: VirtualViewport::default(),
+            call_phase: CallSessionPhase::Idle,
+            is_deafened: false,
+            pre_deafen_muted: false,
+            audio_engine,
+            p2p: None,
+            available_webcams,
+            selected_webcam: None,
+            available_microphones,
+            selected_microphone: None,
+            call_fullscreen_video: None,
+            call_fullscreen_zoom: 1.0,
+            call_fullscreen_pan_x: 0.0,
+            call_fullscreen_pan_y: 0.0,
+            window_is_focused: true,
+            native_window_raw_id: None,
+            remote_video_decoder: RemoteVideoDecoderHandle::spawn(),
+            webcam_capture: None,
+            screen_capture: None,
+            local_webcam_frame: None,
+            local_screen_frame: None,
+            remote_webcam_frames: HashMap::new(),
+            remote_screen_frames: HashMap::new(),
+            spatial_room_id: RoomId::from_u128(500),
+            room_acoustics: RoomAcoustics::default(),
+            spatial_avatars: Vec::new(),
+            status_banner: None,
+        }
+    }
+
+    /// Applies a full online [`WorkspaceSnapshotDto`] returned by `GET /api/v1/sync`.
+    pub fn apply_workspace_snapshot(&mut self, snap: WorkspaceSnapshotDto) {
+        self.now = Local::now();
+        self.local_user = dto_to_usuario(snap.local_user);
+        self.estados = snap.estados.into_iter().map(dto_to_estado).collect();
+        self.conversaciones = snap
+            .conversaciones
+            .into_iter()
+            .map(dto_to_conversacion)
+            .collect();
+        self.amigos = snap.amigos.into_iter().map(dto_to_amigo).collect();
+        self.solicitudes_pendientes = snap
+            .solicitudes_pendientes
+            .into_iter()
+            .map(dto_to_solicitud)
+            .collect();
+        self.solicitudes_enviadas = snap
+            .solicitudes_enviadas
+            .into_iter()
+            .map(dto_to_solicitud)
+            .collect();
+        self.horarios_semanales = snap
+            .horarios_semanales
+            .into_iter()
+            .map(dto_to_horario)
+            .collect();
+        self.fechas_ocupadas = snap
+            .fechas_ocupadas
+            .into_iter()
+            .map(dto_to_fecha_ocupada)
+            .collect();
+        self.proveedores_calendario = snap
+            .proveedores_calendario
+            .into_iter()
+            .map(dto_to_proveedor)
+            .collect();
+
+        // Populate known users exclusively from REAL local user + REAL friends + REAL chat participants
+        self.rebuild_known_users();
+
+        if !self
+            .conversaciones
+            .iter()
+            .any(|c| c.id == self.active_conversacion_id)
+        {
+            self.active_conversacion_id = self
+                .conversaciones
+                .first()
+                .map_or_else(String::new, |c| c.id.clone());
+        }
+        if !self
+            .conversaciones
+            .iter()
+            .any(|c| c.id == self.calendar_compare_conv_id)
+        {
+            self.calendar_compare_conv_id
+                .clone_from(&self.active_conversacion_id);
+        }
+
+        let my_horarios: Vec<&HorarioSemanalRecord> = self
+            .horarios_semanales
+            .iter()
+            .filter(|h| h.id_usuario == self.local_user.id)
+            .collect();
+        if !my_horarios.iter().any(|h| h.id == self.selected_horario_id) {
+            if let Some(first_my) = my_horarios.first() {
+                let id = first_my.id.clone();
+                self.load_horario_into_editor(&id);
+            }
+        }
+    }
+
+    /// Rebuilds `self.todos_usuarios` exclusively from real synced users (zero demo data).
+    pub fn rebuild_known_users(&mut self) {
+        let mut list = Vec::new();
+        if !self.local_user.id.is_empty() {
+            list.push(self.local_user.clone());
+        }
+        for a in &self.amigos {
+            if !list.iter().any(|u| u.id == a.amigo.id) {
+                list.push(a.amigo.clone());
+            }
+        }
+        for p in &self.participantes {
+            if !list.iter().any(|u| u.id == p.usuario.id) {
+                list.push(p.usuario.clone());
+            }
+        }
+        self.todos_usuarios = list;
+    }
+
+    /// Resolves a server avatar path (`/api/v1/avatars/...`) to a pre-masked circular GPU handle.
+    #[must_use]
+    pub fn resolve_circular_avatar_handle(&self, url_opt: Option<&str>) -> Option<&iced_image::Handle> {
+        let url = url_opt?;
+        if url.starts_with("/api/v1/avatars/") {
+            self.avatar_handles.get(url)
+        } else {
+            None
+        }
+    }
+
+    /// Stores a downloaded avatar path and builds its anti-aliased circular GPU handle once.
+    pub fn cache_avatar_path(&mut self, url: String, local_path: PathBuf) {
+        if let Some(handle) = build_circular_avatar_handle(&local_path) {
+            self.avatar_handles.insert(url.clone(), handle);
+        }
+        self.avatar_cache.insert(url, local_path);
+    }
+
+    /// Resolves a server avatar path (`/api/v1/avatars/...`) to a cached local image path if downloaded.
+    #[must_use]
+    pub fn resolve_avatar_image(&self, url_opt: Option<&str>) -> Option<&PathBuf> {
+        let url = url_opt?;
+        if url.starts_with("/api/v1/avatars/") {
+            self.avatar_cache.get(url)
+        } else {
+            None
+        }
+    }
+
+    /// Collects all server avatar URLs currently visible in state that are not yet cached locally.
+    #[must_use]
+    pub fn uncached_avatar_urls(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        let mut consider = |opt: Option<&str>| {
+            if let Some(url) = opt {
+                if url.starts_with("/api/v1/avatars/")
+                    && !self.avatar_cache.contains_key(url)
+                    && !missing.iter().any(|m: &String| m == url)
+                {
+                    missing.push(url.to_owned());
+                }
+            }
+        };
+        consider(self.local_user.url_foto_perfil.as_deref());
+        for c in &self.conversaciones {
+            consider(c.url_foto.as_deref());
+        }
+        for a in &self.amigos {
+            consider(a.amigo.url_foto_perfil.as_deref());
+        }
+        for p in &self.participantes {
+            consider(p.usuario.url_foto_perfil.as_deref());
+        }
+        missing
+    }
+
+    /// Resets all user-specific in-memory state cleanly on Logout.
+    pub fn clear_for_logout(&mut self) {
+        if let Some(ws) = self.ws.take() {
+            ws.disconnect();
+        }
+        self.teardown_call_media();
+        self.is_authenticated = false;
+        self.auth_validating_saved_session = false;
+        self.auth_busy = false;
+        self.auth_error = None;
+        self.auth_password_input.clear();
+        self.auth_password_confirm_input.clear();
+        self.api = EchoApiClient::new(&self.server_url_input, None);
+        self.ws_connected = false;
+        self.local_user = empty_user();
+        self.todos_usuarios.clear();
+        self.conversaciones.clear();
+        self.active_conversacion_id.clear();
+        self.mensajes.clear();
+        self.participantes.clear();
+        self.cached_messages_by_conv.clear();
+        self.cached_participants_by_conv.clear();
+        self.amigos.clear();
+        self.solicitudes_pendientes.clear();
+        self.solicitudes_enviadas.clear();
+        self.horarios_semanales.clear();
+        self.fechas_ocupadas.clear();
+        self.active_modal = ActiveModal::None;
+        self.active_context_menu = None;
+        self.active_pane = ActiveWorkspacePane::ChatFeed;
+        self.nav_pill_spring = DampedSpring::new(0.0, SpringConfig::NAV_PILL_GLIDE);
+        self.nav_pill_alpha_spring = DampedSpring::new(1.0, SpringConfig::NAV_PILL_GLIDE);
+        self.pane_slide_spring = DampedSpring::new(1.0, SpringConfig::SLIDE_GLIDE);
+        self.pane_slide_snapshot = None;
+        self.pending_pane_slide = None;
+        self.chat_slide_spring = DampedSpring::new(1.0, SpringConfig::SLIDE_GLIDE);
+        self.chat_slide_snapshot = None;
+        self.pending_chat_slide = None;
+        self.sending_flight = None;
+        self.status_banner = None;
+    }
+
+    /// Stops active P2P transport, ringtone, microphone capture, webcam capture, and screen share.
+    pub fn teardown_call_media(&mut self) {
+        self.audio_engine
+            .set_ringtone_mode(echo_media::audio::RINGTONE_SILENT);
+        self.audio_engine.set_in_call(false);
+        self.audio_engine.set_deafened(false);
+        self.audio_engine.set_mic_muted(false);
+        self.is_deafened = false;
+        self.pre_deafen_muted = false;
+        if let Some(p2p) = self.p2p.take() {
+            p2p.stop();
+        }
+        if let Some(cam) = self.webcam_capture.take() {
+            cam.stop();
+        }
+        if let Some(scr) = self.screen_capture.take() {
+            scr.stop();
+        }
+        self.selected_webcam = None;
+        self.call_fullscreen_video = None;
+        self.call_fullscreen_zoom = 1.0;
+        self.call_fullscreen_pan_x = 0.0;
+        self.call_fullscreen_pan_y = 0.0;
+        self.local_webcam_frame = None;
+        self.local_screen_frame = None;
+        self.remote_webcam_frames.clear();
+        self.remote_screen_frames.clear();
+        self.spatial_avatars.clear();
+        self.call_phase = CallSessionPhase::Idle;
+    }
+
+    /// Dynamically switches GPU local-preview readback ON/OFF so playing fullscreen games
+    /// (when Echo loses focus or is on another tab) incurs ZERO preview copy/upload overhead.
+    pub fn sync_screen_share_preview_mode(&self) {
+        let Some(ref scr) = self.screen_capture else {
+            return;
+        };
+        let req = if !self.window_is_focused {
+            PreviewRequest::Off
+        } else if matches!(
+            self.call_fullscreen_video,
+            Some(CallFullscreenTarget::LocalScreen)
+        ) {
+            PreviewRequest::Fullscreen { max_w: 1920 }
+        } else if self.active_pane == ActiveWorkspacePane::SpatialRoom3D
+            && self.call_fullscreen_video.is_none()
+        {
+            PreviewRequest::Tile { max_w: 640 }
+        } else {
+            PreviewRequest::Off
+        };
+        scr.set_preview_mode(req);
+    }
+
+    /// Ensures the local user node exists in `spatial_avatars` when entering a call.
+    pub fn ensure_local_call_participant(&mut self) {
+        if !self
+            .spatial_avatars
+            .iter()
+            .any(|p| p.user_id == self.local_user.id)
+        {
+            self.spatial_avatars.push(SpatialAvatarNode {
+                user_id: self.local_user.id.clone(),
+                nombre: format!("{} (Tú)", self.local_user.nombre),
+                id_publico: self.local_user.id_publico.clone(),
+                color_hex: self
+                    .local_user
+                    .url_foto_perfil
+                    .clone()
+                    .unwrap_or_else(|| "#6366F1".to_owned()),
+                position: Position3D::ORIGIN,
+                orientation: ListenerOrientation::default(),
+                is_muted: false,
+                has_camera: self.selected_webcam.is_some(),
+                is_sharing_screen: self.screen_capture.is_some(),
+                volume_pct: 100.0,
+            });
+        }
+    }
+
+    /// Adds or updates a real remote participant in the active call stage.
+    pub fn upsert_remote_call_participant(
+        &mut self,
+        user_id: &str,
+        nombre: &str,
+        handle: &str,
+        avatar: Option<&str>,
+    ) {
+        if user_id == self.local_user.id {
+            return;
+        }
+        if let Some(existing) = self
+            .spatial_avatars
+            .iter_mut()
+            .find(|p| p.user_id == user_id)
+        {
+            existing.nombre = nombre.to_owned();
+            existing.id_publico = handle.to_owned();
+            if let Some(av) = avatar {
+                existing.color_hex = av.to_owned();
+            }
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let idx = self.spatial_avatars.len() as f32;
+            let angle = idx * 1.65;
+            let init_x = (angle.cos() * 2.8).clamp(-5.5, 5.5);
+            let init_z = (angle.sin() * 2.2 - 1.5).clamp(-5.5, 5.5);
+            self.spatial_avatars.push(SpatialAvatarNode {
+                user_id: user_id.to_owned(),
+                nombre: nombre.to_owned(),
+                id_publico: handle.to_owned(),
+                color_hex: avatar.unwrap_or("#38BDF8").to_owned(),
+                position: Position3D {
+                    x: init_x,
+                    y: 0.0,
+                    z: init_z,
+                },
+                orientation: ListenerOrientation::default(),
+                is_muted: false,
+                has_camera: false,
+                is_sharing_screen: false,
+                volume_pct: 100.0,
+            });
+        }
+    }
+
+    /// Loads a `HorarioSemanalRecord` into the Module 1 weekly editor inputs.
+    pub fn load_horario_into_editor(&mut self, horario_id: &str) {
+        if let Some(h) = self
+            .horarios_semanales
+            .iter()
+            .find(|item| item.id == horario_id)
+        {
+            self.selected_horario_id = h.id.clone();
+            self.horario_name_input = h.nombre_horario.clone();
+            self.horario_start_input = h.hora_inicio.clone();
+            self.horario_end_input = h.hora_fin.clone();
+            self.horario_days_set = h
+                .dias_semana
+                .split(',')
+                .map(|d| d.trim().to_uppercase())
+                .filter(|d| !d.is_empty())
+                .collect();
+        }
+    }
+
+    /// Returns the currently selected [`ConversacionSummary`], if found.
+    #[must_use]
+    pub fn active_conversacion(&self) -> Option<&ConversacionSummary> {
+        self.conversaciones
+            .iter()
+            .find(|c| c.id == self.active_conversacion_id)
+    }
+
+    /// Dynamically sums all unread incoming messages across every conversation.
+    #[must_use]
+    pub fn total_unread_messages(&self) -> usize {
+        self.conversaciones
+            .iter()
+            .map(|c| c.mensajes_no_leidos)
+            .sum()
+    }
+
+    /// Computes live responsive layout metrics from the current window size and sidebar spring.
+    #[must_use]
+    pub fn responsive(&self) -> ResponsiveMetrics {
+        ResponsiveMetrics::compute(
+            self.window_width,
+            self.window_height,
+            self.sidebar_spring.value(),
+        )
+    }
+
+    /// Returns `true` while any UI spring oscillator is actively animating.
+    #[must_use]
+    pub fn any_spring_active(&self) -> bool {
+        !self.sidebar_spring.is_at_rest()
+            || !self.inspector_spring.is_at_rest()
+            || !self.modal_spring.is_at_rest()
+            || !self.lightbox_spring.is_at_rest()
+            || !self.reply_banner_spring.is_at_rest()
+            || !self.nav_pill_spring.is_at_rest()
+            || !self.nav_pill_alpha_spring.is_at_rest()
+            || !self.pane_slide_spring.is_at_rest()
+            || !self.chat_slide_spring.is_at_rest()
+            || self
+                .sending_flight
+                .as_ref()
+                .is_some_and(|flight| !flight.spring.is_at_rest())
+    }
+
+    /// Returns the local user's permission role tier ([`RolGrupoNivel`]) in the active conversation.
+    #[must_use]
+    pub fn my_role_in_active_group(&self) -> RolGrupoNivel {
+        if let Some(conv) = self.active_conversacion() {
+            if conv.id_propietario.as_deref() == Some(self.local_user.id.as_str()) {
+                return RolGrupoNivel::Propietario;
+            }
+        }
+        self.participantes
+            .iter()
+            .find(|p| p.usuario.id == self.local_user.id)
+            .map_or(RolGrupoNivel::Miembro, ParticipanteDetail::nivel_rol)
+    }
+
+    /// Returns the local user's permission role tier in any conversation by `conv_id`.
+    #[must_use]
+    pub fn my_role_in_conversacion(&self, conv_id: &str) -> RolGrupoNivel {
+        if let Some(conv) = self.conversaciones.iter().find(|c| c.id == conv_id) {
+            if conv.id_propietario.as_deref() == Some(self.local_user.id.as_str()) {
+                return RolGrupoNivel::Propietario;
+            }
+        }
+        if conv_id == self.active_conversacion_id {
+            return self.my_role_in_active_group();
+        }
+        RolGrupoNivel::Miembro
+    }
+
+    /// Extracts `@mention` autocomplete query from the composer input.
+    #[must_use]
+    pub fn active_mention_query(&self) -> Option<String> {
+        if self.composer_input.is_empty() || self.composer_input.ends_with(char::is_whitespace) {
+            return None;
+        }
+        let last_token = self.composer_input.split_whitespace().last()?;
+        let after_at = last_token.strip_prefix('@')?;
+        Some(after_at.to_lowercase())
+    }
+
+    /// Returns real users matching the current `@` autocomplete query in the composer.
+    #[must_use]
+    pub fn matching_mention_users(&self) -> Vec<&UsuarioRecord> {
+        let Some(query) = self.active_mention_query() else {
+            return Vec::new();
+        };
+
+        let mut results: Vec<&UsuarioRecord> = Vec::new();
+        for part in &self.participantes {
+            let u = &part.usuario;
+            if query.is_empty()
+                || u.id_publico.to_lowercase().contains(&query)
+                || u.nombre.to_lowercase().contains(&query)
+            {
+                results.push(u);
+            }
+        }
+        for u in &self.todos_usuarios {
+            if !results.iter().any(|existing| existing.id == u.id)
+                && (query.is_empty()
+                    || u.id_publico.to_lowercase().contains(&query)
+                    || u.nombre.to_lowercase().contains(&query))
+            {
+                results.push(u);
+            }
+        }
+        results
+    }
+
+    /// Computes live binaural `HRTF` cues taking the local user's own 3D position as POV listener center.
+    #[must_use]
+    pub fn compute_active_binaural_cues(&self) -> Vec<(&SpatialAvatarNode, BinauralCue)> {
+        let local = self
+            .spatial_avatars
+            .iter()
+            .find(|p| p.user_id == self.local_user.id);
+
+        let (listener_pos, listener_ori) = local.map_or_else(
+            || (Position3D::ORIGIN, ListenerOrientation::default()),
+            |p| (p.position, p.orientation),
+        );
+
+        self.spatial_avatars
+            .iter()
+            .filter(|p| p.user_id != self.local_user.id)
+            .map(|p| {
+                let cue = compute_binaural_cue(
+                    listener_pos,
+                    listener_ori,
+                    p.position,
+                    self.room_acoustics,
+                );
+                (p, cue)
+            })
+            .collect()
+    }
+
+    /// Returns the day-of-week code (`"L"`, `"M"`, `"X"`, `"J"`, `"V"`, `"S"`, `"D"`) for a calendar date.
+    #[must_use]
+    pub fn day_of_week_code(year: i32, month: u32, day: u32) -> &'static str {
+        let Some(date) = NaiveDate::from_ymd_opt(year, month, day) else {
+            return "L";
+        };
+        match date.weekday() {
+            Weekday::Mon => "L",
+            Weekday::Tue => "M",
+            Weekday::Wed => "X",
+            Weekday::Thu => "J",
+            Weekday::Fri => "V",
+            Weekday::Sat => "S",
+            Weekday::Sun => "D",
+        }
+    }
+
+    /// Computes the personal hourly breakdown (`08:00` to `23:00`) ONLY for the local user.
+    #[must_use]
+    pub fn compute_personal_day_hourly_breakdown(&self, day: u32) -> Vec<HourlySlotBreakdown> {
+        let members = [(self.local_user.id.as_str(), self.local_user.nombre.as_str())];
+        self.compute_day_hourly_breakdown_for_members(
+            self.calendar_year,
+            self.calendar_month,
+            day,
+            &members,
+        )
+    }
+
+    /// Computes the hourly breakdown (`08:00` to `23:00`) for Module 3 ("Planificar Quedada").
+    #[must_use]
+    pub fn compute_day_hourly_breakdown(&self, day: u32) -> Vec<HourlySlotBreakdown> {
+        let members: Vec<(&str, &str)> = if self.comparison_participantes.is_empty() {
+            vec![(self.local_user.id.as_str(), self.local_user.nombre.as_str())]
+        } else {
+            self.comparison_participantes
+                .iter()
+                .map(|p| (p.usuario.id.as_str(), p.usuario.nombre.as_str()))
+                .collect()
+        };
+        self.compute_day_hourly_breakdown_for_members(
+            self.calendar_year,
+            self.calendar_month,
+            day,
+            &members,
+        )
+    }
+
+    /// Computes the simultaneous availability hourly breakdown (`08:00` to `23:00`) for an
+    /// arbitrary set of `(user_id, display_name)` members on `(year, month, day)`.
+    #[must_use]
+    pub fn compute_day_hourly_breakdown_for_members(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+        members: &[(&str, &str)],
+    ) -> Vec<HourlySlotBreakdown> {
+        let day_code = Self::day_of_week_code(year, month, day);
+        let date_prefix = format!("{year:04}-{month:02}-{day:02}");
+
+        let mut slots = Vec::with_capacity(15);
+        for hour in 8..23_u32 {
+            let slot_start_min = hour * 60;
+            let slot_end_min = (hour + 1) * 60;
+            let label = format!("{hour:02}:00 - {:02}:00", hour + 1);
+            let mut busy_members = Vec::new();
+
+            for &(uid, uname) in members {
+                let mut reason_opt: Option<String> = None;
+
+                for h in self
+                    .horarios_semanales
+                    .iter()
+                    .filter(|h| h.id_usuario == uid)
+                {
+                    if h.includes_day(day_code) {
+                        let h_start = parse_hhmm_to_minutes(&h.hora_inicio);
+                        let h_end = parse_hhmm_to_minutes(&h.hora_fin);
+                        if slot_start_min < h_end && slot_end_min > h_start {
+                            reason_opt = Some(format!(
+                                "{} ({} - {})",
+                                h.nombre_horario, h.hora_inicio, h.hora_fin
+                            ));
+                            break;
+                        }
+                    }
+                }
+
+                if reason_opt.is_none() {
+                    for f in self.fechas_ocupadas.iter().filter(|f| f.id_usuario == uid) {
+                        if busy_block_overlaps_date_slot(
+                            &f.fecha_inicio,
+                            &f.fecha_fin,
+                            &date_prefix,
+                            slot_start_min,
+                            slot_end_min,
+                        ) {
+                            let motivo = f.motivo.as_deref().unwrap_or("Ocupado");
+                            reason_opt = Some(motivo.to_owned());
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(reason) = reason_opt {
+                    busy_members.push((uname.to_owned(), reason));
+                }
+            }
+
+            slots.push(HourlySlotBreakdown {
+                label,
+                busy_members,
+            });
+        }
+
+        slots
+    }
+}
+
+// =============================================================================
+// DTO CONVERTERS (echo-net -> echo-storage view models)
+// =============================================================================
+
+/// Converts a network [`UsuarioDto`] into a [`UsuarioRecord`].
+#[must_use]
+pub fn dto_to_usuario(d: UsuarioDto) -> UsuarioRecord {
+    UsuarioRecord {
+        id: d.id,
+        nombre: d.nombre,
+        correo: d.correo,
+        fecha_creacion: d.fecha_creacion,
+        descripcion: d.descripcion,
+        estado_id: d.estado_id,
+        estado_nombre: d.estado_nombre,
+        url_foto_perfil: d.url_foto_perfil,
+        id_publico: d.id_publico,
+        ultima_conexion: d.ultima_conexion,
+    }
+}
+
+/// Converts a network [`MensajeDto`] into a [`MensajeDetail`].
+#[must_use]
+pub fn dto_to_mensaje(d: MensajeDto) -> MensajeDetail {
+    MensajeDetail {
+        id: d.id,
+        id_autor: d.id_autor,
+        autor_nombre: d.autor_nombre,
+        autor_id_publico: d.autor_id_publico,
+        id_conversacion: d.id_conversacion,
+        contenido: d.contenido,
+        fecha_envio: d.fecha_envio,
+        id_mensaje_respondido: d.id_mensaje_respondido,
+        respuesta_autor_nombre: d.respuesta_autor_nombre,
+        respuesta_contenido_preview: d.respuesta_contenido_preview,
+        id_tipo_mensaje: d.id_tipo_mensaje,
+        tipo_mensaje_nombre: d.tipo_mensaje_nombre,
+        etiquetas_cluster: d.etiquetas_cluster,
+    }
+}
+
+/// Converts a network [`ParticipanteDto`] into a [`ParticipanteDetail`].
+#[must_use]
+pub fn dto_to_participante(d: ParticipanteDto) -> ParticipanteDetail {
+    ParticipanteDetail {
+        usuario: dto_to_usuario(d.usuario),
+        fecha_union: d.fecha_union,
+        rol_id: d.rol_id,
+        rol_nombre: d.rol_nombre,
+        id_ultimo_mensaje_leido: d.id_ultimo_mensaje_leido,
+    }
+}
+
+fn dto_to_estado(d: EstadoDto) -> EstadoRecord {
+    EstadoRecord {
+        id: d.id,
+        nombre: d.nombre,
+        descripcion: d.descripcion,
+    }
+}
+
+fn dto_to_conversacion(d: ConversacionDto) -> ConversacionSummary {
+    ConversacionSummary {
+        id: d.id,
+        fecha_creacion: d.fecha_creacion,
+        titulo: d.titulo,
+        url_foto: d.url_foto,
+        id_propietario: d.id_propietario,
+        descripcion: d.descripcion,
+        total_participantes: d.total_participantes,
+        ultimo_mensaje_preview: d.ultimo_mensaje_preview,
+        ultima_actividad: d.ultima_actividad,
+        estado_id: d.estado_id,
+        mensajes_no_leidos: d.mensajes_no_leidos,
+    }
+}
+
+fn dto_to_amigo(d: AmigoDto) -> AmigoDetail {
+    AmigoDetail {
+        amigo: dto_to_usuario(d.amigo),
+        fecha_inicio: d.fecha_inicio,
+    }
+}
+
+fn dto_to_solicitud(d: SolicitudDto) -> SolicitudDetail {
+    SolicitudDetail {
+        id_solicitante: d.id_solicitante,
+        nombre_solicitante: d.nombre_solicitante,
+        id_publico_solicitante: d.id_publico_solicitante,
+        descripcion_solicitante: d.descripcion_solicitante,
+        id_solicitado: d.id_solicitado,
+        nombre_solicitado: d.nombre_solicitado,
+        id_publico_solicitado: d.id_publico_solicitado,
+        fecha_envio: d.fecha_envio,
+    }
+}
+
+fn dto_to_horario(d: HorarioSemanalDto) -> HorarioSemanalRecord {
+    HorarioSemanalRecord {
+        id: d.id,
+        id_usuario: d.id_usuario,
+        usuario_nombre: d.usuario_nombre,
+        nombre_horario: d.nombre_horario,
+        dias_semana: d.dias_semana,
+        hora_inicio: d.hora_inicio,
+        hora_fin: d.hora_fin,
+    }
+}
+
+fn dto_to_fecha_ocupada(d: FechaOcupadaDto) -> FechaOcupadaDetail {
+    FechaOcupadaDetail {
+        id: d.id,
+        id_usuario: d.id_usuario,
+        usuario_nombre: d.usuario_nombre,
+        fecha_inicio: d.fecha_inicio,
+        fecha_fin: d.fecha_fin,
+        motivo: d.motivo,
+    }
+}
+
+fn dto_to_proveedor(d: ProveedorCalendarioDto) -> ProveedorCalendarioStatus {
+    ProveedorCalendarioStatus {
+        id_proveedor: d.id_proveedor,
+        nombre: d.nombre,
+        descripcion: d.descripcion,
+        integracion_id: d.integracion_id,
+        fecha_expiracion: d.fecha_expiracion,
+    }
+}
+
+fn parse_hhmm_to_minutes(hhmm: &str) -> u32 {
+    let time_part = hhmm.split_whitespace().last().unwrap_or(hhmm).trim();
+    let mut parts = time_part.split(':');
+    let h = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let m = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    h * 60 + m
+}
+
+fn busy_block_overlaps_date_slot(
+    fecha_inicio: &str,
+    fecha_fin: &str,
+    date_prefix: &str,
+    slot_start_min: u32,
+    slot_end_min: u32,
+) -> bool {
+    let start_date = fecha_inicio.split_whitespace().next().unwrap_or("");
+    let end_date = fecha_fin.split_whitespace().next().unwrap_or(start_date);
+    if date_prefix < start_date || date_prefix > end_date {
+        return false;
+    }
+    let b_start = if date_prefix == start_date {
+        parse_hhmm_to_minutes(fecha_inicio)
+    } else {
+        0
+    };
+    let b_end = if date_prefix == end_date {
+        let parsed = parse_hhmm_to_minutes(fecha_fin);
+        if parsed == 0 {
+            24 * 60
+        } else {
+            parsed
+        }
+    } else {
+        24 * 60
+    };
+    slot_start_min < b_end && slot_end_min > b_start
+}
+
+fn empty_user() -> UsuarioRecord {
+    UsuarioRecord {
+        id: String::new(),
+        nombre: String::new(),
+        correo: String::new(),
+        fecha_creacion: String::new(),
+        descripcion: None,
+        estado_id: "est_offline".to_owned(),
+        estado_nombre: "Desconectado".to_owned(),
+        url_foto_perfil: Some("#6366F1".to_owned()),
+        id_publico: String::new(),
+        ultima_conexion: None,
+    }
+}
+
+fn default_estados_catalog() -> Vec<EstadoRecord> {
+    vec![
+        EstadoRecord {
+            id: "est_online".to_owned(),
+            nombre: "En línea".to_owned(),
+            descripcion: None,
+        },
+        EstadoRecord {
+            id: "est_spatial".to_owned(),
+            nombre: "En Sala 3D".to_owned(),
+            descripcion: None,
+        },
+        EstadoRecord {
+            id: "est_idle".to_owned(),
+            nombre: "Ausente".to_owned(),
+            descripcion: None,
+        },
+        EstadoRecord {
+            id: "est_dnd".to_owned(),
+            nombre: "No molestar".to_owned(),
+            descripcion: None,
+        },
+    ]
+}
+
+fn fallback_device_config() -> ConfiguracionDispositivoRecord {
+    let (mw, mh) = detect_primary_monitor_resolution().unwrap_or((1920, 1080));
+    ConfiguracionDispositivoRecord {
+        id: "cfg_principal".to_owned(),
+        gpu_nombre: "GPU Nativa Hardware (AV1 / HEVC / VP9 / H.264)".to_owned(),
+        codec_preferido: "AV1".to_owned(),
+        monitor_ancho_nativo: mw,
+        monitor_alto_nativo: mh,
+        res_captura_ancho: mw,
+        res_captura_alto: mh,
+        fps: 60,
+        bitrate_mbps: 8,
+        audio_sample_rate_hz: 48_000,
+        audio_bit_depth: 24,
+        modo_audio_llamada: "3D".to_owned(),
+        fecha_sondeo: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+    }
+}

@@ -1,0 +1,83 @@
+services:
+  # ============================================================================
+  # 1. ECHO SERVER (Base de datos SQLite WAL, Auth Argon2id, Mensajes y Señalización)
+  # ============================================================================
+  echo-server:
+    build: .
+    container_name: echo-server
+    restart: unless-stopped
+    # Solo accesible desde localhost del propio MiniPC (0 puertos expuestos a Internet ni a la LAN)
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # Volumen gestionado por Docker: persiste BD, avatares y adjuntos sin problemas de permisos
+      - echo_data:/data
+    environment:
+      - ECHO_BIND=0.0.0.0:8080
+      - ECHO_DATA_DIR=/data
+      - RUST_LOG=${RUST_LOG:-echo_server=info,tower_http=warn}
+    networks:
+      - echo_internal
+    # Límites pensados para MiniPC (2 núcleos / 4 GB RAM) — en reposo usa ~15-25 MB
+    mem_limit: 512m
+    cpus: 1.5
+    # Endurecimiento máximo del contenedor (anti-escalada de privilegios)
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+
+  # ============================================================================
+  # 2A. CLOUDFLARE TUNNEL PERMANENTE (0 puertos abiertos, HTTPS/WSS con tu dominio)
+  #     Activar con: docker compose --profile tunnel up -d --build
+  # ============================================================================
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: echo-cloudflared
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - echo-server
+    networks:
+      - echo_internal
+    mem_limit: 128m
+    cpus: 0.5
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+
+  # ============================================================================
+  # 2B. TÚNEL RÁPIDO GRATUITO SIN DOMINIO NI CUENTA (para probar al instante)
+  #     Activar con: docker compose --profile quick-tunnel up -d --build
+  #     Ver URL con: docker compose logs quick-tunnel
+  # ============================================================================
+  quick-tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: echo-quick-tunnel
+    profiles: ["quick-tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://echo-server:8080
+    depends_on:
+      - echo-server
+    networks:
+      - echo_internal
+    mem_limit: 128m
+    cpus: 0.5
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+
+volumes:
+  echo_data:
+
+networks:
+  echo_internal:
+    driver: bridge
