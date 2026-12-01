@@ -16,6 +16,8 @@
 mod win_dxgi_mf;
 #[cfg(target_os = "windows")]
 mod win_ime;
+#[cfg(target_os = "windows")]
+mod win_notify;
 
 /// Wire-protocol magic byte distinguishing Echo hardware-coded video frames from raw legacy JPEGs.
 pub const ECHO_VIDEO_MAGIC: u8 = 0xEC;
@@ -47,32 +49,71 @@ impl VideoCodecId {
         }
     }
 
-    /// Parses a UI codec label (`"AV1"`, `"HEVC"`, `"H.264"`, `"VP9"`) into the closest hardware codec.
+    /// Parses a UI codec label (`"AV1"`, `"H.265 (HEVC)"`, `"HEVC"`, `"H.264"`, `"CPU"`) into a codec ID.
     #[must_use]
     pub fn from_name(name: &str) -> Self {
         let up = name.trim().to_ascii_uppercase();
-        if up.contains("AV1") {
+        if up.contains("CPU") || up.contains("SOFT") || up.contains("JPEG") {
+            Self::Jpeg
+        } else if up.contains("AV1") {
             Self::Av1
         } else if up.contains("HEVC") || up.contains("265") {
             Self::Hevc
         } else if up.contains("264") || up.contains("AVC") {
             Self::H264
         } else {
-            // For VP9 or unknown, prefer HEVC -> H.264 hardware MFTs on Windows
             Self::Hevc
         }
     }
 
-    /// Returns a concise human-readable codec name.
+    /// Returns a concise human-readable codec name (`"AV1"`, `"H.265 (HEVC)"`, `"H.264"`, `"CPU"`).
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
-            Self::Hevc => "HEVC",
+            Self::Hevc => "H.265 (HEVC)",
             Self::Av1 => "AV1",
-            Self::Jpeg => "JPEG",
+            Self::Jpeg => "CPU (Software)",
         }
     }
+}
+
+/// Detected physical monitor connected to the desktop with exact native resolution & refresh rate (Hz).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorDisplayInfo {
+    /// Zero-based sequential display index (`0` = Monitor 1, `1` = Monitor 2, ...).
+    pub index: usize,
+    /// Human-friendly display label (`"Monitor 1"`, `"Monitor 2"`, ...).
+    pub name: String,
+    /// OS display device identifier (e.g. `\\.\DISPLAY1`).
+    pub device_name: String,
+    /// Native horizontal resolution in pixels.
+    pub width: u32,
+    /// Native vertical resolution in pixels.
+    pub height: u32,
+    /// Active desktop refresh rate in Hz (e.g. `60`, `75`, `120`, `144`, `240`).
+    pub refresh_rate_hz: u32,
+    /// `true` if this monitor is the primary desktop display.
+    pub is_primary: bool,
+}
+
+/// Returns the list of codec dropdown labels strictly supported by this machine's detected GPU hardware,
+/// or `["CPU (Software)"]` when no hardware video encoder is available.
+#[must_use]
+pub fn supported_codec_options(hw: Option<&GpuHardwareInfo>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(info) = hw {
+        for &codec in &info.supported_hw_encoders {
+            let label = codec.display_name().to_owned();
+            if !out.contains(&label) {
+                out.push(label);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(VideoCodecId::Jpeg.display_name().to_owned());
+    }
+    out
 }
 
 /// Detected primary GPU vendor.
@@ -269,6 +310,18 @@ pub fn drain_windows_ime_commits() -> Vec<String> {
     }
 }
 
+/// Shows a native Windows desktop notification via `Shell_NotifyIconW`. No-op on non-Windows.
+pub fn show_desktop_notification(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        win_notify::show_desktop_notification(title, body);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, body);
+    }
+}
+
 /// Detects the primary GPU adapter and available hardware video encoders on this machine.
 #[must_use]
 pub fn detect_gpu_hardware_info() -> Option<GpuHardwareInfo> {
@@ -282,6 +335,19 @@ pub fn detect_gpu_hardware_info() -> Option<GpuHardwareInfo> {
     }
 }
 
+/// Enumerates all desktop-attached monitors with exact native resolution and refresh rate (Hz).
+#[must_use]
+pub fn enumerate_monitors() -> Vec<MonitorDisplayInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        win_dxgi_mf::enumerate_monitors()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Zero-copy DXGI Desktop Duplication + D3D11 Video Processor + Hardware Media Foundation Encoder pipeline.
 pub struct HwScreenPipeline {
     #[cfg(target_os = "windows")]
@@ -291,13 +357,14 @@ pub struct HwScreenPipeline {
 }
 
 impl HwScreenPipeline {
-    /// Initializes a hardware-accelerated screen capture + encode pipeline honoring the requested
-    /// resolution, FPS, bitrate, and preferred codec (with automatic HW codec fallback).
+    /// Initializes a hardware-accelerated screen capture + encode pipeline on `monitor_index`
+    /// honoring the requested resolution, FPS, bitrate, and preferred codec.
     ///
     /// # Errors
     ///
     /// Returns a human-readable error if DXGI / D3D11 / Media Foundation cannot initialize on this OS.
     pub fn new(
+        monitor_index: usize,
         target_w: u32,
         target_h: u32,
         fps: u32,
@@ -307,6 +374,7 @@ impl HwScreenPipeline {
         #[cfg(target_os = "windows")]
         {
             let inner = win_dxgi_mf::WinHwScreenPipeline::new(
+                monitor_index,
                 target_w,
                 target_h,
                 fps,
@@ -317,7 +385,7 @@ impl HwScreenPipeline {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (target_w, target_h, fps, bitrate_mbps, preferred_codec);
+            let _ = (monitor_index, target_w, target_h, fps, bitrate_mbps, preferred_codec);
             Err("La aceleración por hardware DXGI/MediaFoundation solo está disponible en Windows.".to_owned())
         }
     }

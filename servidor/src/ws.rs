@@ -206,8 +206,14 @@ async fn process_client_ws_packet(
             audio_mode,
             ..
         } => {
-            // Zero-Trust: verify actor is actually a participant of `conversacion_id`
+            // Zero-Trust: verify actor is actually a participant of `conversacion_id` and not timed out
             if !db.is_participant(&conversacion_id, actor_id) {
+                return;
+            }
+            if db
+                .active_timeout_remaining_secs(&conversacion_id, actor_id)
+                .is_some()
+            {
                 return;
             }
             let Ok(caller) = db.get_usuario(actor_id) else {
@@ -232,6 +238,12 @@ async fn process_client_ws_packet(
             ..
         } => {
             if !db.is_participant(&conversacion_id, actor_id) {
+                return;
+            }
+            if db
+                .active_timeout_remaining_secs(&conversacion_id, actor_id)
+                .is_some()
+            {
                 return;
             }
             let Ok(user) = db.get_usuario(actor_id) else {
@@ -315,6 +327,7 @@ async fn process_client_ws_packet(
             x,
             z,
             is_muted,
+            is_deafened,
             has_camera,
             is_sharing_screen,
             ..
@@ -330,11 +343,53 @@ async fn process_client_ws_packet(
                 x: x.clamp(-10.0, 10.0),
                 z: z.clamp(-10.0, 10.0),
                 is_muted,
+                is_deafened,
                 has_camera,
                 is_sharing_screen,
             };
             hub.broadcast_to_users(&members, Some(actor_id), &verified)
                 .await;
+        }
+        WsPacket::CallModeration {
+            call_id,
+            conversacion_id,
+            target_user_id,
+            action,
+            ..
+        } => {
+            if actor_id == target_user_id
+                || !db.is_participant(&conversacion_id, actor_id)
+                || !db.is_participant(&conversacion_id, &target_user_id)
+            {
+                return;
+            }
+            let allowed = match action.as_str() {
+                // Any group participant may kick someone from the call (they can rejoin immediately).
+                "kick" => true,
+                // Admins and owners may mutually mute/unmute/deafen/undeafen participants in call.
+                "mute" | "unmute" | "deafen" | "undeafen" => {
+                    matches!(
+                        db.get_group_role(&conversacion_id, actor_id).as_deref(),
+                        Some("rol_owner" | "rol_admin")
+                    )
+                }
+                // Persistent timeouts must go through the authenticated REST endpoints.
+                _ => false,
+            };
+            if !allowed {
+                return;
+            }
+            let members = db.list_participant_ids(&conversacion_id);
+            let verified = WsPacket::CallModeration {
+                call_id,
+                conversacion_id,
+                actor_id: actor_id.to_owned(),
+                target_user_id,
+                action,
+                duration_secs: None,
+                expira_en: None,
+            };
+            hub.broadcast_to_users(&members, None, &verified).await;
         }
         _ => {}
     }

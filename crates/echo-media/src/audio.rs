@@ -24,6 +24,15 @@ pub struct MicDeviceInfo {
     pub is_default: bool,
 }
 
+/// Detected audio output device (headphones, speakers, DAC) available on the host OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDeviceInfo {
+    /// Friendly OS device name.
+    pub name: String,
+    /// `true` if this is currently the OS default output device.
+    pub is_default: bool,
+}
+
 /// Enumerates all audio input devices (microphones) available on the host OS.
 #[must_use]
 pub fn list_available_microphones() -> Vec<MicDeviceInfo> {
@@ -46,6 +55,43 @@ pub fn list_available_microphones() -> Vec<MicDeviceInfo> {
         }
     }
     out
+}
+
+/// Enumerates all audio output devices (headphones, speakers, DACs) available on the host OS.
+#[must_use]
+pub fn list_available_output_devices() -> Vec<AudioOutputDeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dev in devices {
+        if let Ok(name) = dev.name() {
+            let trimmed = name.trim().to_owned();
+            if !trimmed.is_empty()
+                && !out.iter().any(|d: &AudioOutputDeviceInfo| d.name == trimmed)
+            {
+                let is_default = default_name.as_deref() == Some(trimmed.as_str());
+                out.push(AudioOutputDeviceInfo {
+                    name: trimmed,
+                    is_default,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Maps a native OS `cpal::SampleFormat` to its lossless PCM bit depth for wire transmission & UI display.
+const fn sample_format_bit_depth(fmt: cpal::SampleFormat) -> u32 {
+    match fmt {
+        cpal::SampleFormat::I8 | cpal::SampleFormat::U8 => 8,
+        cpal::SampleFormat::I16 | cpal::SampleFormat::U16 => 16,
+        cpal::SampleFormat::I32 | cpal::SampleFormat::U32 => 32,
+        // WASAPI shared-mode float32 carries 24-bit mantissa precision losslessly.
+        _ => 24,
+    }
 }
 
 /// Ringtone disabled (silence).
@@ -518,10 +564,14 @@ struct SharedAudioState {
     in_call: AtomicBool,
     mic_muted: AtomicBool,
     deafened: AtomicBool,
-    /// User-chosen target microphone/transport sample rate (`44100`, `48000`, `96000`, `192000`).
+    /// Active native OS microphone sample rate used for lossless uncompressed P2P voice transmission.
     target_sample_rate_hz: AtomicU32,
-    /// User-chosen target bit depth (`8`, `16`, `24`, `32`).
+    /// Active native OS microphone bit depth (`8`, `16`, `24`, `32`) used for lossless P2P voice transmission.
     target_bit_depth: AtomicU32,
+    /// Active native OS output device sample rate in Hz (mirrors Windows Sound Settings live).
+    active_output_sr: AtomicU32,
+    /// Active native OS output device bit depth (mirrors Windows Sound Settings live).
+    active_output_bits: AtomicU32,
     /// Voice-note playback speed scaled by 100 (`100` = 1x, `110` = 1.1x, `125` = 1.25x, `150` = 1.5x, `200` = 2x, `250` = 2.5x).
     voice_playback_speed_x100: AtomicU32,
     remote_streams: Mutex<HashMap<String, RemotePeerStream>>,
@@ -532,6 +582,12 @@ struct SharedAudioState {
     voice_player: Mutex<Option<VoiceNotePlayer>>,
     desired_mic_name: Mutex<Option<String>>,
     mic_change_seq: AtomicU64,
+    desired_out_name: Mutex<Option<String>>,
+    out_change_seq: AtomicU64,
+    /// Smoothed local microphone speech energy (`0.0..=1.0`, stored as `f32::to_bits`).
+    local_voice_level: AtomicU32,
+    /// Per-remote-peer smoothed speech energy (`0.0..=1.0`) and last voice packet timestamp.
+    remote_voice_levels: Mutex<HashMap<String, (f32, Instant)>>,
 }
 
 /// Thread-safe handle to the background native `cpal` Hi-Fi audio engine.
@@ -541,7 +597,7 @@ pub struct AudioEngineHandle {
 
 impl AudioEngineHandle {
     /// Starts the native `cpal` audio output (ringtones + 2D/3D HRTF mixer + voice-note player),
-    /// input (studio microphone capture with DSP), and dedicated low-latency call audio TX thread.
+    /// input (native OS microphone capture with DSP), and dedicated low-latency call audio TX thread.
     #[must_use]
     pub fn start() -> Self {
         let shared = Arc::new(SharedAudioState {
@@ -551,6 +607,8 @@ impl AudioEngineHandle {
             deafened: AtomicBool::new(false),
             target_sample_rate_hz: AtomicU32::new(DEFAULT_VOICE_SAMPLE_RATE_HZ),
             target_bit_depth: AtomicU32::new(24),
+            active_output_sr: AtomicU32::new(DEFAULT_VOICE_SAMPLE_RATE_HZ),
+            active_output_bits: AtomicU32::new(24),
             voice_playback_speed_x100: AtomicU32::new(100),
             remote_streams: Mutex::new(HashMap::new()),
             peer_mix: Mutex::new(HashMap::new()),
@@ -560,6 +618,10 @@ impl AudioEngineHandle {
             voice_player: Mutex::new(None),
             desired_mic_name: Mutex::new(None),
             mic_change_seq: AtomicU64::new(0),
+            desired_out_name: Mutex::new(None),
+            out_change_seq: AtomicU64::new(0),
+            local_voice_level: AtomicU32::new(0.0_f32.to_bits()),
+            remote_voice_levels: Mutex::new(HashMap::new()),
         });
 
         let bg = Arc::clone(&shared);
@@ -575,23 +637,26 @@ impl AudioEngineHandle {
         Self { shared }
     }
 
-    /// Applies the user's exact chosen audio quality (`44.1 / 48 / 96 / 192 kHz` and `8 / 16 / 24 / 32 bits`)
-    /// live, re-opening the OS microphone stream at the requested hardware sample rate when supported!
-    pub fn set_audio_quality(&self, sample_rate_hz: u32, bit_depth: u32) {
-        let sr = match sample_rate_hz {
-            44_100 | 48_000 | 96_000 | 192_000 => sample_rate_hz,
-            _ => DEFAULT_VOICE_SAMPLE_RATE_HZ,
-        };
-        let bd = match bit_depth {
-            8 | 16 | 24 | 32 => bit_depth,
-            _ => 24,
-        };
-        let prev_sr = self.shared.target_sample_rate_hz.swap(sr, Ordering::Relaxed);
-        self.shared.target_bit_depth.store(bd, Ordering::Relaxed);
-        if prev_sr != sr {
-            // Re-open mic stream to request the exact new hardware sample rate cleanly
-            self.shared.mic_change_seq.fetch_add(1, Ordering::Relaxed);
-        }
+    /// Retained for compatibility; Echo now automatically follows the exact native OS format
+    /// configured on each audio device in Windows Sound Settings.
+    pub fn set_audio_quality(&self, _sample_rate_hz: u32, _bit_depth: u32) {}
+
+    /// Returns the active native OS microphone format `(sample_rate_hz, bit_depth)` used for lossless voice TX.
+    #[must_use]
+    pub fn active_input_format(&self) -> (u32, u32) {
+        (
+            self.shared.target_sample_rate_hz.load(Ordering::Relaxed),
+            self.shared.target_bit_depth.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Returns the active native OS output device format `(sample_rate_hz, bit_depth)`.
+    #[must_use]
+    pub fn active_output_format(&self) -> (u32, u32) {
+        (
+            self.shared.active_output_sr.load(Ordering::Relaxed),
+            self.shared.active_output_bits.load(Ordering::Relaxed),
+        )
     }
 
     /// Attaches or detaches the dedicated real-time P2P audio transmission callback.
@@ -609,6 +674,46 @@ impl AudioEngineHandle {
         self.shared.mic_change_seq.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Hot-switches the active audio output stream (headphones/speakers) to `device_name` (or OS default if `None`).
+    pub fn select_output_device(&self, device_name: Option<String>) {
+        if let Ok(mut guard) = self.shared.desired_out_name.lock() {
+            *guard = device_name;
+        }
+        self.shared.out_change_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns real-time speech energy `(local_level, remote_levels_by_user_id)` in `0.0..=1.0`.
+    ///
+    /// Automatically decays stale remote peers back to `0.0` when voice packets pause.
+    #[must_use]
+    pub fn speaking_levels(&self) -> (f32, HashMap<String, f32>) {
+        let local = if self.shared.in_call.load(Ordering::Relaxed)
+            && !self.shared.mic_muted.load(Ordering::Relaxed)
+        {
+            f32::from_bits(self.shared.local_voice_level.load(Ordering::Relaxed))
+        } else {
+            0.0
+        };
+
+        let mut remotes = HashMap::new();
+        if let Ok(mut guard) = self.shared.remote_voice_levels.lock() {
+            let now = Instant::now();
+            guard.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(2));
+            for (uid, (lvl, ts)) in guard.iter() {
+                let age = now.duration_since(*ts).as_secs_f32();
+                let decayed = if age <= 0.14 {
+                    *lvl
+                } else {
+                    (*lvl * (1.0 - (age - 0.14) / 0.22)).max(0.0)
+                };
+                if decayed > 0.01 {
+                    remotes.insert(uid.clone(), decayed);
+                }
+            }
+        }
+        (local, remotes)
+    }
+
     /// Sets the active ringtone mode ([`RINGTONE_SILENT`], [`RINGTONE_INCOMING`], or [`RINGTONE_OUTGOING`]).
     pub fn set_ringtone_mode(&self, mode: u8) {
         self.shared.ringtone_mode.store(mode, Ordering::Relaxed);
@@ -624,6 +729,12 @@ impl AudioEngineHandle {
             if let Ok(mut mic) = self.shared.mic_capture_queue.lock() {
                 mic.clear();
             }
+            if let Ok(mut levels) = self.shared.remote_voice_levels.lock() {
+                levels.clear();
+            }
+            self.shared
+                .local_voice_level
+                .store(0.0_f32.to_bits(), Ordering::Relaxed);
             self.set_call_tx_sink(None);
         }
     }
@@ -635,6 +746,9 @@ impl AudioEngineHandle {
             if let Ok(mut mic) = self.shared.mic_capture_queue.lock() {
                 mic.clear();
             }
+            self.shared
+                .local_voice_level
+                .store(0.0_f32.to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -644,6 +758,9 @@ impl AudioEngineHandle {
         if deafened {
             if let Ok(mut guard) = self.shared.remote_streams.lock() {
                 guard.clear();
+            }
+            if let Ok(mut levels) = self.shared.remote_voice_levels.lock() {
+                levels.clear();
             }
         }
     }
@@ -656,6 +773,24 @@ impl AudioEngineHandle {
         {
             return;
         }
+        // Compute smoothed RMS voice activity for real-time speaking ring / tile feedback
+        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        #[allow(clippy::cast_precision_loss)]
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+        let energy = ((rms - 0.009).max(0.0) * 9.5).clamp(0.0, 1.0);
+        if let Ok(mut levels) = self.shared.remote_voice_levels.lock() {
+            let entry = levels
+                .entry(user_id.to_owned())
+                .or_insert_with(|| (0.0, Instant::now()));
+            let smoothed = if energy > entry.0 {
+                entry.0 * 0.35 + energy * 0.65
+            } else {
+                entry.0 * 0.78 + energy * 0.22
+            };
+            entry.0 = smoothed;
+            entry.1 = Instant::now();
+        }
+
         if let Ok(mut guard) = self.shared.remote_streams.lock() {
             let stream = guard
                 .entry(user_id.to_owned())
@@ -930,97 +1065,219 @@ fn run_realtime_audio_tx_loop(shared: Arc<SharedAudioState>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveDeviceSignature {
+    device_name: String,
+    sample_rate_hz: u32,
+    bit_depth: u32,
+}
+
+fn probe_output_signature(
+    host: &cpal::Host,
+    desired_name: Option<&str>,
+) -> Option<ActiveDeviceSignature> {
+    let dev = resolve_output_device(host, desired_name)?;
+    let cfg = dev.default_output_config().ok()?;
+    Some(ActiveDeviceSignature {
+        device_name: dev.name().unwrap_or_default(),
+        sample_rate_hz: cfg.sample_rate().0.max(8_000),
+        bit_depth: sample_format_bit_depth(cfg.sample_format()),
+    })
+}
+
+fn probe_input_signature(
+    host: &cpal::Host,
+    desired_name: Option<&str>,
+) -> Option<ActiveDeviceSignature> {
+    let dev = resolve_input_device(host, desired_name)?;
+    let cfg = dev.default_input_config().ok()?;
+    Some(ActiveDeviceSignature {
+        device_name: dev.name().unwrap_or_default(),
+        sample_rate_hz: cfg.sample_rate().0.max(8_000),
+        bit_depth: sample_format_bit_depth(cfg.sample_format()),
+    })
+}
+
+fn resolve_output_device(host: &cpal::Host, desired_name: Option<&str>) -> Option<cpal::Device> {
+    if let Some(wanted) = desired_name {
+        host.output_devices()
+            .ok()
+            .and_then(|mut iter| {
+                iter.find(|d| d.name().ok().is_some_and(|n| n.trim() == wanted.trim()))
+            })
+            .or_else(|| host.default_output_device())
+    } else {
+        host.default_output_device()
+    }
+}
+
+fn resolve_input_device(host: &cpal::Host, desired_name: Option<&str>) -> Option<cpal::Device> {
+    if let Some(wanted) = desired_name {
+        host.input_devices()
+            .ok()
+            .and_then(|mut iter| {
+                iter.find(|d| d.name().ok().is_some_and(|n| n.trim() == wanted.trim()))
+            })
+            .or_else(|| host.default_input_device())
+    } else {
+        host.default_input_device()
+    }
+}
+
+fn open_output_stream(
+    host: &cpal::Host,
+    shared: &Arc<SharedAudioState>,
+    desired_name: Option<&str>,
+) -> Option<(cpal::Stream, ActiveDeviceSignature)> {
+    let dev = resolve_output_device(host, desired_name)?;
+    let cfg = dev.default_output_config().ok()?;
+    let out_rate = cfg.sample_rate().0.max(8_000);
+    let out_bits = sample_format_bit_depth(cfg.sample_format());
+    let channels = usize::from(cfg.channels()).max(1);
+    let dev_label = dev.name().unwrap_or_else(|_| "Predeterminado".to_owned());
+
+    shared.active_output_sr.store(out_rate, Ordering::Relaxed);
+    shared.active_output_bits.store(out_bits, Ordering::Relaxed);
+
+    let shared_out = Arc::clone(shared);
+    let mut sample_clock = 0_u64;
+    let stream_cfg: cpal::StreamConfig = cfg.clone().into();
+    let err_fn = |err| warn!(error = %err, "cpal output stream error");
+
+    let built = match cfg.sample_format() {
+        cpal::SampleFormat::F32 => dev.build_output_stream(
+            &stream_cfg,
+            move |data: &mut [f32], _| {
+                fill_output_f32(data, channels, out_rate, &shared_out, &mut sample_clock);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I32 => dev.build_output_stream(
+            &stream_cfg,
+            move |data: &mut [i32], _| {
+                let mut tmp = vec![0.0_f32; data.len()];
+                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
+                for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let q = (f64::from(src.clamp(-1.0, 1.0)) * 2_147_483_647.0) as i32;
+                    *dst = q;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => dev.build_output_stream(
+            &stream_cfg,
+            move |data: &mut [i16], _| {
+                let mut tmp = vec![0.0_f32; data.len()];
+                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
+                for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let q = (src.clamp(-1.0, 1.0) * 32_767.0) as i16;
+                    *dst = q;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::U16 => dev.build_output_stream(
+            &stream_cfg,
+            move |data: &mut [u16], _| {
+                let mut tmp = vec![0.0_f32; data.len()];
+                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
+                for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let q = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65_535.0) as u16;
+                    *dst = q;
+                }
+            },
+            err_fn,
+            None,
+        ),
+        _ => return None,
+    };
+
+    match built {
+        Ok(s) => {
+            if s.play().is_ok() {
+                info!(
+                    device = %dev_label,
+                    rate = out_rate,
+                    bits = out_bits,
+                    channels,
+                    "Started native OS cpal output audio stream"
+                );
+                Some((
+                    s,
+                    ActiveDeviceSignature {
+                        device_name: dev_label,
+                        sample_rate_hz: out_rate,
+                        bit_depth: out_bits,
+                    },
+                ))
+            } else {
+                None
+            }
+        }
+        Err(e) => {
+            warn!(device = %dev_label, error = %e, "Failed to open cpal output stream");
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_cpal_audio_thread(shared: Arc<SharedAudioState>) {
     let host = cpal::default_host();
 
-    // 1. Build output stream (ringtone + interpolated 2D/3D stereo peer mixer + voice-note player)
-    let out_stream = host.default_output_device().and_then(|dev| {
-        let cfg = dev.default_output_config().ok()?;
-        let out_rate = cfg.sample_rate().0.max(8_000);
-        let channels = usize::from(cfg.channels()).max(1);
-        let shared_out = Arc::clone(&shared);
-        let mut sample_clock = 0_u64;
+    let mut last_out_seq = shared.out_change_seq.load(Ordering::Relaxed);
+    let mut out_handle = open_output_stream(&host, &shared, None);
 
-        let stream_cfg: cpal::StreamConfig = cfg.clone().into();
-        let err_fn = |err| warn!(error = %err, "cpal output stream error");
+    let mut last_mic_seq = shared.mic_change_seq.load(Ordering::Relaxed);
+    let mut in_handle = open_input_stream(&host, &shared, None);
 
-        let built = match cfg.sample_format() {
-            cpal::SampleFormat::F32 => dev.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [f32], _| {
-                    fill_output_f32(data, channels, out_rate, &shared_out, &mut sample_clock);
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => dev.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [i16], _| {
-                    let mut tmp = vec![0.0_f32; data.len()];
-                    fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
-                    for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let q = (src.clamp(-1.0, 1.0) * 32_767.0) as i16;
-                        *dst = q;
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::U16 => dev.build_output_stream(
-                &stream_cfg,
-                move |data: &mut [u16], _| {
-                    let mut tmp = vec![0.0_f32; data.len()];
-                    fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
-                    for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let q = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65_535.0) as u16;
-                        *dst = q;
-                    }
-                },
-                err_fn,
-                None,
-            ),
-            _ => return None,
-        };
-
-        match built {
-            Ok(s) => {
-                if s.play().is_ok() {
-                    info!(rate = out_rate, channels, "Started Hi-Fi cpal output audio stream");
-                    Some(s)
-                } else {
-                    None
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, "Failed to open cpal output stream");
-                None
-            }
-        }
-    });
-
-    // 2. Build studio microphone input stream honoring exact selected device + sample rate
-    let mut last_seq = shared.mic_change_seq.load(Ordering::Relaxed);
-    let mut in_stream = open_input_stream(&host, &shared, None);
-
-    let _keep_out = out_stream;
+    let mut poll_ticks = 0_u32;
     loop {
-        std::thread::sleep(Duration::from_millis(120));
-        let cur_seq = shared.mic_change_seq.load(Ordering::Relaxed);
-        if cur_seq != last_seq {
-            last_seq = cur_seq;
-            let wanted = shared
-                .desired_mic_name
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            drop(in_stream);
+        std::thread::sleep(Duration::from_millis(125));
+        poll_ticks = poll_ticks.wrapping_add(1);
+
+        let cur_out_seq = shared.out_change_seq.load(Ordering::Relaxed);
+        let cur_mic_seq = shared.mic_change_seq.load(Ordering::Relaxed);
+
+        let wanted_out = shared
+            .desired_out_name
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let wanted_mic = shared
+            .desired_mic_name
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
+        // Check every ~1.5s if Windows Sound Settings changed the active device's native sample rate / format
+        let periodic_check = poll_ticks % 12 == 0;
+
+        let out_format_changed = periodic_check
+            && probe_output_signature(&host, wanted_out.as_deref())
+                != out_handle.as_ref().map(|(_, sig)| sig.clone());
+        if cur_out_seq != last_out_seq || out_format_changed {
+            last_out_seq = cur_out_seq;
+            drop(out_handle);
+            out_handle = open_output_stream(&host, &shared, wanted_out.as_deref());
+        }
+
+        let in_format_changed = periodic_check
+            && probe_input_signature(&host, wanted_mic.as_deref())
+                != in_handle.as_ref().map(|(_, sig)| sig.clone());
+        if cur_mic_seq != last_mic_seq || in_format_changed {
+            last_mic_seq = cur_mic_seq;
+            drop(in_handle);
             if let Ok(mut q) = shared.mic_capture_queue.lock() {
                 q.clear();
             }
-            in_stream = open_input_stream(&host, &shared, wanted.as_deref());
+            in_handle = open_input_stream(&host, &shared, wanted_mic.as_deref());
         }
     }
 }
@@ -1121,48 +1378,24 @@ fn open_input_stream(
     host: &cpal::Host,
     shared: &Arc<SharedAudioState>,
     desired_name: Option<&str>,
-) -> Option<cpal::Stream> {
-    let dev = if let Some(wanted) = desired_name {
-        host.input_devices()
-            .ok()
-            .and_then(|mut iter| {
-                iter.find(|d| d.name().ok().is_some_and(|n| n.trim() == wanted.trim()))
-            })
-            .or_else(|| host.default_input_device())?
-    } else {
-        host.default_input_device()?
-    };
+) -> Option<(cpal::Stream, ActiveDeviceSignature)> {
+    let dev = resolve_input_device(host, desired_name)?;
 
     let dev_label = dev.name().unwrap_or_else(|_| "Predeterminado".to_owned());
-    let desired_sr = shared.target_sample_rate_hz.load(Ordering::Relaxed);
 
-    // Try opening the OS microphone at the EXACT user-chosen sample rate first (e.g. 44.1 / 48 / 96 / 192 kHz)!
-    let selected_cfg = dev
-        .supported_input_configs()
-        .ok()
-        .and_then(|configs| {
-            configs
-                .filter(|r| {
-                    r.min_sample_rate().0 <= desired_sr && r.max_sample_rate().0 >= desired_sr
-                })
-                .min_by_key(|r| {
-                    // Prefer F32 (highest dynamic range for 24/32-bit!) and 1-2 channels
-                    let fmt_rank = match r.sample_format() {
-                        cpal::SampleFormat::F32 => 0_u8,
-                        cpal::SampleFormat::I32 => 1,
-                        cpal::SampleFormat::I16 => 2,
-                        _ => 3,
-                    };
-                    (fmt_rank, r.channels())
-                })
-                .map(|r| r.with_sample_rate(cpal::SampleRate(desired_sr)))
-        })
-        .or_else(|| dev.default_input_config().ok())?;
-
+    // Automatically open the microphone at its exact native Windows-configured format (zero resampling!).
+    let selected_cfg = dev.default_input_config().ok()?;
     let in_rate = selected_cfg.sample_rate().0.max(8_000);
+    let in_bits = sample_format_bit_depth(selected_cfg.sample_format());
     let channels = usize::from(selected_cfg.channels()).max(1);
+
+    shared
+        .target_sample_rate_hz
+        .store(in_rate, Ordering::Relaxed);
+    shared.target_bit_depth.store(in_bits, Ordering::Relaxed);
+
     let shared_in = Arc::clone(shared);
-    let mut dsp = MicDspChain::new(in_rate, desired_sr);
+    let mut dsp = MicDspChain::new(in_rate, in_rate);
     let mut temp_out: Vec<f32> = Vec::with_capacity(2_048);
 
     let stream_cfg: cpal::StreamConfig = selected_cfg.clone().into();
@@ -1206,12 +1439,19 @@ fn open_input_stream(
             if s.play().is_ok() {
                 info!(
                     device = %dev_label,
-                    hw_rate = in_rate,
-                    target_rate = desired_sr,
+                    native_rate = in_rate,
+                    native_bits = in_bits,
                     channels,
-                    "Started Hi-Fi cpal microphone input stream"
+                    "Started native OS cpal microphone input stream"
                 );
-                Some(s)
+                Some((
+                    s,
+                    ActiveDeviceSignature {
+                        device_name: dev_label,
+                        sample_rate_hz: in_rate,
+                        bit_depth: in_bits,
+                    },
+                ))
             } else {
                 None
             }
@@ -1237,6 +1477,9 @@ fn ingest_input_f32(
         .is_ok_and(|r| r.active);
 
     if !in_call && !is_recording {
+        shared
+            .local_voice_level
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
         return;
     }
 
@@ -1264,6 +1507,21 @@ fn ingest_input_f32(
     }
 
     if in_call {
+        if !temp_out.is_empty() {
+            let sum_sq: f32 = temp_out.iter().map(|s| s * s).sum();
+            #[allow(clippy::cast_precision_loss)]
+            let rms = (sum_sq / temp_out.len() as f32).sqrt();
+            let energy = ((rms - 0.009).max(0.0) * 9.5).clamp(0.0, 1.0);
+            let prev = f32::from_bits(shared.local_voice_level.load(Ordering::Relaxed));
+            let smoothed = if energy > prev {
+                prev * 0.35 + energy * 0.65
+            } else {
+                prev * 0.80 + energy * 0.20
+            };
+            shared
+                .local_voice_level
+                .store(smoothed.to_bits(), Ordering::Relaxed);
+        }
         if let Ok(mut queue) = shared.mic_capture_queue.lock() {
             let max_q = ((dsp.out_rate as usize) / 4).max(4_096); // ~250ms max buffer
             for &s in temp_out.iter() {
@@ -1273,6 +1531,10 @@ fn ingest_input_f32(
                 queue.push_back(s);
             }
         }
+    } else {
+        shared
+            .local_voice_level
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
     }
 
     if is_recording {

@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 pub use echo_hwcodec::{
     detect_gpu_hardware_info, drain_windows_ime_commits, enable_windows_emoji_ime,
-    pack_wire_video_frame, parse_wire_video_frame, update_windows_ime_caret_position,
-    GpuHardwareInfo, GpuVendor, PreviewRequest, VideoCodecId,
+    enumerate_monitors, pack_wire_video_frame, parse_wire_video_frame, show_desktop_notification,
+    supported_codec_options, update_windows_ime_caret_position, GpuHardwareInfo, GpuVendor,
+    MonitorDisplayInfo, PreviewRequest, VideoCodecId,
 };
 use echo_hwcodec::{HwEncodedPacket, HwScreenPipeline, HwVideoDecoder};
 use image::codecs::jpeg::JpegEncoder;
@@ -73,26 +74,63 @@ pub fn list_available_webcams() -> Vec<WebcamDeviceInfo> {
         .collect()
 }
 
+/// Enumerates all connected desktop monitors with their exact native resolution and refresh rate (Hz).
+///
+/// Uses zero-stall DXGI + Win32 `EnumDisplaySettingsW` on Windows, falling back to `xcap` on other OSes.
+#[must_use]
+pub fn list_available_monitors() -> Vec<MonitorDisplayInfo> {
+    let dxgi = enumerate_monitors();
+    if !dxgi.is_empty() {
+        return dxgi;
+    }
+
+    if let Ok(mut monitors) = xcap::Monitor::all() {
+        monitors.sort_by_key(|m| (!m.is_primary(), m.x(), m.y()));
+        let mapped: Vec<MonitorDisplayInfo> = monitors
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, m)| {
+                let w = m.width();
+                let h = m.height();
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                Some(MonitorDisplayInfo {
+                    index: idx,
+                    name: format!("Monitor {}", idx + 1),
+                    device_name: m.name().to_owned(),
+                    width: w,
+                    height: h,
+                    refresh_rate_hz: 60,
+                    is_primary: m.is_primary() || idx == 0,
+                })
+            })
+            .collect();
+        if !mapped.is_empty() {
+            return mapped;
+        }
+    }
+
+    vec![MonitorDisplayInfo {
+        index: 0,
+        name: "Monitor 1".to_owned(),
+        device_name: "DISPLAY1".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_rate_hz: 60,
+        is_primary: true,
+    }]
+}
+
 /// Detects the primary OS monitor's native width and height (prefers zero-stall DXGI, falls back to `xcap`).
 #[must_use]
 pub fn detect_primary_monitor_resolution() -> Option<(u32, u32)> {
-    if let Some(hw) = detect_gpu_hardware_info() {
-        if hw.primary_width > 0 && hw.primary_height > 0 {
-            return Some((hw.primary_width, hw.primary_height));
+    if let Some(first) = list_available_monitors().into_iter().next() {
+        if first.width > 0 && first.height > 0 {
+            return Some((first.width, first.height));
         }
     }
-    let monitors = xcap::Monitor::all().ok()?;
-    let primary = monitors
-        .iter()
-        .find(|m| m.is_primary())
-        .or_else(|| monitors.first())?;
-    let w = primary.width();
-    let h = primary.height();
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
+    None
 }
 
 /// Decodes a remote P2P JPEG frame safely into `(width, height, rgba_bytes)`.
@@ -215,13 +253,14 @@ pub struct ScreenCaptureHandle {
 }
 
 impl ScreenCaptureHandle {
-    /// Starts capturing the primary monitor using zero-copy GPU hardware acceleration (`DXGI + HW MFT`),
-    /// honoring the user's exact resolution, FPS (`24..=120`), bitrate (`2..=25 Mbps`), and codec (`AV1`/`HEVC`/`H.264`).
+    /// Starts capturing the selected monitor using zero-copy GPU hardware acceleration (`DXGI + HW MFT`),
+    /// honoring the user's exact monitor, resolution, FPS (`24..=120`), bitrate (`6..=32 Mbps`), and codec (`AV1`/`H.265 (HEVC)`/`H.264`/`CPU (Software)`).
     ///
     /// # Errors
     ///
     /// Returns an error if the worker thread cannot be spawned.
     pub fn start(
+        monitor_index: usize,
         target_w: u32,
         target_h: u32,
         fps: u32,
@@ -238,7 +277,7 @@ impl ScreenCaptureHandle {
         let force_keyframe = Arc::new(AtomicBool::new(true));
         let codec_id = VideoCodecId::from_name(preferred_codec);
         let backend_label = Arc::new(Mutex::new(format!(
-            "Iniciando GPU HW ({})...",
+            "Iniciando ({})...",
             codec_id.display_name()
         )));
         let encoded_dims = Arc::new(Mutex::new((target_w, target_h)));
@@ -256,6 +295,7 @@ impl ScreenCaptureHandle {
             .name("echo-hw-screen".to_owned())
             .spawn(move || {
                 run_screen_share_worker(
+                    monitor_index,
                     target_w,
                     target_h,
                     clamped_fps,
@@ -350,6 +390,7 @@ impl Drop for ScreenCaptureHandle {
 
 #[allow(clippy::too_many_arguments)]
 fn run_screen_share_worker(
+    monitor_index: usize,
     target_w: u32,
     target_h: u32,
     target_fps: u32,
@@ -364,7 +405,33 @@ fn run_screen_share_worker(
     backend_label: &Mutex<String>,
     encoded_dims: &Mutex<(u32, u32)>,
 ) {
-    match HwScreenPipeline::new(target_w, target_h, target_fps, bitrate_mbps, preferred_codec) {
+    if preferred_codec == VideoCodecId::Jpeg {
+        if let Ok(mut g) = backend_label.lock() {
+            *g = "CPU (Software)".to_owned();
+        }
+        cpu_fallback_screen_loop(
+            monitor_index,
+            target_w,
+            target_h,
+            target_fps,
+            bitrate_mbps,
+            running,
+            latest_preview,
+            packet_sink,
+            measured_fps,
+            preview_mode,
+        );
+        return;
+    }
+
+    match HwScreenPipeline::new(
+        monitor_index,
+        target_w,
+        target_h,
+        target_fps,
+        bitrate_mbps,
+        preferred_codec,
+    ) {
         Ok(mut hw_pipe) => {
             let label = hw_pipe.active_backend_label().to_owned();
             let dims = hw_pipe.encoded_dimensions();
@@ -468,9 +535,10 @@ fn run_screen_share_worker(
         Err(hw_err) => {
             warn!(error = %hw_err, "Hardware DXGI/MF pipeline unavailable; falling back to optimized CPU capture");
             if let Ok(mut g) = backend_label.lock() {
-                *g = "CPU Fallback (Sin GPU HW compatible)".to_owned();
+                *g = "CPU (Software)".to_owned();
             }
             cpu_fallback_screen_loop(
+                monitor_index,
                 target_w,
                 target_h,
                 target_fps,
@@ -488,6 +556,7 @@ fn run_screen_share_worker(
 /// Optimized CPU fallback ONLY used on non-Windows OSes or systems without DXGI/MediaFoundation.
 #[allow(clippy::too_many_arguments)]
 fn cpu_fallback_screen_loop(
+    monitor_index: usize,
     target_w: u32,
     target_h: u32,
     target_fps: u32,
@@ -498,19 +567,23 @@ fn cpu_fallback_screen_loop(
     measured_fps: &AtomicU32,
     preview_mode: &AtomicU32,
 ) {
-    let Ok(monitors) = xcap::Monitor::all() else {
+    let Ok(mut monitors) = xcap::Monitor::all() else {
         return;
     };
-    let Some(monitor) = monitors
-        .into_iter()
-        .find(|m| m.is_primary())
-        .or_else(|| xcap::Monitor::all().ok()?.into_iter().next())
-    else {
+    monitors.sort_by_key(|m| (!m.is_primary(), m.x(), m.y()));
+    let chosen_idx = if monitor_index < monitors.len() {
+        monitor_index
+    } else {
+        0
+    };
+    let Some(monitor) = monitors.into_iter().nth(chosen_idx) else {
         return;
     };
 
-    let req_w = target_w.clamp(640, 1920);
-    let req_h = target_h.clamp(360, 1080);
+    let mon_w = monitor.width().max(640);
+    let mon_h = monitor.height().max(360);
+    let req_w = target_w.clamp(640, mon_w);
+    let req_h = target_h.clamp(360, mon_h);
     let interval = Duration::from_nanos(1_000_000_000 / u64::from(target_fps.min(60)));
     let jpeg_q = u8::try_from((58 + bitrate_mbps * 2).clamp(60, 88)).unwrap_or(76);
 

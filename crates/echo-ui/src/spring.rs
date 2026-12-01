@@ -78,6 +78,21 @@ impl SpringConfig {
         damping_ratio: 0.78,
         rest_epsilon: 0.001,
     };
+
+    /// Snappy critically-damped glide for Discord-style mosaic tile drop-ins, resizes, and reflows.
+    pub const MOSAIC_TILE: Self = Self {
+        angular_frequency: 19.5,
+        damping_ratio: 0.93,
+        rest_epsilon: 0.000_8,
+    };
+
+    /// Pixel-space organic gravity & inertia preset for the floating Picture-in-Picture camera
+    /// snapping cleanly to screen corners after drag-and-release.
+    pub const PIP_GRAVITY: Self = Self {
+        angular_frequency: 16.5,
+        damping_ratio: 0.78,
+        rest_epsilon: 0.35,
+    };
 }
 
 impl Default for SpringConfig {
@@ -122,6 +137,18 @@ impl DampedSpring {
     /// Sets a new target value, waking the oscillator if `new_target != self.position`.
     pub fn set_target(&mut self, new_target: f32) {
         self.target = new_target;
+    }
+
+    /// Teleports position and target immediately to `val` with zero velocity (used while directly dragging).
+    pub fn set_immediate(&mut self, val: f32) {
+        self.position = val;
+        self.target = val;
+        self.velocity = 0.0;
+    }
+
+    /// Injects an initial release velocity (e.g. pointer flick momentum for PiP corner gravity).
+    pub fn set_velocity(&mut self, velocity: f32) {
+        self.velocity = velocity;
     }
 
     /// Returns `true` if the spring has settled at `target` and requires zero CPU frame ticks.

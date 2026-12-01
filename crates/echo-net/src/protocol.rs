@@ -192,6 +192,19 @@ pub struct ProveedorCalendarioDto {
     pub fecha_expiracion: Option<String>,
 }
 
+/// Active temporary group timeout (`EXPULSIONES_TEMPORALES`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpulsionTemporalDto {
+    /// Target conversation ID.
+    pub id_conversacion: String,
+    /// Timed-out user ID.
+    pub id_usuario: String,
+    /// Expiration timestamp (`YYYY-MM-DD HH:MM:SS`).
+    pub expira_en: String,
+    /// Server-computed remaining seconds at snapshot time.
+    pub segundos_restantes: u64,
+}
+
 /// Full synced workspace snapshot from `GET /api/v1/sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshotDto {
@@ -213,15 +226,66 @@ pub struct WorkspaceSnapshotDto {
     pub fechas_ocupadas: Vec<FechaOcupadaDto>,
     /// Calendar providers.
     pub proveedores_calendario: Vec<ProveedorCalendarioDto>,
+    /// Active temporary timeouts visible to the user across joined groups.
+    #[serde(default)]
+    pub expulsiones_activas: Vec<ExpulsionTemporalDto>,
+    /// Current server local date (`YYYY-MM-DD`) used for past-date calendar validation.
+    #[serde(default)]
+    pub server_date: String,
 }
 
-/// Auth token + user profile response from `/auth/register` and `/auth/login`.
+/// Auth token + user profile response from `/auth/verify-code` (or direct legacy auth).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthResponse {
     /// 256-bit opaque bearer token.
     pub token: String,
     /// Authenticated user profile.
     pub user: UsuarioDto,
+}
+
+/// Pending 10-minute email verification challenge returned by `/auth/register` and `/auth/login`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthChallengeResponse {
+    /// Always `true` when email 2FA code input is required.
+    pub requires_verification: bool,
+    /// Challenge primary key to submit along with the 6-digit code.
+    pub challenge_id: String,
+    /// Masked recipient email for UI confirmation.
+    pub email_masked: String,
+    /// Code lifetime in seconds (`600` = 10 minutes).
+    pub expires_in_secs: u64,
+    /// `"register"` or `"login"`.
+    pub purpose: String,
+}
+
+/// Result of `/auth/register` or `/auth/login`: either an email 2FA challenge or direct session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AuthStepResponse {
+    /// Email 6-digit verification code required before session activation.
+    Challenge(AuthChallengeResponse),
+    /// Direct authenticated session (backward-compatible fallback).
+    Authenticated(AuthResponse),
+}
+
+/// Server response for pre-upload SHA-256 attachment deduplication check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckAttachmentHashResponse {
+    /// `true` if the exact blob already exists on server disk and was reused without uploading bytes.
+    pub exists: bool,
+    /// Ready-to-send attachment descriptor when `exists == true`.
+    pub attachment: Option<UploadAttachmentResponse>,
+}
+
+/// Server response when an unseen message is deleted within 5 minutes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteMessageResponse {
+    /// Deleted message ID.
+    pub msg_id: String,
+    /// Conversation ID.
+    pub conversacion_id: String,
+    /// Tombstone text (`"Mensaje eliminado"`, `"Audio eliminado"`, `"Foto eliminada"`).
+    pub tombstone_text: String,
 }
 
 /// Uploaded attachment metadata returned by `/api/v1/conversations/:id/attachments`.
@@ -337,7 +401,7 @@ pub enum WsPacket {
         /// Ephemeral X25519 public key (64 hex chars).
         x25519_pubkey_hex: String,
     },
-    /// Live 3D coordinate and mute/camera/screen state sync.
+    /// Live 3D coordinate and mute/deafen/camera/screen state sync.
     CallStateUpdate {
         /// Call ID.
         call_id: String,
@@ -351,10 +415,39 @@ pub enum WsPacket {
         z: f32,
         /// Microphone muted flag.
         is_muted: bool,
+        /// Audio deafened flag.
+        #[serde(default)]
+        is_deafened: bool,
         /// Camera active flag.
         has_camera: bool,
         /// Screen share active flag.
         is_sharing_screen: bool,
+    },
+    /// Live tombstone replacement when an author deletes an unseen message within 5 minutes.
+    MessageDeleted {
+        /// Deleted message ID.
+        msg_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Tombstone replacement label.
+        tombstone_text: String,
+    },
+    /// Real-time call moderation event (`kick`, `mute`, `unmute`, `deafen`, `undeafen`, `timeout`, `lift_timeout`).
+    CallModeration {
+        /// Call ID (optional for group-level timeouts).
+        call_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Acting user ID.
+        actor_id: String,
+        /// Affected user ID.
+        target_user_id: String,
+        /// Action verb (`"kick"`, `"mute"`, `"unmute"`, `"deafen"`, `"undeafen"`, `"timeout"`, `"lift_timeout"`).
+        action: String,
+        /// Duration in seconds when `action == "timeout"`.
+        duration_secs: Option<u64>,
+        /// Expiration timestamp when `action == "timeout"`.
+        expira_en: Option<String>,
     },
     /// Keepalive ping.
     Ping,

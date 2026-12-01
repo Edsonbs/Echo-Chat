@@ -15,6 +15,7 @@ mod db;
 mod models;
 mod schema;
 mod security;
+mod smtp;
 mod ws;
 
 use std::net::SocketAddr;
@@ -35,21 +36,26 @@ use uuid::Uuid;
 
 use crate::db::{ApiError, ServerDb};
 use crate::models::{
-    AuthResponse, BusyDateRequest, CreateConversationRequest, FriendHandleRequest, LoginRequest,
-    MemberActionRequest, RegisterRequest, ScheduleRequest, SendMessageRequest,
-    UpdateConversationRequest, UpdateProfileRequest, UpdateStatusRequest, UploadAttachmentResponse,
-    UploadAvatarResponse, UsuarioDto, WsPacket,
+    AuthChallengeResponse, AuthResponse, BusyDateRequest, CheckAttachmentHashRequest,
+    CheckAttachmentHashResponse, CreateConversationRequest, DeleteMessageResponse,
+    FriendHandleRequest, LoginRequest, MemberActionRequest, RegisterRequest, ResendCodeRequest,
+    ScheduleRequest, SendMessageRequest, TimeoutMemberRequest, UpdateConversationRequest,
+    UpdateProfileRequest, UpdateStatusRequest, UploadAttachmentResponse, UploadAvatarResponse,
+    UsuarioDto, VerifyCodeRequest, WsPacket,
 };
 use crate::security::{
-    is_safe_storage_filename, sanitize_attachment_extension, sanitize_avatar_image, RateLimiter,
-    MAX_ATTACHMENT_BYTES, MAX_AVATAR_BYTES,
+    is_safe_storage_filename, mask_email, sanitize_attachment_extension, sanitize_avatar_image,
+    sha256_bytes_hex, RateLimiter, MAX_ATTACHMENT_BYTES, MAX_AVATAR_BYTES,
+    VERIFICATION_CODE_TTL_SECS,
 };
+use crate::smtp::EmailSender;
 use crate::ws::{handle_ws_socket, WsHub};
 
 #[derive(Clone)]
 struct AppState {
     db: Arc<ServerDb>,
     hub: Arc<WsHub>,
+    email: Arc<EmailSender>,
     data_dir: PathBuf,
     auth_limiter: Arc<RateLimiter>,
     api_limiter: Arc<RateLimiter>,
@@ -113,6 +119,7 @@ async fn main() {
     let state = AppState {
         db,
         hub: Arc::new(WsHub::default()),
+        email: Arc::new(EmailSender::from_env()),
         data_dir,
         auth_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
         api_limiter: Arc::new(RateLimiter::new(180, Duration::from_secs(60))),
@@ -159,9 +166,11 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health_check))
-        // Authentication (strictly rate-limited)
+        // Authentication (strictly rate-limited + 6-digit email 2FA)
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/verify-code", post(verify_auth_code))
+        .route("/api/v1/auth/resend-code", post(resend_auth_code))
         .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/auth/logout", post(logout))
         // Full workspace sync
@@ -205,10 +214,22 @@ fn build_router(state: AppState) -> Router {
             "/api/v1/conversations/:conv_id/participants/:target_id",
             delete(kick_member),
         )
-        // Messages, Unread Tracking & Attachments
+        .route(
+            "/api/v1/conversations/:conv_id/timeouts",
+            post(apply_member_timeout),
+        )
+        .route(
+            "/api/v1/conversations/:conv_id/timeouts/:target_id",
+            delete(lift_member_timeout),
+        )
+        // Messages, Unread Tracking & Deduplicated Attachments
         .route(
             "/api/v1/conversations/:conv_id/messages",
             get(list_messages).post(send_message),
+        )
+        .route(
+            "/api/v1/conversations/:conv_id/attachments/check",
+            post(check_attachment_hash),
         )
         .route(
             "/api/v1/conversations/:conv_id/read",
@@ -319,7 +340,7 @@ async fn register(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<RegisterRequest>,
-) -> Result<Json<AuthResponse>, ApiError> {
+) -> Result<Json<AuthChallengeResponse>, ApiError> {
     let ip = client_ip(&headers, addr);
     if !state.auth_limiter.check_and_record(&format!("reg:{ip}")) {
         warn!(ip = %ip, "Rate limit exceeded on /auth/register");
@@ -329,7 +350,7 @@ async fn register(
         });
     }
 
-    let (token, user) = state.db.register_user(
+    let (challenge_id, clean_email, clean_name, code) = state.db.create_register_challenge(
         &req.nombre,
         &req.id_publico,
         &req.correo,
@@ -337,7 +358,23 @@ async fn register(
         req.descripcion.as_deref(),
         req.url_foto_perfil.as_deref(),
     )?;
-    Ok(Json(AuthResponse { token, user }))
+
+    if let Err(err) = state
+        .email
+        .send_verification_code(&clean_email, &clean_name, &code, "register")
+        .await
+    {
+        state.db.delete_auth_challenge(&challenge_id);
+        return Err(ApiError::internal(err));
+    }
+
+    Ok(Json(AuthChallengeResponse {
+        requires_verification: true,
+        challenge_id,
+        email_masked: mask_email(&clean_email),
+        expires_in_secs: u64::try_from(VERIFICATION_CODE_TTL_SECS).unwrap_or(600),
+        purpose: "register".to_owned(),
+    }))
 }
 
 async fn login(
@@ -345,7 +382,7 @@ async fn login(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
-) -> Result<Json<AuthResponse>, ApiError> {
+) -> Result<Json<AuthChallengeResponse>, ApiError> {
     let ip = client_ip(&headers, addr);
     if !state.auth_limiter.check_and_record(&format!("login:{ip}")) {
         warn!(ip = %ip, "Rate limit exceeded on /auth/login");
@@ -355,8 +392,75 @@ async fn login(
         });
     }
 
-    let (token, user) = state.db.login_user(&req.correo, &req.contrasena)?;
+    let (challenge_id, user_email, user_name, code) = state
+        .db
+        .create_login_challenge(&req.correo, &req.contrasena)?;
+
+    if let Err(err) = state
+        .email
+        .send_verification_code(&user_email, &user_name, &code, "login")
+        .await
+    {
+        state.db.delete_auth_challenge(&challenge_id);
+        return Err(ApiError::internal(err));
+    }
+
+    Ok(Json(AuthChallengeResponse {
+        requires_verification: true,
+        challenge_id,
+        email_masked: mask_email(&user_email),
+        expires_in_secs: u64::try_from(VERIFICATION_CODE_TTL_SECS).unwrap_or(600),
+        purpose: "login".to_owned(),
+    }))
+}
+
+async fn verify_auth_code(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<VerifyCodeRequest>,
+) -> Result<Json<AuthResponse>, ApiError> {
+    let ip = client_ip(&headers, addr);
+    if !state.auth_limiter.check_and_record(&format!("verify:{ip}")) {
+        return Err(ApiError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "Demasiados intentos de verificación. Espera 1 minuto.".to_owned(),
+        });
+    }
+    let (token, user) = state
+        .db
+        .verify_auth_challenge(&req.challenge_id, &req.code)?;
     Ok(Json(AuthResponse { token, user }))
+}
+
+async fn resend_auth_code(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ResendCodeRequest>,
+) -> Result<Json<AuthChallengeResponse>, ApiError> {
+    let ip = client_ip(&headers, addr);
+    if !state.auth_limiter.check_and_record(&format!("resend:{ip}")) {
+        return Err(ApiError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "Demasiados reenvíos de código. Espera 1 minuto.".to_owned(),
+        });
+    }
+    let (purpose, email, display_name, code) =
+        state.db.resend_auth_challenge(&req.challenge_id)?;
+    state
+        .email
+        .send_verification_code(&email, &display_name, &code, &purpose)
+        .await
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(AuthChallengeResponse {
+        requires_verification: true,
+        challenge_id: req.challenge_id,
+        email_masked: mask_email(&email),
+        expires_in_secs: u64::try_from(VERIFICATION_CODE_TTL_SECS).unwrap_or(600),
+        purpose,
+    }))
 }
 
 async fn auth_me(
@@ -799,6 +903,90 @@ async fn kick_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn apply_member_timeout(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(conv_id): Path<String>,
+    Json(req): Json<TimeoutMemberRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let expira_en = state.db.apply_timeout_authorized(
+        &user.id,
+        &conv_id,
+        &req.user_id,
+        req.duration_secs,
+    )?;
+    let members = state.db.list_participant_ids(&conv_id);
+    state
+        .hub
+        .broadcast_to_users(
+            &members,
+            None,
+            &WsPacket::CallModeration {
+                call_id: String::new(),
+                conversacion_id: conv_id.clone(),
+                actor_id: user.id.clone(),
+                target_user_id: req.user_id.clone(),
+                action: "timeout".to_owned(),
+                duration_secs: Some(req.duration_secs),
+                expira_en: Some(expira_en.clone()),
+            },
+        )
+        .await;
+    state
+        .hub
+        .broadcast_to_users(
+            &members,
+            Some(&user.id),
+            &WsPacket::SyncRequired {
+                reason: "member_timeout".to_owned(),
+            },
+        )
+        .await;
+    Ok(Json(serde_json::json!({ "expira_en": expira_en })))
+}
+
+async fn lift_member_timeout(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((conv_id, target_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    state
+        .db
+        .lift_timeout_authorized(&user.id, &conv_id, &target_id)?;
+    let members = state.db.list_participant_ids(&conv_id);
+    state
+        .hub
+        .broadcast_to_users(
+            &members,
+            None,
+            &WsPacket::CallModeration {
+                call_id: String::new(),
+                conversacion_id: conv_id,
+                actor_id: user.id.clone(),
+                target_user_id: target_id,
+                action: "lift_timeout".to_owned(),
+                duration_secs: None,
+                expira_en: None,
+            },
+        )
+        .await;
+    state
+        .hub
+        .broadcast_to_users(
+            &members,
+            Some(&user.id),
+            &WsPacket::SyncRequired {
+                reason: "timeout_lifted".to_owned(),
+            },
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 struct MessageQuery {
     tag: Option<String>,
@@ -880,21 +1068,76 @@ async fn delete_message(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(msg_id): Path<String>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Json<DeleteMessageResponse>, ApiError> {
     let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let conv_id = state.db.delete_mensaje_authorized(&user.id, &msg_id)?;
+    let (conv_id, tombstone_text, orphan_file) =
+        state.db.delete_mensaje_authorized(&user.id, &msg_id)?;
+
+    if let Some(storage_name) = orphan_file {
+        if is_safe_storage_filename(&storage_name) {
+            let disk_path = state.data_dir.join("uploads").join(&storage_name);
+            if tokio::fs::remove_file(&disk_path).await.is_ok() {
+                info!(file = %storage_name, "Eliminado adjunto huérfano del servidor tras borrar mensaje");
+            }
+        }
+    }
+
     let members = state.db.list_participant_ids(&conv_id);
     state
         .hub
         .broadcast_to_users(
             &members,
-            Some(&user.id),
-            &WsPacket::SyncRequired {
-                reason: "message_deleted".to_owned(),
+            None,
+            &WsPacket::MessageDeleted {
+                msg_id: msg_id.clone(),
+                conversacion_id: conv_id.clone(),
+                tombstone_text: tombstone_text.clone(),
             },
         )
         .await;
-    Ok(StatusCode::NO_CONTENT)
+
+    Ok(Json(DeleteMessageResponse {
+        msg_id,
+        conversacion_id: conv_id,
+        tombstone_text,
+    }))
+}
+
+async fn check_attachment_hash(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(conv_id): Path<String>,
+    Json(req): Json<CheckAttachmentHashRequest>,
+) -> Result<Json<CheckAttachmentHashResponse>, ApiError> {
+    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    if !state.db.is_participant(&conv_id, &user.id) {
+        return Err(ApiError::forbidden("No perteneces a esta conversación."));
+    }
+    if req.size_bytes == 0 || usize::try_from(req.size_bytes).unwrap_or(usize::MAX) > MAX_ATTACHMENT_BYTES {
+        return Err(ApiError::bad_request("El archivo supera el límite de 15 MB."));
+    }
+    // Verify blob exists both in DB and physically on disk before skipping upload
+    if let Some((storage_name, _, _)) = state.db.find_blob_by_sha256(&req.sha256) {
+        let disk_path = state.data_dir.join("uploads").join(&storage_name);
+        if tokio::fs::metadata(&disk_path).await.is_ok() {
+            if let Some((att, _)) = state.db.try_reuse_attachment_by_sha256(
+                &user.id,
+                &conv_id,
+                &req.sha256,
+                &req.file_name,
+            )? {
+                return Ok(Json(CheckAttachmentHashResponse {
+                    exists: true,
+                    attachment: Some(att),
+                }));
+            }
+        }
+    }
+    Ok(Json(CheckAttachmentHashResponse {
+        exists: false,
+        attachment: None,
+    }))
 }
 
 async fn upload_attachment(
@@ -912,7 +1155,7 @@ async fn upload_attachment(
     let mut original_name = "archivo".to_owned();
     let mut raw_bytes: Option<Vec<u8>> = None;
 
-    while let Some(field) = multipart
+    if let Some(field) = multipart
         .next_field()
         .await
         .map_err(|_| ApiError::bad_request("Error leyendo archivo adjunto."))?
@@ -929,7 +1172,6 @@ async fn upload_attachment(
             .await
             .map_err(|_| ApiError::bad_request("Archivo demasiado grande (máx 15 MB)."))?;
         raw_bytes = Some(bytes.to_vec());
-        break;
     }
 
     let bytes = raw_bytes.ok_or_else(|| ApiError::bad_request("No se adjuntó ningún archivo."))?;
@@ -939,21 +1181,43 @@ async fn upload_attachment(
 
     let (safe_ext, is_image) =
         sanitize_attachment_extension(&original_name, &bytes).map_err(ApiError::bad_request)?;
-    let archivo_id = format!("att_{}.{safe_ext}", Uuid::now_v7().simple());
-    let dest = state.data_dir.join("uploads").join(&archivo_id);
+    let sha256 = sha256_bytes_hex(&bytes);
     let size_bytes = u64::try_from(bytes.len()).unwrap_or(0);
+    let archivo_id = format!("att_{}.{safe_ext}", Uuid::now_v7().simple());
 
-    tokio::fs::write(&dest, bytes)
-        .await
-        .map_err(|_| ApiError::internal("No se pudo almacenar el adjunto."))?;
+    // Content-addressed deduplication: identical files are physically stored ONCE on disk!
+    let storage_name = if let Some((existing_storage, _, _)) = state.db.find_blob_by_sha256(&sha256) {
+        let existing_path = state.data_dir.join("uploads").join(&existing_storage);
+        if tokio::fs::metadata(&existing_path).await.is_ok() {
+            existing_storage
+        } else {
+            let blob_name = format!("blob_{sha256}.{safe_ext}");
+            let dest = state.data_dir.join("uploads").join(&blob_name);
+            tokio::fs::write(&dest, &bytes)
+                .await
+                .map_err(|_| ApiError::internal("No se pudo almacenar el adjunto."))?;
+            blob_name
+        }
+    } else {
+        let blob_name = format!("blob_{sha256}.{safe_ext}");
+        let dest = state.data_dir.join("uploads").join(&blob_name);
+        if tokio::fs::metadata(&dest).await.is_err() {
+            tokio::fs::write(&dest, &bytes)
+                .await
+                .map_err(|_| ApiError::internal("No se pudo almacenar el adjunto."))?;
+        }
+        blob_name
+    };
 
-    state.db.record_attachment(
+    state.db.record_attachment_dedup(
         &archivo_id,
         &conv_id,
         &user.id,
         &original_name,
         size_bytes,
         is_image,
+        &sha256,
+        &storage_name,
     )?;
 
     Ok(Json(UploadAttachmentResponse {
@@ -975,17 +1239,17 @@ async fn download_attachment(
     if !is_safe_storage_filename(&archivo_id) {
         return Err(ApiError::bad_request("Identificador de archivo inválido."));
     }
-    let (orig_name, is_image) = state.db.verify_attachment_access(&user.id, &archivo_id)?;
-    let path = state.data_dir.join("uploads").join(&archivo_id);
+    let (orig_name, _is_image, storage_name) =
+        state.db.verify_attachment_access(&user.id, &archivo_id)?;
+    if !is_safe_storage_filename(&storage_name) {
+        return Err(ApiError::internal("Ruta de almacenamiento inválida."));
+    }
+    let path = state.data_dir.join("uploads").join(&storage_name);
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| ApiError::not_found("Archivo no encontrado en el servidor."))?;
 
-    let content_type = if is_image {
-        "application/octet-stream"
-    } else {
-        "application/octet-stream"
-    };
+    let content_type = "application/octet-stream";
     let safe_disp = format!(
         "attachment; filename=\"{}\"",
         orig_name.replace('"', "_")
@@ -1092,7 +1356,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_demo_users_and_secure_argon2_auth_flow() {
+    fn zero_demo_users_and_secure_argon2_2fa_auth_flow() {
         let tmp = std::env::temp_dir().join(format!(
             "echo_srv_test_{}.db",
             Uuid::now_v7().simple()
@@ -1103,22 +1367,41 @@ mod tests {
         assert!(db.get_usuario_por_handle("eddyson").is_err());
         assert!(db.get_usuario_por_handle("elena_dsp").is_err());
 
-        // Register real user
-        let (tok_a, user_a) = db
-            .register_user(
+        // Non-popular/random domain MUST be rejected server-side!
+        assert!(db
+            .create_register_challenge(
+                "Fake",
+                "fake_user",
+                "fake@randomfake.xyz",
+                "SuperSegura2026!",
+                None,
+                None,
+            )
+            .is_err());
+
+        // Register real user with 6-digit verification challenge
+        let (chal_id, _, _, reg_code) = db
+            .create_register_challenge(
                 "Alice",
                 "alice_sec",
-                "alice@example.com",
+                "alice@gmail.com",
                 "SuperSegura2026!",
                 Some("Bio real"),
                 None,
             )
-            .expect("register alice");
+            .expect("register challenge");
+        // Wrong 6-digit code fails
+        assert!(db.verify_auth_challenge(&chal_id, "000000").is_err());
+        // Valid 6-digit code completes registration
+        let (tok_a, user_a) = db
+            .verify_auth_challenge(&chal_id, &reg_code)
+            .expect("verify register");
+
         let (tok_b, user_b) = db
             .register_user(
                 "Bob",
                 "bob_dev",
-                "bob@example.com",
+                "bob@outlook.com",
                 "OtraClaveSegura9!",
                 None,
                 None,
@@ -1126,10 +1409,10 @@ mod tests {
             .expect("register bob");
 
         // Wrong password fails
-        assert!(db.login_user("alice@example.com", "wrongpass").is_err());
-        // Valid password succeeds
+        assert!(db.login_user("alice@gmail.com", "wrongpass").is_err());
+        // Valid password + 2FA succeeds
         let (login_tok, _) = db
-            .login_user("alice@example.com", "SuperSegura2026!")
+            .login_user("alice@gmail.com", "SuperSegura2026!")
             .expect("login alice");
         assert_eq!(db.validate_session(&login_tok).expect("valid").id, user_a.id);
 
@@ -1162,7 +1445,7 @@ mod tests {
             .register_user(
                 "Eve",
                 "eve_hacker",
-                "eve@example.com",
+                "eve@proton.me",
                 "HackerPass2026!",
                 None,
                 None,
@@ -1205,13 +1488,151 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("echo_av_test_{}.db", Uuid::now_v7().simple()));
         let db = ServerDb::open(&tmp).expect("open db");
         let (_tok, user) = db
-            .register_user("Tester", "tester_av", "tester_av@example.com", "ClaveSegura2026!", None, None)
+            .register_user("Tester", "tester_av", "tester_av@icloud.com", "ClaveSegura2026!", None, None)
             .expect("register");
         let prev1 = db.update_usuario_avatar(&user.id, "/api/v1/avatars/av_1.png").expect("av1");
         assert!(prev1.is_none() || prev1.as_deref() == Some("#6366F1"));
         let prev2 = db.update_usuario_avatar(&user.id, "/api/v1/avatars/av_2.png").expect("av2");
         assert_eq!(prev2.as_deref(), Some("/api/v1/avatars/av_1.png"));
         assert_eq!(db.list_active_avatar_filenames(), vec!["av_2.png".to_owned()]);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn dedup_unseen_deletion_tombstones_past_calendar_and_timeout_hierarchy() {
+        let tmp = std::env::temp_dir().join(format!("echo_v12_test_{}.db", Uuid::now_v7().simple()));
+        let db = ServerDb::open(&tmp).expect("open db");
+
+        let (_, owner) = db
+            .register_user("Owner", "owner_u", "owner@gmail.com", "SuperSegura2026!", None, None)
+            .expect("owner");
+        let (_, admin1) = db
+            .register_user("Admin1", "admin_one", "admin1@hotmail.com", "SuperSegura2026!", None, None)
+            .expect("admin1");
+        let (_, admin2) = db
+            .register_user("Admin2", "admin_two", "admin2@yahoo.com", "SuperSegura2026!", None, None)
+            .expect("admin2");
+        let (_, member) = db
+            .register_user("Member", "member_u", "member@proton.me", "SuperSegura2026!", None, None)
+            .expect("member");
+
+        let group_id = db
+            .create_conversacion(
+                &owner.id,
+                "Grupo Echo",
+                "Test",
+                true,
+                &[admin1.id.clone(), admin2.id.clone(), member.id.clone()],
+            )
+            .expect("group");
+        db.change_member_role_authorized(&owner.id, &group_id, &admin1.id, "rol_admin")
+            .expect("promote admin1");
+        db.change_member_role_authorized(&owner.id, &group_id, &admin2.id, "rol_admin")
+            .expect("promote admin2");
+
+        // Timeout hierarchy: Admin CANNOT timeout another Admin or Owner, CAN timeout Member
+        assert!(db
+            .apply_timeout_authorized(&admin1.id, &group_id, &admin2.id, 60)
+            .is_err());
+        assert!(db
+            .apply_timeout_authorized(&admin1.id, &group_id, &owner.id, 60)
+            .is_err());
+        assert!(db
+            .apply_timeout_authorized(&admin1.id, &group_id, &member.id, 60)
+            .is_ok());
+        // Timed-out member CANNOT send messages
+        assert!(db
+            .insert_mensaje(&member.id, &group_id, "Intento hablar", None, "tipo_texto")
+            .is_err());
+        // Admin lifts timeout -> member CAN write again!
+        db.lift_timeout_authorized(&admin1.id, &group_id, &member.id)
+            .expect("lift timeout");
+        let m_ok = db
+            .insert_mensaje(&member.id, &group_id, "Ya puedo hablar", None, "tipo_texto")
+            .expect("member writes");
+
+        // Owner CAN timeout an Admin
+        assert!(db
+            .apply_timeout_authorized(&owner.id, &group_id, &admin1.id, 30)
+            .is_ok());
+
+        // Attachment SHA-256 deduplication + reference-counted deletion
+        let sample_hash = sha256_bytes_hex(b"identical-image-payload-10mb");
+        let blob_name = format!("blob_{sample_hash}.png");
+        db.record_attachment_dedup(
+            "att_1.png",
+            &group_id,
+            &owner.id,
+            "foto.png",
+            1024,
+            true,
+            &sample_hash,
+            &blob_name,
+        )
+        .expect("record att1");
+        let (reused, reused_storage) = db
+            .try_reuse_attachment_by_sha256(&owner.id, &group_id, &sample_hash, "foto_copia.png")
+            .expect("reuse query")
+            .expect("should deduplicate");
+        assert_eq!(reused_storage, blob_name);
+
+        let img_msg_1 = db
+            .insert_mensaje(
+                &owner.id,
+                &group_id,
+                "ATTACHMENT|/api/v1/attachments/att_1.png|foto.png|1024|",
+                None,
+                "medios",
+            )
+            .expect("img1");
+        let img_msg_2 = db
+            .insert_mensaje(
+                &owner.id,
+                &group_id,
+                &format!("ATTACHMENT|{}|foto_copia.png|1024|", reused.url),
+                None,
+                "medios",
+            )
+            .expect("img2");
+
+        // Deleting first unseen photo returns tombstone "Foto eliminada" and keeps blob (refcount == 1)
+        let (_, tomb1, orphan1) = db
+            .delete_mensaje_authorized(&owner.id, &img_msg_1.id)
+            .expect("del img1");
+        assert_eq!(tomb1, "Foto eliminada");
+        assert!(orphan1.is_none());
+
+        // Deleting second unseen photo drops refcount to 0 -> returns blob_name for physical deletion!
+        let (_, tomb2, orphan2) = db
+            .delete_mensaje_authorized(&owner.id, &img_msg_2.id)
+            .expect("del img2");
+        assert_eq!(tomb2, "Foto eliminada");
+        assert_eq!(orphan2.as_deref(), Some(blob_name.as_str()));
+
+        // Once another participant marks conversation read, author CANNOT delete that seen message
+        db.mark_conversation_read(&owner.id, &group_id).expect("read");
+        assert!(db.delete_mensaje_authorized(&member.id, &m_ok.id).is_err());
+
+        // Calendar past-date guard: yesterday MUST be rejected, today MUST succeed
+        let today = chrono::Local::now().date_naive();
+        let yesterday = today - chrono::Duration::days(1);
+        assert!(db
+            .insert_fecha_ocupada(
+                &owner.id,
+                &format!("{} 10:00", yesterday.format("%Y-%m-%d")),
+                &format!("{} 11:00", yesterday.format("%Y-%m-%d")),
+                "Pasado",
+            )
+            .is_err());
+        assert!(db
+            .insert_fecha_ocupada(
+                &owner.id,
+                &format!("{} 10:00", today.format("%Y-%m-%d")),
+                &format!("{} 11:00", today.format("%Y-%m-%d")),
+                "Hoy",
+            )
+            .is_ok());
+
         let _ = std::fs::remove_file(&tmp);
     }
 }

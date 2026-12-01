@@ -1193,6 +1193,74 @@ impl EchoSqliteDatabase {
         Ok(msg_id)
     }
 
+    /// Lists all locally muted conversations mapped to `Some(unix_timestamp_secs)` or `None` (indefinite mute).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if querying `CHATS_SILENCIADOS` fails.
+    pub fn list_muted_conversations(
+        &self,
+    ) -> DomainResult<std::collections::HashMap<String, Option<i64>>> {
+        let conn = self.open_connection()?;
+        let _ = conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS CHATS_SILENCIADOS (
+                id_conversacion TEXT PRIMARY KEY,
+                silenciado_hasta INTEGER
+            );",
+        );
+        let mut stmt = conn
+            .prepare("SELECT id_conversacion, silenciado_hasta FROM CHATS_SILENCIADOS")
+            .map_err(|e| sqlite_err("failed to prepare CHATS_SILENCIADOS query", &e))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))
+            .map_err(|e| sqlite_err("failed to query CHATS_SILENCIADOS", &e))?;
+        let mut out = std::collections::HashMap::new();
+        for item in rows {
+            let (cid, until) = item.map_err(|e| sqlite_err("failed to read CHATS_SILENCIADOS row", &e))?;
+            out.insert(cid, until);
+        }
+        Ok(out)
+    }
+
+    /// Mutes notifications for `conversacion_id` until `until_unix_secs` (`None` = indefinite).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if writing `CHATS_SILENCIADOS` fails.
+    pub fn set_conversation_mute(
+        &self,
+        conversacion_id: &str,
+        until_unix_secs: Option<i64>,
+    ) -> DomainResult<()> {
+        let conn = self.open_connection()?;
+        let _ = conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS CHATS_SILENCIADOS (
+                id_conversacion TEXT PRIMARY KEY,
+                silenciado_hasta INTEGER
+            );",
+        );
+        conn.execute(
+            "INSERT OR REPLACE INTO CHATS_SILENCIADOS (id_conversacion, silenciado_hasta) VALUES (?1, ?2)",
+            params![conversacion_id, until_unix_secs],
+        )
+        .map_err(|e| sqlite_err("failed to upsert CHATS_SILENCIADOS", &e))?;
+        Ok(())
+    }
+
+    /// Unmutes notifications for `conversacion_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError`] if deleting from `CHATS_SILENCIADOS` fails.
+    pub fn clear_conversation_mute(&self, conversacion_id: &str) -> DomainResult<()> {
+        let conn = self.open_connection()?;
+        let _ = conn.execute(
+            "DELETE FROM CHATS_SILENCIADOS WHERE id_conversacion = ?1",
+            params![conversacion_id],
+        );
+        Ok(())
+    }
+
     /// Returns the default local user identifier constant.
     #[must_use]
     pub const fn local_user_id() -> &'static str {

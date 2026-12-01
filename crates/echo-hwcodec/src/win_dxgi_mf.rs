@@ -11,9 +11,10 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use tracing::{debug, info, warn};
-use windows::core::{Interface, GUID, VARIANT};
+use windows::core::{Interface, GUID, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, E_FAIL, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
@@ -62,8 +63,8 @@ use windows::Win32::System::Com::{
 };
 
 use crate::{
-    CaptureStepOutput, GpuHardwareInfo, GpuVendor, HwEncodedPacket, PreviewRequest,
-    PreviewRgbaFrame, VideoCodecId,
+    CaptureStepOutput, GpuHardwareInfo, GpuVendor, HwEncodedPacket, MonitorDisplayInfo,
+    PreviewRequest, PreviewRgbaFrame, VideoCodecId,
 };
 
 const NV12_RING_SIZE: usize = 4;
@@ -110,10 +111,45 @@ fn utf16_null_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..len]).trim().to_owned()
 }
 
-fn find_primary_adapter_and_output() -> Result<(IDXGIAdapter1, IDXGIOutput1, String, GpuVendor, u32, u32), String> {
+struct DxgiMonitorCandidate {
+    adapter: IDXGIAdapter1,
+    output1: IDXGIOutput1,
+    adapter_name: String,
+    device_name: String,
+    vendor: GpuVendor,
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    refresh_rate_hz: u32,
+    is_primary: bool,
+}
+
+fn query_monitor_refresh_hz(device_name_utf16: &[u16]) -> u32 {
+    let mut devmode = DEVMODEW {
+        dmSize: u16::try_from(std::mem::size_of::<DEVMODEW>()).unwrap_or(0),
+        ..Default::default()
+    };
+    let ok = unsafe {
+        EnumDisplaySettingsW(
+            PCWSTR::from_raw(device_name_utf16.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut devmode,
+        )
+    }
+    .as_bool();
+    if ok && devmode.dmDisplayFrequency > 1 {
+        devmode.dmDisplayFrequency
+    } else {
+        60
+    }
+}
+
+fn collect_attached_dxgi_outputs() -> Result<Vec<DxgiMonitorCandidate>, String> {
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1 falló: {e}"))?;
 
+    let mut out = Vec::new();
     let mut adapter_idx = 0_u32;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
         adapter_idx += 1;
@@ -133,13 +169,100 @@ fn find_primary_adapter_and_output() -> Result<(IDXGIAdapter1, IDXGIOutput1, Str
                 let rect = out_desc.DesktopCoordinates;
                 let width = u32::try_from((rect.right - rect.left).max(1)).unwrap_or(1920);
                 let height = u32::try_from((rect.bottom - rect.top).max(1)).unwrap_or(1080);
-                let name = utf16_null_to_string(&desc.Description);
+                // Deduplicate in case multiple adapters expose the same desktop rect
+                if out.iter().any(|c: &DxgiMonitorCandidate| {
+                    c.left == rect.left
+                        && c.top == rect.top
+                        && c.width == width
+                        && c.height == height
+                }) {
+                    continue;
+                }
+                let refresh_rate_hz = query_monitor_refresh_hz(&out_desc.DeviceName);
+                let device_name = utf16_null_to_string(&out_desc.DeviceName);
+                let is_primary = rect.left == 0 && rect.top == 0;
+                let adapter_name = utf16_null_to_string(&desc.Description);
                 let vendor = vendor_from_pci_id(desc.VendorId);
-                return Ok((adapter, output1, name, vendor, width, height));
+                out.push(DxgiMonitorCandidate {
+                    adapter: adapter.clone(),
+                    output1,
+                    adapter_name,
+                    device_name,
+                    vendor,
+                    left: rect.left,
+                    top: rect.top,
+                    width,
+                    height,
+                    refresh_rate_hz,
+                    is_primary,
+                });
             }
         }
     }
-    Err("No se encontró ningún monitor DXGI activo en el sistema.".to_owned())
+
+    if out.is_empty() {
+        return Err("No se encontró ningún monitor DXGI activo en el sistema.".to_owned());
+    }
+
+    // Primary monitor always first (Monitor 1), followed by remaining monitors left-to-right, top-to-bottom.
+    out.sort_by_key(|c| (!c.is_primary, c.left, c.top));
+    Ok(out)
+}
+
+fn find_adapter_and_output_for_monitor(
+    monitor_index: usize,
+) -> Result<(IDXGIAdapter1, IDXGIOutput1, String, GpuVendor, u32, u32), String> {
+    let mut candidates = collect_attached_dxgi_outputs()?;
+    let chosen_idx = if monitor_index < candidates.len() {
+        monitor_index
+    } else {
+        0
+    };
+    let chosen = candidates.swap_remove(chosen_idx);
+    Ok((
+        chosen.adapter,
+        chosen.output1,
+        chosen.adapter_name,
+        chosen.vendor,
+        chosen.width,
+        chosen.height,
+    ))
+}
+
+fn find_primary_adapter_and_output(
+) -> Result<(IDXGIAdapter1, IDXGIOutput1, String, GpuVendor, u32, u32), String> {
+    find_adapter_and_output_for_monitor(0)
+}
+
+/// Enumerates all active Windows desktop monitors along with their exact native resolution
+/// and current refresh rate in Hz via DXGI + `EnumDisplaySettingsW`.
+///
+/// Runs on a dedicated short-lived MTA thread so the caller's GUI STA thread is never altered.
+pub fn enumerate_monitors() -> Vec<MonitorDisplayInfo> {
+    std::thread::Builder::new()
+        .name("echo-monitor-probe".to_owned())
+        .spawn(|| {
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let Ok(candidates) = collect_attached_dxgi_outputs() else {
+                return Vec::new();
+            };
+            candidates
+                .into_iter()
+                .enumerate()
+                .map(|(idx, c)| MonitorDisplayInfo {
+                    index: idx,
+                    name: format!("Monitor {}", idx + 1),
+                    device_name: c.device_name,
+                    width: c.width,
+                    height: c.height,
+                    refresh_rate_hz: c.refresh_rate_hz,
+                    is_primary: c.is_primary || idx == 0,
+                })
+                .collect()
+        })
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default()
 }
 
 fn enum_mfts(
@@ -1122,6 +1245,7 @@ pub struct WinHwScreenPipeline {
 
 impl WinHwScreenPipeline {
     pub fn new(
+        monitor_index: usize,
         target_w: u32,
         target_h: u32,
         fps: u32,
@@ -1131,7 +1255,7 @@ impl WinHwScreenPipeline {
         ensure_mf_initialized()?;
 
         let (adapter, output1, adapter_name, vendor, native_w, native_h) =
-            find_primary_adapter_and_output()?;
+            find_adapter_and_output_for_monitor(monitor_index)?;
         let (device, ctx, dxgi_mgr) = create_d3d11_device_for_adapter(&adapter)?;
 
         // Hardware video codecs require even dimensions; AMD/Intel AV1 hardware MFTs require

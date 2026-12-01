@@ -1070,3 +1070,236 @@ fn parse_hex_color(hex: &str) -> Color {
         _ => AURA_INDIGO,
     }
 }
+
+/// Echo's signature bluish speaking surface tint (`#1A1E42`) toward which call mosaic tiles smoothly animate when someone speaks.
+pub const CALL_SPEAKING_TILE_BLUE: Color = Color::from_rgb(0.106, 0.125, 0.275);
+
+/// Echo Glass pill capsule housing the animated 2D/3D Call Mode switch and multi-monitor switch.
+#[must_use]
+pub fn call_mode_pill_shell_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(TOP_NAV_SURFACE)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: composite_over(TOP_NAV_SURFACE, Color::WHITE, 0.10),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+    }
+}
+
+/// Transparent segment button sitting on top of the spring-animated pill focus Canvas
+/// (uses whisper-soft `0.005` linear hover alpha identical to the top navigation pill).
+pub fn call_pill_segment_button_style(
+    is_active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if !is_active && hovered {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.005)
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if is_active || hovered {
+                Color::WHITE
+            } else {
+                TEXT_ZINC_500
+            },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// Subtle grouped Echo Glass container for bottom call dock sections (Retransmisión, Audio, Cámara, Controles).
+#[must_use]
+pub fn call_dock_group_style(_theme: &Theme) -> container::Style {
+    let bg = composite_over(ISLAND_SURFACE, Color::WHITE, 0.028);
+    let border = composite_over(bg, Color::WHITE, 0.085);
+    container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 16.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Styled dropdown trigger button in the call dock with subtle colored accent & open glow.
+pub fn call_dropdown_trigger_style(
+    is_open: bool,
+    accent: Color,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let base = composite_over(ISLAND_SURFACE, Color::WHITE, 0.04);
+        let bg = if is_open {
+            composite_over(base, accent, 0.16)
+        } else if hovered {
+            composite_over(base, accent, 0.08)
+        } else {
+            base
+        };
+        let border_col = if is_open {
+            composite_over(bg, accent, 0.52)
+        } else if hovered {
+            composite_over(bg, Color::WHITE, 0.16)
+        } else {
+            composite_over(bg, Color::WHITE, 0.09)
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: 11.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// Animated floating Echo Glass popover container for call dropdown menus.
+pub fn call_dropdown_popover_style(t: f32) -> impl Fn(&Theme) -> container::Style {
+    let k = t.clamp(0.0, 1.0);
+    let bg = composite_over(TOP_NAV_SURFACE, AURA_INDIGO, 0.04);
+    let border = composite_over(bg, Color::WHITE, 0.14);
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color { a: 0.98 * k, ..bg })),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: Color { a: k, ..border },
+            width: 1.0,
+            radius: 16.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.68 * k),
+            offset: Vector::new(0.0, 10.0 * k),
+            blur_radius: 28.0 * k,
+        },
+    }
+}
+
+/// Selectable row item inside a styled call dropdown popover.
+pub fn call_dropdown_option_style(
+    is_selected: bool,
+    accent: Color,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let base = composite_over(TOP_NAV_SURFACE, AURA_INDIGO, 0.04);
+        let bg = if is_selected {
+            composite_over(base, accent, 0.22)
+        } else if hovered {
+            composite_over(base, Color::WHITE, 0.07)
+        } else {
+            Color::TRANSPARENT
+        };
+        let border_col = if is_selected {
+            composite_over(bg, accent, 0.45)
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if is_selected { Color::WHITE } else { TEXT_PRIMARY },
+            border: Border {
+                color: border_col,
+                width: if is_selected { 1.0 } else { 0.0 },
+                radius: 10.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// Visual tone for circular quick-control buttons in the bottom call dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallActionTone {
+    /// Neutral dark glass button (inactive / default).
+    Neutral,
+    /// Emerald green button (active call / unmuted / start call).
+    Emerald,
+    /// Resonance cyan button (actively sharing screen).
+    Cyan,
+    /// Harmonic amber button (mic muted).
+    Amber,
+    /// Crimson button (deafened / hang up).
+    Crimson,
+}
+
+/// Tactile rounded-full quick-control button for Mute, Deafen, Screen Share, and Call/Hangup.
+pub fn call_quick_action_button_style(
+    tone: CallActionTone,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let base = composite_over(ISLAND_SURFACE, Color::WHITE, 0.05);
+        let (bg, border, text_col) = match tone {
+            CallActionTone::Neutral => {
+                let b = if hovered {
+                    composite_over(base, Color::WHITE, 0.10)
+                } else {
+                    base
+                };
+                (b, composite_over(b, Color::WHITE, 0.12), TEXT_PRIMARY)
+            }
+            CallActionTone::Emerald => {
+                let b = composite_over(base, ACCENT_EMERALD_SYNC, if hovered { 0.34 } else { 0.22 });
+                (b, composite_over(b, ACCENT_EMERALD_SYNC, 0.55), ACCENT_EMERALD_SYNC)
+            }
+            CallActionTone::Cyan => {
+                let b = composite_over(base, ACCENT_RESONANCE_CYAN, if hovered { 0.34 } else { 0.22 });
+                (b, composite_over(b, ACCENT_RESONANCE_CYAN, 0.55), ACCENT_RESONANCE_CYAN)
+            }
+            CallActionTone::Amber => {
+                let b = composite_over(base, ACCENT_HARMONIC_AMBER, if hovered { 0.34 } else { 0.22 });
+                (b, composite_over(b, ACCENT_HARMONIC_AMBER, 0.55), ACCENT_HARMONIC_AMBER)
+            }
+            CallActionTone::Crimson => {
+                let b = composite_over(base, ACCENT_CRIMSON, if hovered { 0.36 } else { 0.24 });
+                (b, composite_over(b, ACCENT_CRIMSON, 0.58), ACCENT_CRIMSON)
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: text_col,
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// Dark translucent name capsule overlaid at the bottom of an active webcam / screen-share mosaic tile.
+#[must_use]
+pub fn call_tile_name_pill_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.05, 0.055, 0.08, 0.78))),
+        text_color: Some(Color::WHITE),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    }
+}

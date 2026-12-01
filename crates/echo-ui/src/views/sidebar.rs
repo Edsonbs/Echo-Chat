@@ -635,6 +635,7 @@ fn render_conversation_cards(
             TEXT_ZINC_500
         };
 
+        let is_muted_notif = state.is_conversation_muted_now(&conv.id);
         let mut title_row = row![
             text(display_title)
                 .size(14)
@@ -642,9 +643,16 @@ fn render_conversation_cards(
                 .wrapping(text::Wrapping::None),
             Space::with_width(6),
             kind_icon,
-            Space::with_width(Length::Fill),
         ]
         .align_y(Alignment::Center);
+
+        if is_muted_notif {
+            title_row = title_row
+                .push(Space::with_width(5))
+                .push(Icon::BellOff.view(11.0, TEXT_ZINC_500));
+        }
+
+        title_row = title_row.push(Space::with_width(Length::Fill));
 
         if !time_label.is_empty() {
             title_row = title_row.push(

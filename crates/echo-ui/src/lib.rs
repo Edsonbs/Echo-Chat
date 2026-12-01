@@ -8,6 +8,7 @@
 pub mod app;
 pub mod icons;
 pub mod message;
+pub mod mosaic_layout;
 pub mod responsive;
 pub mod session;
 pub mod slide_transition;
@@ -235,5 +236,105 @@ mod tests {
             },
         );
         assert!(handle.is_some());
+    }
+
+    #[test]
+    fn call_ui_hardware_limits_mosaic_grid_and_pip_gravity_work_accurately() {
+        use crate::mosaic_layout::compute_mosaic_grid_slots;
+        use crate::state::{CallPipState, PipCorner};
+        use echo_media::capture::{
+            supported_codec_options, GpuHardwareInfo, GpuVendor, VideoCodecId,
+        };
+        use echo_storage::models::ConfiguracionDispositivoRecord;
+
+        // 1. Dynamic FPS cap based on monitor Hz (always capped at 120 FPS)
+        assert_eq!(
+            ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(144),
+            vec![24, 30, 60, 90, 120]
+        );
+        assert_eq!(
+            ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(120),
+            vec![24, 30, 60, 90, 120]
+        );
+        assert_eq!(
+            ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(75),
+            vec![24, 30, 60]
+        );
+        assert_eq!(
+            ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(60),
+            vec![24, 30, 60]
+        );
+        assert_eq!(
+            ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(30),
+            vec![24, 30]
+        );
+
+        // 2. Resolution strictly capped at monitor native (never above native, never below 720p)
+        let cfg = ConfiguracionDispositivoRecord {
+            id: "test".to_owned(),
+            gpu_nombre: "Test GPU".to_owned(),
+            codec_preferido: "H.265 (HEVC)".to_owned(),
+            monitor_ancho_nativo: 1920,
+            monitor_alto_nativo: 1080,
+            res_captura_ancho: 1920,
+            res_captura_alto: 1080,
+            fps: 60,
+            bitrate_mbps: 12,
+            audio_sample_rate_hz: 48_000,
+            audio_bit_depth: 24,
+            modo_audio_llamada: "2D".to_owned(),
+            fecha_sondeo: String::new(),
+        };
+        let presets = cfg.aspect_ratio_presets();
+        assert_eq!(presets[0].0, 1920);
+        assert_eq!(presets[0].1, 1080);
+        assert!(presets.iter().all(|(w, h, _)| *w <= 1920 && *h <= 1080 && *h >= 720));
+
+        let (cw, ch, clamped_hi) = cfg.compute_from_height(2160);
+        assert_eq!((cw, ch, clamped_hi), (1920, 1080, true));
+        let (lw, lh, clamped_lo) = cfg.compute_from_height(480);
+        assert_eq!((lw, lh, clamped_lo), (1280, 720, true));
+
+        // 3. Hardware codec dropdown strictly reflects detected GPU encoders (or CPU fallback)
+        assert_eq!(supported_codec_options(None), vec!["CPU (Software)"]);
+        let gpu = GpuHardwareInfo {
+            adapter_name: "Test Radeon".to_owned(),
+            vendor: GpuVendor::Amd,
+            supported_hw_encoders: vec![VideoCodecId::Av1, VideoCodecId::Hevc, VideoCodecId::H264],
+            primary_width: 1920,
+            primary_height: 1080,
+        };
+        assert_eq!(
+            supported_codec_options(Some(&gpu)),
+            vec!["AV1", "H.265 (HEVC)", "H.264"]
+        );
+
+        // 4. Discord-style animated mosaic grid layout (1..6 tiles, centered bottom row for 3)
+        let s1 = compute_mosaic_grid_slots(1, 1.6);
+        assert_eq!(s1.len(), 1);
+        assert!((s1[0].width - 1.0).abs() < 1e-4 && (s1[0].height - 1.0).abs() < 1e-4);
+
+        let s3 = compute_mosaic_grid_slots(3, 1.6);
+        assert_eq!(s3.len(), 3);
+        // Third tile centered on row 2 (`x == 0.25, w == 0.5`)
+        assert!((s3[2].x - 0.25).abs() < 1e-4 && (s3[2].width - 0.5).abs() < 1e-4);
+
+        for n in 1..=6 {
+            let slots = compute_mosaic_grid_slots(n, 1.6);
+            assert_eq!(slots.len(), n);
+            for r in slots {
+                assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.width <= 1.001 && r.y + r.height <= 1.001);
+            }
+        }
+
+        // 5. PiP flick inertia projects cleanly to target corner
+        let corner = CallPipState::project_inertia_corner(
+            200.0, 200.0, 2400.0, 1800.0, 1280.0, 720.0, 280.0, 158.0,
+        );
+        assert_eq!(corner, PipCorner::BottomRight);
+        let corner_tl = CallPipState::project_inertia_corner(
+            600.0, 400.0, -2400.0, -1800.0, 1280.0, 720.0, 280.0, 158.0,
+        );
+        assert_eq!(corner_tl, PipCorner::TopLeft);
     }
 }

@@ -3,10 +3,13 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use echo_net::protocol::{AuthResponse, MensajeDto, ParticipanteDto, UsuarioDto, WorkspaceSnapshotDto};
+use echo_net::protocol::{
+    AuthChallengeResponse, AuthResponse, AuthStepResponse, DeleteMessageResponse, MensajeDto,
+    ParticipanteDto, UsuarioDto, WorkspaceSnapshotDto,
+};
 use echo_unfurl::UnfurledLinkCard;
 
-use crate::state::{AuthTab, CallFullscreenTarget};
+use crate::state::{ActiveCallDropdown, AuthTab, CallFullscreenTarget};
 use crate::updater::UpdateReleaseInfo;
 
 /// Primary view mode inside the main two-island container.
@@ -56,6 +59,13 @@ pub enum ContextMenuTarget {
         file_path: String,
         /// Original friendly filename (`captura.png`).
         file_name: String,
+    },
+    /// Right-click on a participant inside the Call mosaic (per-user volume, local mute, kick, mute/deafen, timeout).
+    CallParticipant {
+        /// Target participant user ID (`USUARIOS.id`).
+        user_id: String,
+        /// Target participant `@handle`.
+        handle: String,
     },
 }
 
@@ -491,7 +501,19 @@ pub enum EchoUiMessage {
     SubmitLogin,
     /// Submits new account registration to `/api/v1/auth/register`.
     SubmitRegister,
-    /// Async result of login or registration.
+    /// Async result of login or registration (`/auth/login` or `/auth/register` -> 2FA challenge or direct session).
+    AuthStepResult(Result<AuthStepResponse, String>),
+    /// Updates the 6-digit email verification code input.
+    AuthVerifyCodeInputChanged(String),
+    /// Submits the 6-digit email verification code to `/api/v1/auth/verify-code`.
+    SubmitAuthVerifyCode,
+    /// Requests a fresh 6-digit email verification code from `/api/v1/auth/resend-code`.
+    ResendAuthVerifyCode,
+    /// Async result of resending a verification code.
+    AuthResendResult(Result<AuthChallengeResponse, String>),
+    /// Cancels email verification and returns to the Login/Register form.
+    CancelAuthVerification,
+    /// Async result of verified login or registration.
     AuthResult(Result<AuthResponse, String>),
     /// Async validation result of a persisted session loaded from disk on startup.
     SavedSessionValidated(Result<UsuarioDto, String>),
@@ -542,6 +564,46 @@ pub enum EchoUiMessage {
     RefreshMicrophones,
     /// Selects a specific OS microphone by name (`None` = OS system default).
     SelectMicrophone(Option<String>),
+    /// Selects a specific OS audio output device (headphones/speakers) by name (`None` = OS default).
+    SelectAudioOutput(Option<String>),
+    /// Selects which connected desktop monitor (`0..N`) to capture when sharing screen.
+    SelectScreenMonitor(usize),
+    /// Re-scans connected monitors, microphones, audio outputs, and webcams in one tap.
+    RefreshCallDevices,
+    /// Collapses or expands the right-side 3D Spatial Room panel smoothly with spring glide physics.
+    ToggleSpatialPanel,
+    /// Opens or toggles one of the styled bottom-dock call dropdown menus.
+    ToggleCallDropdown(ActiveCallDropdown),
+    /// Closes any currently open call dock dropdown menu.
+    CloseCallDropdown,
+    /// Updates the floating PiP window position while the user drags it across the fullscreen stream.
+    PipDragMoved {
+        /// Current left X coordinate of the PiP window inside the fullscreen canvas.
+        x: f32,
+        /// Current top Y coordinate of the PiP window inside the fullscreen canvas.
+        y: f32,
+    },
+    /// Releases the floating PiP window with pointer flick velocity so spring gravity snaps it to the nearest corner.
+    PipDragReleased {
+        /// Release left X coordinate of the PiP window.
+        x: f32,
+        /// Release top Y coordinate of the PiP window.
+        y: f32,
+        /// Horizontal release velocity in logical px/s.
+        vx: f32,
+        /// Vertical release velocity in logical px/s.
+        vy: f32,
+        /// Fullscreen stage width in logical pixels.
+        stage_w: f32,
+        /// Fullscreen stage height in logical pixels.
+        stage_h: f32,
+    },
+    /// Resizes the floating PiP overlay width (clamped to `160..=520` px).
+    PipResizeTo(f32),
+    /// Toggles whether the floating PiP camera/screen window is hidden or visible in fullscreen.
+    TogglePipHidden,
+    /// Swaps the fullscreen stream and the floating PiP stream (e.g. Screen fullscreen <-> Camera fullscreen).
+    SwapFullscreenAndPip,
     /// Opens a live call webcam or screen-share stream in full-window view.
     OpenCallVideoFullscreen(CallFullscreenTarget),
     /// Exits full-window call video view back to the call room.
@@ -660,4 +722,59 @@ pub enum EchoUiMessage {
     UpdateInstallFinished(Result<(), String>),
     /// Dismisses the floating update prompt for the current session (remains accessible in "Mi Perfil").
     DismissUpdateBanner,
+
+    // ---------------- CALL HEADER HERO MORPH, MODERATION, NOTIFICATIONS & CALENDAR SLIDE ----------------
+    /// Opens the Group Info & Members modal from the top-left Call header pill using hero-morph zoom.
+    OpenCallGroupInfoModal,
+    /// Toggles local-only mute ("Silenciar para mí") for a specific peer in the call.
+    ToggleLocalMutePeer(String),
+    /// Kicks a participant from the current call (allowed for any group member; target can rejoin immediately).
+    KickFromCall(String),
+    /// Remotely mutes or unmutes a participant's microphone on their client (Admin/Owner only; target can unmute self).
+    RemoteMuteCallParticipant {
+        /// Target participant user ID.
+        user_id: String,
+        /// `true` to mute, `false` to unmute.
+        muted: bool,
+    },
+    /// Remotely deafens or undeafens a participant on their client (Admin/Owner only; target can undeafen self).
+    RemoteDeafenCallParticipant {
+        /// Target participant user ID.
+        user_id: String,
+        /// `true` to deafen, `false` to undeafen.
+        deafened: bool,
+    },
+    /// Updates the 10-level discrete temporary timeout duration slider (`0..=9`).
+    TimeoutSliderChanged(u8),
+    /// Applies a persistent temporary timeout (kicks from call + blocks rejoin & chat until expiry).
+    ApplyMemberTimeout {
+        /// Target group conversation ID.
+        conv_id: String,
+        /// Target member user ID.
+        user_id: String,
+        /// Discrete level (`0..=9`).
+        level: u8,
+    },
+    /// Removes an active temporary timeout so the member can immediately chat and rejoin calls.
+    LiftMemberTimeout {
+        /// Target group conversation ID.
+        conv_id: String,
+        /// Target member user ID.
+        user_id: String,
+    },
+    /// Mutes desktop notifications for a conversation for `duration_secs` (`None` = indefinitely).
+    MuteConversationNotifications {
+        /// Target conversation ID.
+        conv_id: String,
+        /// Duration in seconds (`None` = indefinite).
+        duration_secs: Option<i64>,
+    },
+    /// Re-enables desktop notifications for a previously muted conversation.
+    UnmuteConversationNotifications(String),
+    /// Async result after deleting an unseen message within 5 minutes.
+    DeleteMessageFinished(Result<DeleteMessageResponse, String>),
+    /// Callback carrying the exact laid-out rectangle of the monthly calendar grid for horizontal month slide.
+    CalendarSlideBoundsReady(u64, Option<iced::Rectangle>),
+    /// Callback carrying the window screenshot of the outgoing calendar month for horizontal slide.
+    CalendarSlideScreenshotReady(u64, Option<iced::window::Screenshot>),
 }

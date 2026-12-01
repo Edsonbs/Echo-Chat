@@ -7,20 +7,39 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{Duration, Local};
+use chrono::{Duration, Local, NaiveDate, NaiveDateTime};
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::models::{
-    AmigoDto, ConversacionDto, EstadoDto, FechaOcupadaDto, HorarioSemanalDto, MensajeDto,
-    ParticipanteDto, ProveedorCalendarioDto, SolicitudDto, UsuarioDto, WorkspaceSnapshotDto,
+    AmigoDto, ConversacionDto, EstadoDto, ExpulsionTemporalDto, FechaOcupadaDto,
+    HorarioSemanalDto, MensajeDto, ParticipanteDto, ProveedorCalendarioDto, SolicitudDto,
+    UploadAttachmentResponse, UsuarioDto, WorkspaceSnapshotDto,
 };
-use crate::schema::{seed_static_catalogs, SERVER_SCHEMA_DDL};
+use crate::schema::{run_schema_migrations, seed_static_catalogs, SERVER_SCHEMA_DDL};
 use crate::security::{
-    dummy_password_check, generate_session_token, hash_password, hash_token,
-    validate_display_name, validate_email, validate_handle, validate_password, MAX_MESSAGE_LEN,
-    SESSION_LIFETIME_DAYS,
+    dummy_password_check, generate_session_token, generate_verification_code, hash_password,
+    hash_token, is_valid_timeout_duration, validate_display_name, validate_handle,
+    validate_password, validate_popular_email, MAX_DELETE_MESSAGE_SECS, MAX_MESSAGE_LEN,
+    SESSION_LIFETIME_DAYS, VERIFICATION_CODE_TTL_SECS,
 };
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingRegisterPayload {
+    nombre: String,
+    id_publico: String,
+    correo: String,
+    pw_hash: String,
+    descripcion: Option<String>,
+    url_foto_perfil: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingLoginPayload {
+    user_id: String,
+    nombre: String,
+}
 
 /// Server error carrying HTTP status code semantics + safe user-facing Spanish message.
 #[derive(Debug)]
@@ -100,6 +119,7 @@ impl ServerDb {
         .map_err(|e| format!("failed to configure SQLite PRAGMAs: {e}"))?;
         conn.execute_batch(SERVER_SCHEMA_DDL)
             .map_err(|e| format!("failed to apply schema DDL: {e}"))?;
+        run_schema_migrations(&conn);
         seed_static_catalogs(&conn)
             .map_err(|e| format!("failed to seed static lookup catalogs: {e}"))?;
 
@@ -116,10 +136,13 @@ impl ServerDb {
     }
 
     // -------------------------------------------------------------------------
-    // AUTHENTICATION & SESSIONS (Argon2id + SHA-256 hashed 256-bit bearer tokens)
+    // AUTHENTICATION, EMAIL 2FA CHALLENGES & SESSIONS
     // -------------------------------------------------------------------------
 
-    pub fn register_user(
+    /// Validates registration inputs (including server-side popular email domain allowlist),
+    /// hashes the password with Argon2id, stores a 10-minute verification challenge in SQLite,
+    /// and returns `(challenge_id, clean_email, clean_name, raw_6_digit_code)`.
+    pub fn create_register_challenge(
         &self,
         nombre: &str,
         id_publico: &str,
@@ -127,10 +150,10 @@ impl ServerDb {
         contrasena: &str,
         descripcion: Option<&str>,
         url_foto_perfil: Option<&str>,
-    ) -> DbResult<(String, UsuarioDto)> {
+    ) -> DbResult<(String, String, String, String)> {
         let clean_name = validate_display_name(nombre).map_err(ApiError::bad_request)?;
         let clean_handle = validate_handle(id_publico).map_err(ApiError::bad_request)?;
-        let clean_email = validate_email(correo).map_err(ApiError::bad_request)?;
+        let clean_email = validate_popular_email(correo).map_err(ApiError::bad_request)?;
         validate_password(contrasena).map_err(ApiError::bad_request)?;
 
         let clean_bio = descripcion
@@ -143,10 +166,23 @@ impl ServerDb {
             .to_owned();
 
         let pw_hash = hash_password(contrasena).map_err(ApiError::internal)?;
-        let user_id = format!("usr_{}", Uuid::now_v7().simple());
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let payload = PendingRegisterPayload {
+            nombre: clean_name.clone(),
+            id_publico: clean_handle.clone(),
+            correo: clean_email.clone(),
+            pw_hash,
+            descripcion: clean_bio,
+            url_foto_perfil: avatar,
+        };
+        let payload_json = serde_json::to_string(&payload)
+            .map_err(|_| ApiError::internal("Error preparando verificación."))?;
 
         let conn = self.lock_conn()?;
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let _ = conn.execute(
+            "DELETE FROM CODIGOS_VERIFICACION WHERE expira_en <= ?1",
+            params![now_str],
+        );
 
         let exists: i64 = conn
             .query_row(
@@ -161,59 +197,46 @@ impl ServerDb {
             ));
         }
 
-        conn.execute(
-            "INSERT INTO USUARIOS (
-                id, nombre, correo, contrasena, fecha_creacion,
-                descripcion, estado, url_foto_perfil, id_publico, ultima_conexion
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'est_online', ?7, ?8, ?5)",
-            params![
-                user_id,
-                clean_name,
-                clean_email,
-                pw_hash,
-                now_str,
-                clean_bio,
-                avatar,
-                clean_handle,
-            ],
-        )
-        .map_err(|_| ApiError::conflict("No se pudo registrar el usuario (datos duplicados)."))?;
-
-        let raw_token = generate_session_token();
-        let token_hash = hash_token(&raw_token);
-        let expires = (Local::now() + Duration::days(SESSION_LIFETIME_DAYS))
+        let challenge_id = format!("ver_{}", Uuid::now_v7().simple());
+        let code = generate_verification_code();
+        let code_hash = hash_token(&format!("{challenge_id}:{code}"));
+        let expires = (Local::now() + Duration::seconds(VERIFICATION_CODE_TTL_SECS))
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
 
         conn.execute(
-            "INSERT INTO SESIONES (token_hash, id_usuario, creado_en, expira_en, revocado)
-             VALUES (?1, ?2, ?3, ?4, 0)",
-            params![token_hash, user_id, now_str, expires],
+            "INSERT INTO CODIGOS_VERIFICACION (id, correo, proposito, codigo_hash, payload_json, expira_en, intentos, creado_en)
+             VALUES (?1, ?2, 'register', ?3, ?4, ?5, 0, ?6)",
+            params![challenge_id, clean_email, code_hash, payload_json, expires, now_str],
         )
-        .map_err(|_| ApiError::internal("No se pudo crear la sesión."))?;
+        .map_err(|_| ApiError::internal("No se pudo iniciar la verificación de registro."))?;
 
-        let user = query_usuario_by_id(&conn, &user_id)?;
-        Ok((raw_token, user))
+        Ok((challenge_id, clean_email, clean_name, code))
     }
 
-    pub fn login_user(&self, correo: &str, contrasena: &str) -> DbResult<(String, UsuarioDto)> {
-        let clean_email = correo.trim().to_lowercase();
-        if clean_email.is_empty() || contrasena.is_empty() || contrasena.len() > 128 {
+    /// Verifies email/handle + Argon2id password and creates a 10-minute login 2FA email challenge.
+    /// Returns `(challenge_id, user_email, user_name, raw_6_digit_code)`.
+    pub fn create_login_challenge(
+        &self,
+        correo: &str,
+        contrasena: &str,
+    ) -> DbResult<(String, String, String, String)> {
+        let clean_input = correo.trim().to_lowercase();
+        if clean_input.is_empty() || contrasena.is_empty() || contrasena.len() > 128 {
             dummy_password_check("invalid");
             return Err(ApiError::unauthorized("Credenciales inválidas."));
         }
 
         let conn = self.lock_conn()?;
-        let row_opt: Option<(String, String)> = conn
+        let row_opt: Option<(String, String, String, String)> = conn
             .query_row(
-                "SELECT id, contrasena FROM USUARIOS WHERE LOWER(correo) = ?1 OR LOWER(id_publico) = ?1 LIMIT 1",
-                params![clean_email],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT id, nombre, correo, contrasena FROM USUARIOS WHERE LOWER(correo) = ?1 OR LOWER(id_publico) = ?1 LIMIT 1",
+                params![clean_input],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
 
-        let Some((user_id, stored_hash)) = row_opt else {
-            // Constant-time mitigation against timing enumeration
+        let Some((user_id, user_name, user_email, stored_hash)) = row_opt else {
             dummy_password_check(contrasena);
             return Err(ApiError::unauthorized("Credenciales inválidas."));
         };
@@ -223,6 +246,186 @@ impl ServerDb {
         }
 
         let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let _ = conn.execute(
+            "DELETE FROM CODIGOS_VERIFICACION WHERE expira_en <= ?1",
+            params![now_str],
+        );
+
+        let challenge_id = format!("ver_{}", Uuid::now_v7().simple());
+        let code = generate_verification_code();
+        let code_hash = hash_token(&format!("{challenge_id}:{code}"));
+        let expires = (Local::now() + Duration::seconds(VERIFICATION_CODE_TTL_SECS))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let payload_json = serde_json::to_string(&PendingLoginPayload {
+            user_id,
+            nombre: user_name.clone(),
+        })
+        .map_err(|_| ApiError::internal("Error preparando verificación."))?;
+
+        conn.execute(
+            "INSERT INTO CODIGOS_VERIFICACION (id, correo, proposito, codigo_hash, payload_json, expira_en, intentos, creado_en)
+             VALUES (?1, ?2, 'login', ?3, ?4, ?5, 0, ?6)",
+            params![challenge_id, user_email, code_hash, payload_json, expires, now_str],
+        )
+        .map_err(|_| ApiError::internal("No se pudo iniciar la verificación de inicio de sesión."))?;
+
+        Ok((challenge_id, user_email, user_name, code))
+    }
+
+    /// Regenerates a fresh 6-digit 10-minute verification code for an existing pending challenge.
+    /// Returns `(purpose, email, display_name, new_raw_code)`.
+    pub fn resend_auth_challenge(
+        &self,
+        challenge_id: &str,
+    ) -> DbResult<(String, String, String, String)> {
+        let conn = self.lock_conn()?;
+        let (correo, proposito, payload_json): (String, String, String) = conn
+            .query_row(
+                "SELECT correo, proposito, payload_json FROM CODIGOS_VERIFICACION WHERE id = ?1",
+                params![challenge_id.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| {
+                ApiError::not_found("La sesión de verificación ha caducado. Vuelve a intentarlo.")
+            })?;
+
+        let display_name = if proposito == "register" {
+            serde_json::from_str::<PendingRegisterPayload>(&payload_json)
+                .map(|p| p.nombre)
+                .unwrap_or_else(|_| "Usuario".to_owned())
+        } else {
+            serde_json::from_str::<PendingLoginPayload>(&payload_json)
+                .map(|p| p.nombre)
+                .unwrap_or_else(|_| "Usuario".to_owned())
+        };
+
+        let code = generate_verification_code();
+        let code_hash = hash_token(&format!("{}:{code}", challenge_id.trim()));
+        let expires = (Local::now() + Duration::seconds(VERIFICATION_CODE_TTL_SECS))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        conn.execute(
+            "UPDATE CODIGOS_VERIFICACION SET codigo_hash = ?1, expira_en = ?2, intentos = 0 WHERE id = ?3",
+            params![code_hash, expires, challenge_id.trim()],
+        )
+        .map_err(|_| ApiError::internal("Error actualizando el código de verificación."))?;
+
+        Ok((proposito, correo, display_name, code))
+    }
+
+    /// Deletes a pending verification challenge (e.g. if SMTP delivery fails so no stale row lingers).
+    pub fn delete_auth_challenge(&self, challenge_id: &str) {
+        if let Ok(conn) = self.lock_conn() {
+            let _ = conn.execute(
+                "DELETE FROM CODIGOS_VERIFICACION WHERE id = ?1",
+                params![challenge_id],
+            );
+        }
+    }
+
+    /// Verifies the 6-digit email code (max 5 attempts, 10-minute expiry), completes pending
+    /// registration or login, and returns the fresh bearer session `(raw_token, UsuarioDto)`.
+    pub fn verify_auth_challenge(
+        &self,
+        challenge_id: &str,
+        raw_code: &str,
+    ) -> DbResult<(String, UsuarioDto)> {
+        let clean_id = challenge_id.trim();
+        let clean_code: String = raw_code.chars().filter(char::is_ascii_digit).collect();
+        if clean_id.is_empty() || clean_code.len() != 6 {
+            return Err(ApiError::bad_request(
+                "Introduce el código numérico de 6 dígitos enviado a tu correo.",
+            ));
+        }
+
+        let conn = self.lock_conn()?;
+        let (proposito, expected_hash, payload_json, expira_en, intentos): (
+            String,
+            String,
+            String,
+            String,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT proposito, codigo_hash, payload_json, expira_en, intentos
+                   FROM CODIGOS_VERIFICACION WHERE id = ?1",
+                params![clean_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|_| {
+                ApiError::unauthorized("Código inválido o expirado. Solicita uno nuevo.")
+            })?;
+
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        if expira_en <= now_str {
+            let _ = conn.execute(
+                "DELETE FROM CODIGOS_VERIFICACION WHERE id = ?1",
+                params![clean_id],
+            );
+            return Err(ApiError::unauthorized(
+                "El código de verificación ha caducado (10 min). Solicita un código nuevo.",
+            ));
+        }
+        if intentos >= 5 {
+            let _ = conn.execute(
+                "DELETE FROM CODIGOS_VERIFICACION WHERE id = ?1",
+                params![clean_id],
+            );
+            return Err(ApiError::unauthorized(
+                "Demasiados intentos fallidos. Solicita un nuevo código.",
+            ));
+        }
+
+        let provided_hash = hash_token(&format!("{clean_id}:{clean_code}"));
+        if provided_hash != expected_hash {
+            let _ = conn.execute(
+                "UPDATE CODIGOS_VERIFICACION SET intentos = intentos + 1 WHERE id = ?1",
+                params![clean_id],
+            );
+            return Err(ApiError::unauthorized("Código de verificación incorrecto."));
+        }
+
+        let _ = conn.execute(
+            "DELETE FROM CODIGOS_VERIFICACION WHERE id = ?1",
+            params![clean_id],
+        );
+
+        let user_id = if proposito == "register" {
+            let pending: PendingRegisterPayload = serde_json::from_str(&payload_json)
+                .map_err(|_| ApiError::internal("Datos de registro pendientes inválidos."))?;
+            let uid = format!("usr_{}", Uuid::now_v7().simple());
+            conn.execute(
+                "INSERT INTO USUARIOS (
+                    id, nombre, correo, contrasena, fecha_creacion,
+                    descripcion, estado, url_foto_perfil, id_publico, ultima_conexion
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'est_online', ?7, ?8, ?5)",
+                params![
+                    uid,
+                    pending.nombre,
+                    pending.correo,
+                    pending.pw_hash,
+                    now_str,
+                    pending.descripcion,
+                    pending.url_foto_perfil,
+                    pending.id_publico,
+                ],
+            )
+            .map_err(|_| {
+                ApiError::conflict("No se pudo completar el registro (correo o @usuario ya en uso).")
+            })?;
+            uid
+        } else {
+            let pending: PendingLoginPayload = serde_json::from_str(&payload_json)
+                .map_err(|_| ApiError::internal("Datos de inicio de sesión pendientes inválidos."))?;
+            let _ = conn.execute(
+                "UPDATE USUARIOS SET estado = 'est_online', ultima_conexion = ?1 WHERE id = ?2",
+                params![now_str, pending.user_id],
+            );
+            pending.user_id
+        };
+
         let raw_token = generate_session_token();
         let token_hash = hash_token(&raw_token);
         let expires = (Local::now() + Duration::days(SESSION_LIFETIME_DAYS))
@@ -236,13 +439,35 @@ impl ServerDb {
         )
         .map_err(|_| ApiError::internal("No se pudo abrir la sesión."))?;
 
-        let _ = conn.execute(
-            "UPDATE USUARIOS SET estado = 'est_online', ultima_conexion = ?1 WHERE id = ?2",
-            params![now_str, user_id],
-        );
-
         let user = query_usuario_by_id(&conn, &user_id)?;
         Ok((raw_token, user))
+    }
+
+    #[cfg(test)]
+    pub fn register_user(
+        &self,
+        nombre: &str,
+        id_publico: &str,
+        correo: &str,
+        contrasena: &str,
+        descripcion: Option<&str>,
+        url_foto_perfil: Option<&str>,
+    ) -> DbResult<(String, UsuarioDto)> {
+        let (challenge_id, _, _, code) = self.create_register_challenge(
+            nombre,
+            id_publico,
+            correo,
+            contrasena,
+            descripcion,
+            url_foto_perfil,
+        )?;
+        self.verify_auth_challenge(&challenge_id, &code)
+    }
+
+    #[cfg(test)]
+    pub fn login_user(&self, correo: &str, contrasena: &str) -> DbResult<(String, UsuarioDto)> {
+        let (challenge_id, _, _, code) = self.create_login_challenge(correo, contrasena)?;
+        self.verify_auth_challenge(&challenge_id, &code)
     }
 
     pub fn validate_session(&self, raw_token: &str) -> DbResult<UsuarioDto> {
@@ -347,6 +572,7 @@ impl ServerDb {
         .map_err(|_| ApiError::not_found("Usuario no encontrado."))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_usuario_perfil(
         &self,
         actor_id: &str,
@@ -359,7 +585,7 @@ impl ServerDb {
     ) -> DbResult<(UsuarioDto, Option<String>)> {
         let clean_name = validate_display_name(nombre).map_err(ApiError::bad_request)?;
         let clean_handle = validate_handle(id_publico).map_err(ApiError::bad_request)?;
-        let clean_email = validate_email(correo).map_err(ApiError::bad_request)?;
+        let clean_email = validate_popular_email(correo).map_err(ApiError::bad_request)?;
         let clean_bio: String = descripcion.trim().chars().take(240).collect();
         let clean_photo: String = url_foto_perfil.trim().chars().take(160).collect();
         let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -472,6 +698,8 @@ impl ServerDb {
         let horarios_semanales = query_horarios_visible(&conn, actor_id)?;
         let fechas_ocupadas = query_fechas_ocupadas_visible(&conn, actor_id)?;
         let proveedores_calendario = query_proveedores(&conn, actor_id)?;
+        let expulsiones_activas = query_active_timeouts_visible(&conn, actor_id)?;
+        let server_date = Local::now().format("%Y-%m-%d").to_string();
 
         Ok(WorkspaceSnapshotDto {
             local_user,
@@ -483,11 +711,13 @@ impl ServerDb {
             horarios_semanales,
             fechas_ocupadas,
             proveedores_calendario,
+            expulsiones_activas,
+            server_date,
         })
     }
 
     // -------------------------------------------------------------------------
-    // AUTHORIZATION HELPERS (Zero Trust!)
+    // AUTHORIZATION HELPERS & TEMPORARY TIMEOUTS (Zero Trust!)
     // -------------------------------------------------------------------------
 
     pub fn is_participant(&self, conversacion_id: &str, user_id: &str) -> bool {
@@ -500,6 +730,93 @@ impl ServerDb {
             |_| Ok(true),
         )
         .unwrap_or(false)
+    }
+
+    pub fn get_group_role(&self, conversacion_id: &str, user_id: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        resolve_group_role(&conn, conversacion_id, user_id).ok()
+    }
+
+    /// Returns `Some((remaining_secs, expira_en))` if `user_id` currently has an active timeout in `conversacion_id`.
+    pub fn active_timeout_remaining_secs(
+        &self,
+        conversacion_id: &str,
+        user_id: &str,
+    ) -> Option<(u64, String)> {
+        let conn = self.conn.lock().ok()?;
+        query_user_timeout(&conn, conversacion_id, user_id)
+    }
+
+    /// Applies a temporary timeout enforcing strict hierarchy:
+    /// - Owner (`rol_owner`) can timeout anyone except another Owner.
+    /// - Admin (`rol_admin`) can timeout ONLY normal members (`rol_member`) — NEVER another Admin or Owner!
+    pub fn apply_timeout_authorized(
+        &self,
+        actor_id: &str,
+        conversacion_id: &str,
+        target_user_id: &str,
+        duration_secs: u64,
+    ) -> DbResult<String> {
+        if actor_id == target_user_id {
+            return Err(ApiError::bad_request("No puedes expulsarte temporalmente a ti mismo."));
+        }
+        if !is_valid_timeout_duration(duration_secs) {
+            return Err(ApiError::bad_request("Duración de expulsión temporal inválida."));
+        }
+        let conn = self.lock_conn()?;
+        let actor_role = resolve_group_role(&conn, conversacion_id, actor_id)?;
+        let target_role = resolve_group_role(&conn, conversacion_id, target_user_id)?;
+
+        let allowed = match actor_role.as_str() {
+            "rol_owner" => target_role != "rol_owner",
+            "rol_admin" => target_role == "rol_member",
+            _ => false,
+        };
+        if !allowed {
+            return Err(ApiError::forbidden(
+                "No tienes rango suficiente para expulsar temporalmente a este usuario.",
+            ));
+        }
+
+        let expira_en = (Local::now() + Duration::seconds(i64::try_from(duration_secs).unwrap_or(30)))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        conn.execute(
+            "INSERT OR REPLACE INTO EXPULSIONES_TEMPORALES (id_conversacion, id_usuario, expulsado_por, expira_en)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![conversacion_id, target_user_id, actor_id, expira_en],
+        )
+        .map_err(|_| ApiError::internal("Error guardando expulsión temporal."))?;
+
+        Ok(expira_en)
+    }
+
+    /// Removes an active temporary timeout so the member can immediately write and rejoin calls.
+    pub fn lift_timeout_authorized(
+        &self,
+        actor_id: &str,
+        conversacion_id: &str,
+        target_user_id: &str,
+    ) -> DbResult<()> {
+        let conn = self.lock_conn()?;
+        let actor_role = resolve_group_role(&conn, conversacion_id, actor_id)?;
+        let target_role = resolve_group_role(&conn, conversacion_id, target_user_id)?;
+        let allowed = match actor_role.as_str() {
+            "rol_owner" => target_role != "rol_owner",
+            "rol_admin" => target_role == "rol_member",
+            _ => false,
+        };
+        if !allowed {
+            return Err(ApiError::forbidden(
+                "No tienes permiso para quitar la expulsión temporal a este usuario.",
+            ));
+        }
+        conn.execute(
+            "DELETE FROM EXPULSIONES_TEMPORALES WHERE id_conversacion = ?1 AND id_usuario = ?2",
+            params![conversacion_id, target_user_id],
+        )
+        .map_err(|_| ApiError::internal("Error quitando expulsión temporal."))?;
+        Ok(())
     }
 
     pub fn list_participant_ids(&self, conversacion_id: &str) -> Vec<String> {
@@ -1049,6 +1366,14 @@ impl ServerDb {
         let mut conn = self.lock_conn()?;
         ensure_participant(&conn, conversacion_id, actor_id)?;
 
+        // Enforce active temporary group timeout (cannot send messages until expiration)
+        if let Some((rem_secs, _)) = query_user_timeout(&conn, conversacion_id, actor_id) {
+            return Err(ApiError::forbidden(format!(
+                "Estás expulsado temporalmente de este grupo. Podrás escribir en {}.",
+                format_remaining_spanish(rem_secs)
+            )));
+        }
+
         // If replying to a message, verify that replied message belongs to the SAME conversation (prevent cross-chat leak!)
         if let Some(reply_id) = id_mensaje_respondido {
             let reply_conv: Option<String> = conn
@@ -1130,31 +1455,164 @@ impl ServerDb {
         Ok(dto)
     }
 
-    pub fn delete_mensaje_authorized(&self, actor_id: &str, mensaje_id: &str) -> DbResult<String> {
-        let conn = self.lock_conn()?;
-        let (id_autor, id_conv, is_group): (String, String, bool) = conn
+    /// Deletes a message ONLY if:
+    /// 1. `actor_id` is the original author (and it isn't already deleted),
+    /// 2. No more than 5 minutes (300 s) have elapsed since `fecha_envio`, AND
+    /// 3. No other participant in the conversation has read/seen it yet.
+    ///
+    /// Replaces the message in place with a clean tombstone (`"Mensaje eliminado"`, `"Audio eliminado"`,
+    /// or `"Foto eliminada"`) and returns `(conversacion_id, tombstone_text, optional_orphan_upload_filename)`
+    /// so any unreferenced attachment file is physically removed from server storage.
+    pub fn delete_mensaje_authorized(
+        &self,
+        actor_id: &str,
+        mensaje_id: &str,
+    ) -> DbResult<(String, String, Option<String>)> {
+        let mut conn = self.lock_conn()?;
+        let (msg_rowid, id_autor, id_conv, contenido, fecha_envio, id_tipo): (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = conn
             .query_row(
-                "SELECT m.id_autor, m.id_conversacion, c.id_propietario IS NOT NULL
-                   FROM MENSAJES m
-                   JOIN CONVERSACION c ON c.id = m.id_conversacion
-                  WHERE m.id = ?1",
+                "SELECT rowid, id_autor, id_conversacion, contenido, fecha_envio, id_tipo_mensaje
+                   FROM MENSAJES
+                  WHERE id = ?1",
                 params![mensaje_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .map_err(|_| ApiError::not_found("Mensaje no encontrado."))?;
 
-        let actor_role = resolve_group_role(&conn, &id_conv, actor_id)?;
-        let can_delete =
-            actor_id == id_autor || (is_group && (actor_role == "rol_owner" || actor_role == "rol_admin"));
-        if !can_delete {
+        if id_tipo == "tipo_eliminado" {
+            return Err(ApiError::bad_request("Este mensaje ya fue eliminado."));
+        }
+        if actor_id != id_autor {
             return Err(ApiError::forbidden(
-                "No tienes permiso para eliminar este mensaje.",
+                "Solo puedes eliminar tus propios mensajes.",
             ));
         }
 
-        conn.execute("DELETE FROM MENSAJES WHERE id = ?1", params![mensaje_id])
-            .map_err(|_| ApiError::internal("Error eliminando mensaje."))?;
-        Ok(id_conv)
+        // Rule 1: Must be within 5 minutes (300 seconds) of sending
+        let sent_dt = NaiveDateTime::parse_from_str(fecha_envio.trim(), "%Y-%m-%d %H:%M:%S")
+            .map_err(|_| ApiError::internal("Fecha de mensaje inválida."))?;
+        let elapsed_secs = (Local::now().naive_local() - sent_dt).num_seconds();
+        if elapsed_secs > MAX_DELETE_MESSAGE_SECS {
+            return Err(ApiError::forbidden(
+                "Solo puedes eliminar un mensaje durante los primeros 5 minutos tras enviarlo.",
+            ));
+        }
+
+        // Rule 2: Must NOT have been seen by any other participant in the conversation
+        let seen_by_other: bool = conn
+            .query_row(
+                "SELECT 1
+                   FROM PARTICIPANTES p
+                   JOIN MENSAJES mr ON mr.id = p.id_ultimo_mensaje_leido
+                  WHERE p.id_conversacion = ?1
+                    AND p.id_usuario != ?2
+                    AND mr.rowid >= ?3
+                  LIMIT 1",
+                params![id_conv, actor_id, msg_rowid],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if seen_by_other {
+            return Err(ApiError::forbidden(
+                "No puedes eliminar este mensaje porque ya ha sido visto por otro usuario.",
+            ));
+        }
+
+        // Inspect optional attachment reference so we can choose the exact tombstone label and GC disk blobs
+        let att_archivo_id = extract_attachment_id_from_content(&contenido);
+        let att_meta: Option<(i32, String, Option<String>, Option<String>)> = att_archivo_id
+            .as_deref()
+            .and_then(|aid| {
+                conn.query_row(
+                    "SELECT es_imagen, nombre_original, sha256, storage_name
+                       FROM ADJUNTOS WHERE archivo_id = ?1",
+                    params![aid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .ok()
+            });
+
+        let is_audio = id_tipo == "tipo_media"
+            || att_meta.as_ref().is_some_and(|(_, name, _, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".mp3")
+            })
+            || contenido.contains("Nota de voz");
+        let is_photo = !is_audio
+            && (id_tipo == "medios"
+                || att_meta.as_ref().is_some_and(|(is_img, _, _, _)| *is_img != 0));
+
+        let tombstone = if is_audio {
+            "Audio eliminado".to_owned()
+        } else if is_photo {
+            "Foto eliminada".to_owned()
+        } else {
+            "Mensaje eliminado".to_owned()
+        };
+
+        let tx = conn
+            .transaction()
+            .map_err(|_| ApiError::internal("Error iniciando eliminación de mensaje."))?;
+
+        tx.execute(
+            "UPDATE MENSAJES SET contenido = ?1, id_tipo_mensaje = 'tipo_eliminado' WHERE id = ?2",
+            params![tombstone, mensaje_id],
+        )
+        .map_err(|_| ApiError::internal("Error eliminando mensaje."))?;
+
+        let mut orphan_disk_file: Option<String> = None;
+        if let Some(aid) = att_archivo_id {
+            let (sha_opt, storage_opt) = att_meta
+                .map(|(_, _, sha, stor)| (sha, stor))
+                .unwrap_or((None, None));
+            let resolved_storage = storage_opt.unwrap_or_else(|| aid.clone());
+
+            let _ = tx.execute("DELETE FROM ADJUNTOS WHERE archivo_id = ?1", params![aid]);
+
+            let remaining_refs: i64 = if let Some(sha) = sha_opt.as_deref() {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM ADJUNTOS WHERE sha256 = ?1 OR storage_name = ?2 OR archivo_id = ?2",
+                    params![sha, resolved_storage],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            } else {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM ADJUNTOS WHERE storage_name = ?1 OR archivo_id = ?1",
+                    params![resolved_storage],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            };
+
+            if remaining_refs == 0 {
+                if let Some(sha) = sha_opt.as_deref() {
+                    let _ = tx.execute("DELETE FROM ADJUNTOS_BLOB WHERE sha256 = ?1", params![sha]);
+                }
+                orphan_disk_file = Some(resolved_storage);
+            }
+        }
+
+        tx.commit()
+            .map_err(|_| ApiError::internal("Error confirmando eliminación de mensaje."))?;
+
+        Ok((id_conv, tombstone, orphan_disk_file))
     }
 
     pub fn mark_conversation_read(&self, actor_id: &str, conversacion_id: &str) -> DbResult<()> {
@@ -1205,7 +1663,100 @@ impl ServerDb {
         Ok(())
     }
 
-    pub fn record_attachment(
+    /// Looks up an already-stored content-addressed blob by SHA-256 hex digest.
+    /// Returns `(storage_name, tamano_bytes, es_imagen)`.
+    pub fn find_blob_by_sha256(&self, sha256_hex: &str) -> Option<(String, u64, bool)> {
+        let clean = sha256_hex.trim().to_ascii_lowercase();
+        if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT storage_name, tamano_bytes, es_imagen FROM ADJUNTOS_BLOB WHERE sha256 = ?1",
+            params![clean],
+            |r| {
+                let name: String = r.get(0)?;
+                let sz: i64 = r.get(1)?;
+                let img: i32 = r.get(2)?;
+                Ok((name, u64::try_from(sz).unwrap_or(0), img != 0))
+            },
+        )
+        .ok()
+    }
+
+    /// Deduplicates an attachment upload without transferring file bytes: if a blob with `sha256_hex`
+    /// already exists on disk, binds a fresh `archivo_id` in `ADJUNTOS` pointing to the existing blob.
+    pub fn try_reuse_attachment_by_sha256(
+        &self,
+        actor_id: &str,
+        conversacion_id: &str,
+        sha256_hex: &str,
+        original_name: &str,
+    ) -> DbResult<Option<(UploadAttachmentResponse, String)>> {
+        let clean_sha = sha256_hex.trim().to_ascii_lowercase();
+        if clean_sha.len() != 64 || !clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let conn = self.lock_conn()?;
+        ensure_participant(&conn, conversacion_id, actor_id)?;
+
+        let blob: Option<(String, i64, i32)> = conn
+            .query_row(
+                "SELECT storage_name, tamano_bytes, es_imagen FROM ADJUNTOS_BLOB WHERE sha256 = ?1",
+                params![clean_sha],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let Some((storage_name, size_i64, is_img_i32)) = blob else {
+            return Ok(None);
+        };
+
+        let ext = std::path::Path::new(&storage_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("bin");
+        let archivo_id = format!("att_{}.{ext}", Uuid::now_v7().simple());
+        let safe_orig: String = original_name
+            .replace(['|', '/', '\\', '\0'], "_")
+            .chars()
+            .take(120)
+            .collect();
+        let clean_orig = if safe_orig.trim().is_empty() {
+            "archivo".to_owned()
+        } else {
+            safe_orig
+        };
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        conn.execute(
+            "INSERT INTO ADJUNTOS (archivo_id, id_conversacion, id_autor, nombre_original, tamano_bytes, es_imagen, creado_en, sha256, storage_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                archivo_id,
+                conversacion_id,
+                actor_id,
+                clean_orig,
+                size_i64,
+                is_img_i32,
+                now_str,
+                clean_sha,
+                storage_name
+            ],
+        )
+        .map_err(|_| ApiError::internal("Error vinculando adjunto deduplicado."))?;
+
+        let resp = UploadAttachmentResponse {
+            url: format!("/api/v1/attachments/{archivo_id}"),
+            archivo_id,
+            file_name: clean_orig,
+            size_bytes: u64::try_from(size_i64).unwrap_or(0),
+            is_image: is_img_i32 != 0,
+        };
+        Ok(Some((resp, storage_name)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_attachment_dedup(
         &self,
         archivo_id: &str,
         conversacion_id: &str,
@@ -1213,43 +1764,63 @@ impl ServerDb {
         nombre_original: &str,
         tamano_bytes: u64,
         es_imagen: bool,
+        sha256_hex: &str,
+        storage_name: &str,
     ) -> DbResult<()> {
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
         ensure_participant(&conn, conversacion_id, actor_id)?;
         let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        conn.execute(
-            "INSERT INTO ADJUNTOS (archivo_id, id_conversacion, id_autor, nombre_original, tamano_bytes, es_imagen, creado_en)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        let sz = i64::try_from(tamano_bytes).unwrap_or(0);
+        let img = i32::from(es_imagen);
+
+        let tx = conn
+            .transaction()
+            .map_err(|_| ApiError::internal("Error iniciando registro de adjunto."))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO ADJUNTOS_BLOB (sha256, storage_name, tamano_bytes, es_imagen, creado_en)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![sha256_hex, storage_name, sz, img, now_str],
+        )
+        .map_err(|_| ApiError::internal("Error registrando blob de adjunto."))?;
+        tx.execute(
+            "INSERT INTO ADJUNTOS (archivo_id, id_conversacion, id_autor, nombre_original, tamano_bytes, es_imagen, creado_en, sha256, storage_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 archivo_id,
                 conversacion_id,
                 actor_id,
                 nombre_original,
-                i64::try_from(tamano_bytes).unwrap_or(0),
-                i32::from(es_imagen),
-                now_str
+                sz,
+                img,
+                now_str,
+                sha256_hex,
+                storage_name
             ],
         )
         .map_err(|_| ApiError::internal("Error registrando adjunto."))?;
+        tx.commit()
+            .map_err(|_| ApiError::internal("Error confirmando adjunto."))?;
         Ok(())
     }
 
-    /// IDOR-proof attachment check: verifies `actor_id` participates in the conversation that owns `archivo_id`.
+    /// IDOR-proof attachment check: verifies `actor_id` participates in the conversation that owns `archivo_id`
+    /// and returns `(original_name, is_image, disk_storage_filename)`.
     pub fn verify_attachment_access(
         &self,
         actor_id: &str,
         archivo_id: &str,
-    ) -> DbResult<(String, bool)> {
+    ) -> DbResult<(String, bool, String)> {
         let conn = self.lock_conn()?;
-        let (conv_id, orig_name, is_img): (String, String, i32) = conn
+        let (conv_id, orig_name, is_img, storage_opt): (String, String, i32, Option<String>) = conn
             .query_row(
-                "SELECT id_conversacion, nombre_original, es_imagen FROM ADJUNTOS WHERE archivo_id = ?1",
+                "SELECT id_conversacion, nombre_original, es_imagen, storage_name FROM ADJUNTOS WHERE archivo_id = ?1",
                 params![archivo_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .map_err(|_| ApiError::not_found("Archivo no encontrado."))?;
         ensure_participant(&conn, &conv_id, actor_id)?;
-        Ok((orig_name, is_img != 0))
+        let disk_name = storage_opt.unwrap_or_else(|| archivo_id.to_owned());
+        Ok((orig_name, is_img != 0, disk_name))
     }
 
     // -------------------------------------------------------------------------
@@ -1471,15 +2042,29 @@ impl ServerDb {
         fin: &str,
         motivo: &str,
     ) -> DbResult<String> {
-        if inicio.trim().is_empty() || fin.trim().is_empty() {
+        let clean_inicio = inicio.trim();
+        let clean_fin = fin.trim();
+        if clean_inicio.is_empty() || clean_fin.is_empty() {
             return Err(ApiError::bad_request("Fechas obligatorias."));
         }
+        // Server-side guard: block adding events on dates strictly before today on the server clock
+        let date_prefix = clean_inicio.get(0..10).unwrap_or("");
+        let parsed_day = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d").map_err(|_| {
+            ApiError::bad_request("Formato de fecha inválido (esperado YYYY-MM-DD HH:MM).")
+        })?;
+        let server_today = Local::now().date_naive();
+        if parsed_day < server_today {
+            return Err(ApiError::bad_request(
+                "No puedes añadir eventos en fechas pasadas.",
+            ));
+        }
+
         let id = format!("ocup_{}", Uuid::now_v7().simple());
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO FECHAS_OCUPADAS (id, id_usuario, fecha_inicio, fecha_fin, motivo)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, actor_id, inicio.trim(), fin.trim(), motivo.trim()],
+            params![id, actor_id, clean_inicio, clean_fin, motivo.trim()],
         )
         .map_err(|_| ApiError::internal("Error guardando fecha ocupada."))?;
         Ok(id)
@@ -1898,4 +2483,97 @@ fn extract_hashtags(body: &str) -> Vec<String> {
         }
     }
     tags
+}
+
+fn extract_attachment_id_from_content(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("ATTACHMENT|")?;
+    let path = rest.split('|').next()?;
+    let aid = path.strip_prefix("/api/v1/attachments/")?;
+    if aid.is_empty() {
+        None
+    } else {
+        Some(aid.to_owned())
+    }
+}
+
+fn query_user_timeout(
+    conn: &Connection,
+    conversacion_id: &str,
+    user_id: &str,
+) -> Option<(u64, String)> {
+    let expira_en: String = conn
+        .query_row(
+            "SELECT expira_en FROM EXPULSIONES_TEMPORALES
+              WHERE id_conversacion = ?1 AND id_usuario = ?2",
+            params![conversacion_id, user_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let exp_dt = NaiveDateTime::parse_from_str(expira_en.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    let rem = (exp_dt - Local::now().naive_local()).num_seconds();
+    if rem > 0 {
+        Some((u64::try_from(rem).unwrap_or(1), expira_en))
+    } else {
+        let _ = conn.execute(
+            "DELETE FROM EXPULSIONES_TEMPORALES WHERE id_conversacion = ?1 AND id_usuario = ?2",
+            params![conversacion_id, user_id],
+        );
+        None
+    }
+}
+
+fn query_active_timeouts_visible(
+    conn: &Connection,
+    user_id: &str,
+) -> DbResult<Vec<ExpulsionTemporalDto>> {
+    let now_naive = Local::now().naive_local();
+    let now_str = now_naive.format("%Y-%m-%d %H:%M:%S").to_string();
+    let _ = conn.execute(
+        "DELETE FROM EXPULSIONES_TEMPORALES WHERE expira_en <= ?1",
+        params![now_str],
+    );
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id_conversacion, e.id_usuario, e.expira_en
+               FROM EXPULSIONES_TEMPORALES e
+               JOIN PARTICIPANTES p ON p.id_conversacion = e.id_conversacion AND p.id_usuario = ?1
+              WHERE e.expira_en > ?2",
+        )
+        .map_err(|_| ApiError::internal("Error leyendo expulsiones temporales."))?;
+    let rows = stmt
+        .query_map(params![user_id, now_str], |r| {
+            let conv_id: String = r.get(0)?;
+            let uid: String = r.get(1)?;
+            let expira_en: String = r.get(2)?;
+            let rem = NaiveDateTime::parse_from_str(expira_en.trim(), "%Y-%m-%d %H:%M:%S")
+                .map(|dt| (dt - now_naive).num_seconds().max(0))
+                .unwrap_or(0);
+            Ok(ExpulsionTemporalDto {
+                id_conversacion: conv_id,
+                id_usuario: uid,
+                expira_en,
+                segundos_restantes: u64::try_from(rem).unwrap_or(0),
+            })
+        })
+        .map_err(|_| ApiError::internal("Error mapeando expulsiones temporales."))?;
+    Ok(rows
+        .flatten()
+        .filter(|e| e.segundos_restantes > 0)
+        .collect())
+}
+
+fn format_remaining_spanish(secs: u64) -> String {
+    if secs >= 86_400 {
+        let d = secs / 86_400;
+        let h = (secs % 86_400) / 3_600;
+        format!("{d}d {h}h")
+    } else if secs >= 3_600 {
+        let h = secs / 3_600;
+        let m = (secs % 3_600) / 60;
+        format!("{h}h {m:02}m")
+    } else {
+        let m = secs / 60;
+        let s = secs % 60;
+        format!("{m:02}:{s:02}")
+    }
 }

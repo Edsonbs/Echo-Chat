@@ -88,10 +88,110 @@ pub fn render_auth_screen(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     .clip(true)
     .style(resonance_card_style);
 
-    let form_body: Element<'_, EchoUiMessage> = if is_login {
+    let form_body: Element<'_, EchoUiMessage> = if let Some(ref challenge) = state.auth_challenge {
+        let elapsed = challenge.created_at.elapsed().as_secs();
+        let rem_secs = challenge.expires_in_secs.saturating_sub(elapsed);
+        let title_txt = if challenge.purpose == "register" {
+            "Verifica tu correo electrónico"
+        } else {
+            "Confirma tu inicio de sesión"
+        };
+        let helper_txt = if challenge.purpose == "register" {
+            format!(
+                "Hemos enviado un código de 6 dígitos a {} para validar tu cuenta.",
+                challenge.email_masked
+            )
+        } else {
+            format!(
+                "Hemos enviado un código de confirmación de 6 dígitos a {} para proteger tu acceso.",
+                challenge.email_masked
+            )
+        };
+        let countdown_txt = if rem_secs > 0 {
+            format!("Caduca en {}", EchoUiState::format_countdown(rem_secs))
+        } else {
+            "Código caducado · Pulsa Reenviar código".to_owned()
+        };
+
+        column![
+            container(
+                column![
+                    row![
+                        Icon::Mail.view(18.0, ACCENT_RESONANCE_CYAN),
+                        Space::with_width(8),
+                        text(title_txt).size(15).color(TEXT_PRIMARY),
+                    ]
+                    .align_y(Alignment::Center),
+                    text(helper_txt).size(12).color(TEXT_MUTED),
+                    row![
+                        Icon::Clock.view(
+                            12.0,
+                            if rem_secs > 60 {
+                                ACCENT_EMERALD_SYNC
+                            } else {
+                                ACCENT_CRIMSON
+                            }
+                        ),
+                        Space::with_width(5),
+                        text(countdown_txt).size(11).color(if rem_secs > 60 {
+                            ACCENT_EMERALD_SYNC
+                        } else {
+                            ACCENT_CRIMSON
+                        }),
+                    ]
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .clip(true)
+            .style(resonance_card_style),
+            text("Código de verificación (6 dígitos)")
+                .size(12)
+                .color(TEXT_MUTED),
+            text_input("Ej. 482910", &state.auth_verify_code_input)
+                .on_input(EchoUiMessage::AuthVerifyCodeInputChanged)
+                .on_submit(EchoUiMessage::SubmitAuthVerifyCode)
+                .padding([12, 14])
+                .size(18)
+                .style(floating_input_style),
+            button(
+                container(
+                    text(if state.auth_busy {
+                        "Verificando..."
+                    } else {
+                        "Verificar y Entrar"
+                    })
+                    .size(14)
+                    .color(Color::WHITE)
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+            )
+            .padding([11, 16])
+            .width(Length::Fill)
+            .style(primary_pill_button_style)
+            .on_press(EchoUiMessage::SubmitAuthVerifyCode),
+            row![
+                button(text("Reenviar código").size(12))
+                    .padding([8, 12])
+                    .style(subtle_pill_button_style(false))
+                    .on_press(EchoUiMessage::ResendAuthVerifyCode),
+                Space::with_width(Length::Fill),
+                button(text("Volver").size(12))
+                    .padding([8, 12])
+                    .style(ghost_text_button_style)
+                    .on_press(EchoUiMessage::CancelAuthVerification),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10)
+        .into()
+    } else if is_login {
         column![
             text("Correo electrónico o @usuario").size(12).color(TEXT_MUTED),
-            text_input("tu@correo.com", &state.auth_email_input)
+            text_input("tu@gmail.com", &state.auth_email_input)
                 .on_input(EchoUiMessage::AuthEmailChanged)
                 .padding([10, 12])
                 .size(13)
@@ -108,7 +208,7 @@ pub fn render_auth_screen(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
             button(
                 container(
                     text(if state.auth_busy {
-                        "Conectando..."
+                        "Enviando código..."
                     } else {
                         "Iniciar Sesión"
                     })
@@ -122,7 +222,7 @@ pub fn render_auth_screen(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
             .width(Length::Fill)
             .style(primary_pill_button_style)
             .on_press(EchoUiMessage::SubmitLogin),
-            text("Tu sesión quedará guardada de forma segura para no pedirte la clave cada vez.")
+            text("Te enviaremos un código de confirmación de 6 dígitos (10 min) a tu correo vinculado.")
                 .size(11)
                 .color(TEXT_ZINC_500),
         ]
@@ -247,8 +347,10 @@ pub fn render_auth_screen(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
                 .padding([9, 12])
                 .size(13)
                 .style(floating_input_style),
-            text("Correo electrónico").size(12).color(TEXT_MUTED),
-            text_input("tu@correo.com", &state.auth_email_input)
+            text("Correo electrónico (Gmail, Outlook, Hotmail, Proton, iCloud, Yahoo...)")
+                .size(12)
+                .color(TEXT_MUTED),
+            text_input("tu@gmail.com", &state.auth_email_input)
                 .on_input(EchoUiMessage::AuthEmailChanged)
                 .padding([9, 12])
                 .size(13)
@@ -302,9 +404,12 @@ pub fn render_auth_screen(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         brand_header,
         horizontal_rule(1).style(subtle_rule_style),
         server_badge,
-        tab_switcher,
     ]
     .spacing(12);
+
+    if state.auth_challenge.is_none() {
+        card_col = card_col.push(tab_switcher);
+    }
 
     if let Some(ref err) = state.auth_error {
         card_col = card_col.push(

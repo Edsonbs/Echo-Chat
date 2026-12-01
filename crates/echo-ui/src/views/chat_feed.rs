@@ -1022,6 +1022,15 @@ fn render_message_content_or_attachment<'a>(
     msg: &'a MensajeDetail,
     metrics: ResponsiveMetrics,
 ) -> Element<'a, EchoUiMessage> {
+    if msg.is_deleted_tombstone() {
+        return row![
+            Icon::Trash.view(12.0, TEXT_ZINC_500),
+            Space::with_width(6),
+            text(&msg.contenido).size(12).color(TEXT_ZINC_500),
+        ]
+        .align_y(Alignment::Center)
+        .into();
+    }
     if let Some(att) = msg.parsed_attachment() {
         render_real_attachment_widget(state, &msg.id, att, metrics)
     } else {
@@ -1688,6 +1697,35 @@ fn render_footer_composer(
     state: &EchoUiState,
     metrics: ResponsiveMetrics,
 ) -> Element<'_, EchoUiMessage> {
+    // If the local user is currently timed-out in this group, show a live countdown banner instead of composer
+    if let Some(rem_secs) = state.local_timeout_remaining_secs(&state.active_conversacion_id) {
+        return container(
+            row![
+                Icon::Clock.view(16.0, ACCENT_CRIMSON),
+                Space::with_width(10),
+                column![
+                    text("Estás expulsado temporalmente de este grupo")
+                        .size(13)
+                        .color(ACCENT_CRIMSON),
+                    text(format!(
+                        "No puedes enviar mensajes ni unirte a llamadas · Tiempo restante: {}",
+                        EchoUiState::format_countdown(rem_secs)
+                    ))
+                    .size(11)
+                    .color(TEXT_MUTED),
+                ]
+                .spacing(2),
+                Space::with_width(Length::Fill),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .clip(true)
+        .style(resonance_card_style)
+        .into();
+    }
+
     let mut footer_col = column![].spacing(8);
 
     // 0. Built-in Categorized Emoji Picker Popover

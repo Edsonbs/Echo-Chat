@@ -155,6 +155,11 @@ CREATE TABLE IF NOT EXISTS CONFIGURACION_DISPOSITIVO (
     fecha_sondeo TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS CHATS_SILENCIADOS (
+    id_conversacion TEXT PRIMARY KEY,
+    silenciado_hasta INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_horarios_semanales_usuario
     ON HORARIOS_SEMANALES(id_usuario);
 

@@ -8,20 +8,24 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local};
+use chrono::{Datelike, Local, NaiveDate};
 use echo_domain::spatial::Position3D;
 use echo_media::audio::{
-    list_available_microphones, CallAudioTxSink, PeerMixParams, RINGTONE_INCOMING,
-    RINGTONE_OUTGOING, RINGTONE_SILENT,
+    list_available_microphones, list_available_output_devices, CallAudioTxSink, PeerMixParams,
+    RINGTONE_INCOMING, RINGTONE_OUTGOING, RINGTONE_SILENT,
 };
 use echo_media::capture::{
-    drain_windows_ime_commits, enable_windows_emoji_ime, list_available_webcams,
-    update_windows_ime_caret_position, EncodedPacketSink, ScreenCaptureHandle, WebcamCaptureHandle,
+    drain_windows_ime_commits, enable_windows_emoji_ime, list_available_monitors,
+    list_available_webcams, show_desktop_notification, update_windows_ime_caret_position,
+    EncodedPacketSink, ScreenCaptureHandle, WebcamCaptureHandle,
 };
 use echo_net::client::EchoApiClient;
 use echo_net::p2p::{P2pIncomingMedia, P2pMediaSession};
-use echo_net::protocol::{AuthResponse, WsPacket};
+use echo_net::protocol::{
+    AuthChallengeResponse, AuthResponse, AuthStepResponse, ExpulsionTemporalDto, WsPacket,
+};
 use echo_net::ws::{WsClientEvent, WsConnectionHandle};
+use echo_storage::models::ConfiguracionDispositivoRecord;
 use echo_unfurl::{extract_urls_from_text, is_rich_social_platform, unfurl_social_link};
 use iced::event;
 use iced::keyboard;
@@ -47,9 +51,11 @@ use crate::spring::{DampedSpring, SpringConfig};
 use crate::state::{
     build_blurred_backdrop_levels, build_circular_avatar_handle, build_rounded_chat_image_handle,
     crop_screenshot_to_handle, dto_to_mensaje, dto_to_participante, dto_to_usuario,
-    round_rgba_corners, ActiveModal, CallSessionPhase, DecodedGifFrames, EchoUiState,
-    ImageLightboxState, LiveVideoFrame, ModalOriginRect, ModalSourceKind, PendingChatSlide,
+    round_rgba_corners, ActiveCallDropdown, ActiveModal, CallPipState, CallSessionPhase,
+    DecodedGifFrames, EchoUiState, ImageLightboxState, LiveVideoFrame, ModalOriginRect,
+    ModalSourceKind, PendingAuthChallenge, PendingCalendarSlide, PendingChatSlide,
     PendingPaneSlide, SendingMessageAnimation, StagedAttachment, MAX_ATTACHMENT_BYTES,
+    TIMEOUT_LEVELS,
 };
 use crate::theme::{
     acoustic_resonance_theme, modal_card_style, obsidian_backdrop_style,
@@ -177,6 +183,28 @@ impl EchoApp {
             }
             EchoUiMessage::SubmitRegister => {
                 return self.handle_submit_register();
+            }
+            EchoUiMessage::AuthStepResult(res) => {
+                return self.handle_auth_step_result(res);
+            }
+            EchoUiMessage::AuthVerifyCodeInputChanged(val) => {
+                self.state.auth_verify_code_input =
+                    val.chars().filter(char::is_ascii_digit).take(6).collect();
+            }
+            EchoUiMessage::SubmitAuthVerifyCode => {
+                return self.handle_submit_verify_code();
+            }
+            EchoUiMessage::ResendAuthVerifyCode => {
+                return self.handle_resend_verify_code();
+            }
+            EchoUiMessage::AuthResendResult(res) => {
+                return self.handle_auth_resend_result(res);
+            }
+            EchoUiMessage::CancelAuthVerification => {
+                self.state.auth_challenge = None;
+                self.state.auth_verify_code_input.clear();
+                self.state.auth_error = None;
+                self.state.auth_busy = false;
             }
             EchoUiMessage::AuthResult(res) => {
                 return self.handle_auth_result(res);
@@ -363,6 +391,28 @@ impl EchoApp {
                         pending.screenshot_ready = true;
                         if pending.bounds_ready && pending.screenshot_ready {
                             return self.commit_pending_chat_slide();
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::CalendarSlideBoundsReady(seq, rect_opt) => {
+                if let Some(ref mut pending) = self.state.pending_calendar_slide {
+                    if pending.seq == seq {
+                        pending.bounds = rect_opt;
+                        pending.bounds_ready = true;
+                        if pending.bounds_ready && pending.screenshot_ready {
+                            self.commit_pending_calendar_slide();
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::CalendarSlideScreenshotReady(seq, shot_opt) => {
+                if let Some(ref mut pending) = self.state.pending_calendar_slide {
+                    if pending.seq == seq {
+                        pending.screenshot = shot_opt;
+                        pending.screenshot_ready = true;
+                        if pending.bounds_ready && pending.screenshot_ready {
+                            self.commit_pending_calendar_slide();
                         }
                     }
                 }
@@ -556,6 +606,8 @@ impl EchoApp {
             }
             EchoUiMessage::SelectWebcam(cam_opt) => {
                 self.handle_select_webcam(cam_opt);
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
+                self.state.call_dropdown_spring.set_immediate(0.0);
             }
             EchoUiMessage::RefreshMicrophones => {
                 self.state.available_microphones = list_available_microphones();
@@ -563,12 +615,149 @@ impl EchoApp {
             EchoUiMessage::SelectMicrophone(mic_opt) => {
                 self.state.selected_microphone.clone_from(&mic_opt);
                 self.state.audio_engine.select_microphone(mic_opt);
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
+                self.state.call_dropdown_spring.set_immediate(0.0);
+            }
+            EchoUiMessage::SelectAudioOutput(dev_opt) => {
+                self.state.selected_audio_output.clone_from(&dev_opt);
+                self.state.audio_engine.select_output_device(dev_opt);
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
+                self.state.call_dropdown_spring.set_immediate(0.0);
+            }
+            EchoUiMessage::SelectScreenMonitor(idx) => {
+                if idx < self.state.available_monitors.len() {
+                    self.state.selected_monitor_index = idx;
+                    #[allow(clippy::cast_precision_loss)]
+                    self.state.monitor_switch_spring.set_target(idx as f32);
+                    self.state.last_animation_instant = None;
+
+                    let mon = self.state.selected_monitor();
+                    self.state.device_config.monitor_ancho_nativo = mon.width;
+                    self.state.device_config.monitor_alto_nativo = mon.height;
+                    // Never allow capture resolution above the selected monitor's native resolution
+                    if self.state.device_config.res_captura_ancho > mon.width
+                        || self.state.device_config.res_captura_alto > mon.height
+                        || self.state.device_config.res_captura_alto < 720
+                    {
+                        self.state.device_config.res_captura_ancho = mon.width;
+                        self.state.device_config.res_captura_alto = mon.height;
+                    }
+                    let allowed_fps = ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(
+                        mon.refresh_rate_hz,
+                    );
+                    if !allowed_fps.contains(&self.state.device_config.fps) {
+                        self.state.device_config.fps = *allowed_fps.last().unwrap_or(&60);
+                    }
+                    self.state.custom_res_input =
+                        self.state.device_config.res_captura_alto.to_string();
+                    self.state.resolution_warning = None;
+                    let _ = self
+                        .state
+                        .db
+                        .save_configuracion_dispositivo(&self.state.device_config);
+                    self.restart_screen_share_if_active();
+                }
+            }
+            EchoUiMessage::RefreshCallDevices => {
+                self.state.available_monitors = list_available_monitors();
+                if self.state.selected_monitor_index >= self.state.available_monitors.len() {
+                    self.state.selected_monitor_index = 0;
+                    self.state.monitor_switch_spring.set_target(0.0);
+                }
+                self.state.available_microphones = list_available_microphones();
+                self.state.available_audio_outputs = list_available_output_devices();
+                self.state.available_webcams = list_available_webcams();
+                self.state.active_input_audio_fmt = self.state.audio_engine.active_input_format();
+                self.state.active_output_audio_fmt =
+                    self.state.audio_engine.active_output_format();
+                self.state.status_banner = Some("Dispositivos actualizados.".to_owned());
+            }
+            EchoUiMessage::ToggleSpatialPanel => {
+                self.state.spatial_panel_open = !self.state.spatial_panel_open;
+                self.state.spatial_panel_spring.set_target(
+                    if self.state.spatial_panel_open {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
+                self.state.sync_mosaic_tile_targets();
+                self.state.last_animation_instant = None;
+            }
+            EchoUiMessage::ToggleCallDropdown(dd) => {
+                if self.state.active_call_dropdown == dd {
+                    self.state.active_call_dropdown = ActiveCallDropdown::None;
+                    self.state.call_dropdown_spring.set_immediate(0.0);
+                } else {
+                    self.state.active_call_dropdown = dd;
+                    self.state.call_dropdown_spring = DampedSpring::new(0.0, SpringConfig::MODAL_POP);
+                    self.state.call_dropdown_spring.set_target(1.0);
+                    self.state.last_animation_instant = None;
+                }
+            }
+            EchoUiMessage::CloseCallDropdown => {
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
+                self.state.call_dropdown_spring.set_immediate(0.0);
+            }
+            EchoUiMessage::PipDragMoved { x, y } => {
+                self.state.call_pip.dragging = true;
+                self.state.call_pip.initialized = true;
+                self.state.call_pip.spring_x.set_immediate(x);
+                self.state.call_pip.spring_y.set_immediate(y);
+            }
+            EchoUiMessage::PipDragReleased {
+                x,
+                y,
+                vx,
+                vy,
+                stage_w,
+                stage_h,
+            } => {
+                let pip_w = self
+                    .state
+                    .call_pip
+                    .width_px
+                    .clamp(160.0, (stage_w * 0.45).clamp(180.0, 520.0));
+                let pip_h = (pip_w * 9.0 / 16.0).clamp(90.0, (stage_h * 0.45).max(110.0));
+                let corner = CallPipState::project_inertia_corner(
+                    x, y, vx, vy, stage_w, stage_h, pip_w, pip_h,
+                );
+                let (tx, ty) =
+                    CallPipState::snap_target_for_corner(corner, stage_w, stage_h, pip_w, pip_h);
+                self.state.call_pip.corner = corner;
+                self.state.call_pip.dragging = false;
+                self.state.call_pip.initialized = true;
+                self.state.call_pip.spring_x.set_immediate(x);
+                self.state.call_pip.spring_y.set_immediate(y);
+                self.state.call_pip.spring_x.set_velocity(vx * 0.65);
+                self.state.call_pip.spring_y.set_velocity(vy * 0.65);
+                self.state.call_pip.spring_x.set_target(tx);
+                self.state.call_pip.spring_y.set_target(ty);
+                self.state.last_animation_instant = None;
+            }
+            EchoUiMessage::PipResizeTo(new_w) => {
+                self.state.call_pip.width_px = new_w.clamp(160.0, 520.0);
+                // Re-snap cleanly to active corner if not currently dragging
+                if !self.state.call_pip.dragging {
+                    self.state.call_pip.initialized = false;
+                }
+            }
+            EchoUiMessage::TogglePipHidden => {
+                self.state.call_pip.hidden = !self.state.call_pip.hidden;
+            }
+            EchoUiMessage::SwapFullscreenAndPip => {
+                self.state.call_pip.swapped = !self.state.call_pip.swapped;
+                self.state.call_fullscreen_zoom = 1.0;
+                self.state.call_fullscreen_pan_x = 0.0;
+                self.state.call_fullscreen_pan_y = 0.0;
             }
             EchoUiMessage::OpenCallVideoFullscreen(target) => {
                 self.state.call_fullscreen_video = Some(target);
                 self.state.call_fullscreen_zoom = 1.0;
                 self.state.call_fullscreen_pan_x = 0.0;
                 self.state.call_fullscreen_pan_y = 0.0;
+                self.state.call_pip.reset();
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
                 self.state.sync_screen_share_preview_mode();
             }
             EchoUiMessage::CloseCallVideoFullscreen => {
@@ -576,6 +765,7 @@ impl EchoApp {
                 self.state.call_fullscreen_zoom = 1.0;
                 self.state.call_fullscreen_pan_x = 0.0;
                 self.state.call_fullscreen_pan_y = 0.0;
+                self.state.call_pip.reset();
                 self.state.sync_screen_share_preview_mode();
             }
             EchoUiMessage::ZoomCallFullscreen(delta) => {
@@ -798,6 +988,7 @@ impl EchoApp {
                     self.state.sidebar_spring.set_target(0.0);
                     self.state.last_animation_instant = None;
                 }
+                self.state.sync_mosaic_tile_targets();
             }
             EchoUiMessage::AnimationFrame(now_inst) => {
                 let dt = self
@@ -839,6 +1030,21 @@ impl EchoApp {
                 }
                 self.state.nav_pill_spring.step(dt);
                 self.state.nav_pill_alpha_spring.step(dt);
+                self.state.call_mode_switch_spring.step(dt);
+                self.state.monitor_switch_spring.step(dt);
+                self.state.spatial_panel_spring.step(dt);
+                self.state.call_dropdown_spring.step(dt);
+                if self.state.call_fullscreen_video.is_some() && !self.state.call_pip.dragging {
+                    self.state.call_pip.spring_x.step(dt);
+                    self.state.call_pip.spring_y.step(dt);
+                }
+                if self.state.active_pane == ActiveWorkspacePane::SpatialRoom3D {
+                    let levels = &self.state.speaking_levels;
+                    for (uid, anim) in &mut self.state.call_tile_anims {
+                        let is_speaking = levels.get(uid).copied().unwrap_or(0.0) > 0.08;
+                        anim.step(dt, is_speaking);
+                    }
+                }
                 let mut pane_slide_just_finished = false;
                 self.state.pane_slide_spring.step(dt);
                 if self.state.pane_slide_spring.is_at_rest()
@@ -852,6 +1058,12 @@ impl EchoApp {
                     && self.state.chat_slide_snapshot.is_some()
                 {
                     self.state.chat_slide_snapshot = None;
+                }
+                self.state.calendar_slide_spring.step(dt);
+                if self.state.calendar_slide_spring.is_at_rest()
+                    && self.state.calendar_slide_snapshot.is_some()
+                {
+                    self.state.calendar_slide_snapshot = None;
                 }
                 let mut keep_chat_pinned = false;
                 if let Some(flight) = self.state.sending_flight.as_mut() {
@@ -995,8 +1207,12 @@ impl EchoApp {
                     self.state.lightbox_closing = true;
                     self.state.lightbox_spring.set_target(0.0);
                     self.state.last_animation_instant = None;
+                } else if self.state.active_call_dropdown != ActiveCallDropdown::None {
+                    self.state.active_call_dropdown = ActiveCallDropdown::None;
+                    self.state.call_dropdown_spring.set_immediate(0.0);
                 } else if self.state.call_fullscreen_video.is_some() {
                     self.state.call_fullscreen_video = None;
+                    self.state.call_pip.reset();
                 } else if self.state.emoji_picker_open {
                     self.state.emoji_picker_open = false;
                 } else {
@@ -1122,6 +1338,16 @@ impl EchoApp {
 
         if self.state.chat_autoscroll_active {
             subs.push(window::frames().map(EchoUiMessage::ChatAutoScrollTick));
+        }
+
+        // Live 1-second UI tick for call duration, timeout countdowns, and 2FA code timer
+        if self.state.auth_challenge.is_some()
+            || matches!(self.state.call_phase, CallSessionPhase::Active { .. })
+            || !self.state.active_timeouts.is_empty()
+        {
+            subs.push(
+                iced::time::every(Duration::from_secs(1)).map(|_| EchoUiMessage::MediaUiTick),
+            );
         }
 
         if self.state.is_authenticated {
@@ -1368,7 +1594,7 @@ impl EchoApp {
 
         Task::perform(
             async move { api.login(&email, &password).await },
-            EchoUiMessage::AuthResult,
+            EchoUiMessage::AuthStepResult,
         )
     }
 
@@ -1413,25 +1639,78 @@ impl EchoApp {
             Some(self.state.auth_bio_input.trim().to_owned())
         };
         let color = self.state.auth_color_input.clone();
-        let avatar_file = self.state.auth_avatar_file.clone();
         self.state.server_url_input = DEFAULT_SERVER_URL.to_owned();
+        let api = EchoApiClient::new(DEFAULT_SERVER_URL, None);
+
+        Task::perform(
+            async move {
+                api.register(
+                    &nombre,
+                    &handle,
+                    &correo,
+                    &pass,
+                    bio.as_deref(),
+                    Some(&color),
+                )
+                .await
+            },
+            EchoUiMessage::AuthStepResult,
+        )
+    }
+
+    fn handle_auth_step_result(
+        &mut self,
+        res: Result<AuthStepResponse, String>,
+    ) -> Task<EchoUiMessage> {
+        self.state.auth_busy = false;
+        match res {
+            Ok(AuthStepResponse::Challenge(ch)) => {
+                self.state.auth_error = None;
+                self.state.auth_verify_code_input.clear();
+                self.state.auth_challenge = Some(PendingAuthChallenge {
+                    challenge_id: ch.challenge_id,
+                    email_masked: ch.email_masked,
+                    expires_in_secs: ch.expires_in_secs,
+                    purpose: ch.purpose,
+                    created_at: Instant::now(),
+                });
+                Task::none()
+            }
+            Ok(AuthStepResponse::Authenticated(auth)) => self.handle_auth_result(Ok(auth)),
+            Err(err) => {
+                self.state.auth_error = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    fn handle_submit_verify_code(&mut self) -> Task<EchoUiMessage> {
+        if self.state.auth_busy {
+            return Task::none();
+        }
+        let Some(challenge) = self.state.auth_challenge.clone() else {
+            return Task::none();
+        };
+        let code = self.state.auth_verify_code_input.trim().to_owned();
+        if code.len() != 6 {
+            self.state.auth_error =
+                Some("Introduce el código de 6 dígitos enviado a tu correo.".to_owned());
+            return Task::none();
+        }
+
+        self.state.auth_busy = true;
+        self.state.auth_error = None;
+        let avatar_file = if challenge.purpose == "register" {
+            self.state.auth_avatar_file.clone()
+        } else {
+            None
+        };
         let api = EchoApiClient::new(DEFAULT_SERVER_URL, None);
         let base_url = api.base_url().to_owned();
 
         Task::perform(
             async move {
-                let mut auth_resp = api
-                    .register(
-                        &nombre,
-                        &handle,
-                        &correo,
-                        &pass,
-                        bio.as_deref(),
-                        Some(&color),
-                    )
-                    .await?;
-
-                // If user picked a profile photo during registration, upload it immediately
+                let mut auth_resp = api.verify_auth_code(&challenge.challenge_id, &code).await?;
                 if let Some(photo_path) = avatar_file {
                     let authed_api = EchoApiClient::new(&base_url, Some(auth_resp.token.clone()));
                     if let Ok(av) = authed_api.upload_avatar(&photo_path).await {
@@ -1442,6 +1721,46 @@ impl EchoApp {
             },
             EchoUiMessage::AuthResult,
         )
+    }
+
+    fn handle_resend_verify_code(&mut self) -> Task<EchoUiMessage> {
+        if self.state.auth_busy {
+            return Task::none();
+        }
+        let Some(challenge) = self.state.auth_challenge.clone() else {
+            return Task::none();
+        };
+        self.state.auth_busy = true;
+        self.state.auth_error = None;
+        let api = EchoApiClient::new(DEFAULT_SERVER_URL, None);
+        Task::perform(
+            async move { api.resend_auth_code(&challenge.challenge_id).await },
+            EchoUiMessage::AuthResendResult,
+        )
+    }
+
+    fn handle_auth_resend_result(
+        &mut self,
+        res: Result<AuthChallengeResponse, String>,
+    ) -> Task<EchoUiMessage> {
+        self.state.auth_busy = false;
+        match res {
+            Ok(ch) => {
+                self.state.auth_error = None;
+                self.state.auth_verify_code_input.clear();
+                self.state.auth_challenge = Some(PendingAuthChallenge {
+                    challenge_id: ch.challenge_id,
+                    email_masked: ch.email_masked,
+                    expires_in_secs: ch.expires_in_secs,
+                    purpose: ch.purpose,
+                    created_at: Instant::now(),
+                });
+            }
+            Err(err) => {
+                self.state.auth_error = Some(err);
+            }
+        }
+        Task::none()
     }
 
     fn handle_auth_result(&mut self, res: Result<AuthResponse, String>) -> Task<EchoUiMessage> {
@@ -1457,6 +1776,8 @@ impl EchoApp {
                 });
 
                 self.state.auth_error = None;
+                self.state.auth_challenge = None;
+                self.state.auth_verify_code_input.clear();
                 self.state.auth_password_input.clear();
                 self.state.auth_password_confirm_input.clear();
                 self.state.auth_avatar_file = None;
@@ -1875,12 +2196,36 @@ impl EchoApp {
         //    GPU encoder thread to P2P UDP with zero UI-thread stalling!)
         if let Some(ref scr) = self.state.screen_capture {
             if let Some((w, h, rgba)) = scr.take_latest_preview() {
+                let was_none = self.state.local_screen_frame.is_none();
                 self.state.local_screen_frame = Some(LiveVideoFrame::from_rgba(w, h, rgba));
+                if was_none {
+                    self.state.sync_mosaic_tile_targets();
+                }
+            }
+        }
+
+        // 3b. Mirror live Windows native audio formats (sample rate / bit depth) & voice activity levels
+        self.state.active_input_audio_fmt = self.state.audio_engine.active_input_format();
+        self.state.active_output_audio_fmt = self.state.audio_engine.active_output_format();
+
+        let (local_lvl, remote_lvls) = self.state.audio_engine.speaking_levels();
+        self.state.speaking_levels = remote_lvls;
+        if !self.state.local_user.id.is_empty() {
+            self.state
+                .speaking_levels
+                .insert(self.state.local_user.id.clone(), local_lvl);
+        }
+        // Wake speaking springs whenever voice activity transitions so the tile tint & echo ring animate at 120+ FPS
+        if self.state.active_pane == ActiveWorkspacePane::SpatialRoom3D {
+            let levels = &self.state.speaking_levels;
+            for (uid, anim) in &mut self.state.call_tile_anims {
+                let talking = levels.get(uid).copied().unwrap_or(0.0) > 0.08;
+                anim.speaking.set_target(if talking { 1.0 } else { 0.0 });
             }
         }
 
         // 4. Direct P2P Hi-Fi Audio RX + Hardware-Decoded Video RX pump during an Active Call
-        //    (Outbound mic audio is sent every 10 ms directly from `echo-audio-tx` at exact user Hz/bits!)
+        //    (Outbound mic audio is sent every 10 ms directly from `echo-audio-tx` at native Windows Hz/bits!)
         if matches!(self.state.call_phase, CallSessionPhase::Active { .. }) {
             if let Some(ref p2p) = self.state.p2p {
                 for incoming in p2p.drain_incoming() {
@@ -1914,13 +2259,28 @@ impl EchoApp {
                 }
             }
 
+            let mut screen_set_changed = false;
             for decoded in self.state.remote_video_decoder.drain_decoded() {
                 let frame = LiveVideoFrame::from_rgba(decoded.width, decoded.height, decoded.rgba);
                 if decoded.is_screen {
-                    self.state.remote_screen_frames.insert(decoded.user_id, frame);
+                    let is_new = !self
+                        .state
+                        .remote_screen_frames
+                        .contains_key(&decoded.user_id);
+                    self.state
+                        .remote_screen_frames
+                        .insert(decoded.user_id, frame);
+                    if is_new {
+                        screen_set_changed = true;
+                    }
                 } else {
-                    self.state.remote_webcam_frames.insert(decoded.user_id, frame);
+                    self.state
+                        .remote_webcam_frames
+                        .insert(decoded.user_id, frame);
                 }
+            }
+            if screen_set_changed {
+                self.state.sync_mosaic_tile_targets();
             }
 
             self.refresh_audio_mixer_gains();
@@ -1958,6 +2318,28 @@ impl EchoApp {
             }
             WsPacket::NewMessage { mensaje } => {
                 let detail = dto_to_mensaje(mensaje);
+                // Trigger native Windows desktop notification when chat is NOT muted and user isn't actively looking at this chat
+                let is_incoming = detail.id_autor != self.state.local_user.id;
+                let viewing_this_chat = self.state.window_is_focused
+                    && self.state.active_pane == ActiveWorkspacePane::ChatFeed
+                    && detail.id_conversacion == self.state.active_conversacion_id;
+                if is_incoming
+                    && !viewing_this_chat
+                    && !self.state.is_conversation_muted_now(&detail.id_conversacion)
+                {
+                    let conv_opt = self
+                        .state
+                        .conversaciones
+                        .iter()
+                        .find(|c| c.id == detail.id_conversacion);
+                    let notif_title = match conv_opt {
+                        Some(c) if c.es_grupo() => format!("{} · {}", detail.autor_nombre, c.titulo),
+                        _ => detail.autor_nombre.clone(),
+                    };
+                    let notif_body = detail.plain_text_display();
+                    show_desktop_notification(&notif_title, &notif_body);
+                }
+
                 if let Some(cached) = self
                     .state
                     .cached_messages_by_conv
@@ -2017,7 +2399,19 @@ impl EchoApp {
             } => {
                 if caller_id != self.state.local_user.id
                     && matches!(self.state.call_phase, CallSessionPhase::Idle)
+                    && self
+                        .state
+                        .local_timeout_remaining_secs(&conversacion_id)
+                        .is_none()
                 {
+                    if !self.state.window_is_focused
+                        && !self.state.is_conversation_muted_now(&conversacion_id)
+                    {
+                        show_desktop_notification(
+                            &format!("Llamada entrante · {caller_name}"),
+                            "Abre Echo para contestar la llamada.",
+                        );
+                    }
                     self.state.call_phase = CallSessionPhase::IncomingRinging {
                         call_id,
                         conversacion_id,
@@ -2052,6 +2446,7 @@ impl EchoApp {
                     {
                         self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
                         self.state.audio_engine.set_in_call(true);
+                        self.state.call_started_at = Some(Instant::now());
                         self.state.call_phase = CallSessionPhase::Active {
                             call_id: call_id.clone(),
                             conversacion_id: conversacion_id.clone(),
@@ -2107,6 +2502,8 @@ impl EchoApp {
                             self.state.teardown_call_media();
                             self.state.status_banner =
                                 Some("La llamada ha finalizado.".to_owned());
+                        } else {
+                            self.state.sync_mosaic_tile_targets();
                         }
                     }
                     _ => {}
@@ -2184,6 +2581,7 @@ impl EchoApp {
                 x,
                 z,
                 is_muted,
+                is_deafened,
                 has_camera,
                 is_sharing_screen,
                 ..
@@ -2204,6 +2602,7 @@ impl EchoApp {
                             peer.position = pos;
                         }
                         peer.is_muted = is_muted;
+                        peer.is_deafened = is_deafened;
                         peer.has_camera = has_camera;
                         peer.is_sharing_screen = is_sharing_screen;
                     }
@@ -2215,6 +2614,139 @@ impl EchoApp {
                     }
                 }
             }
+            WsPacket::MessageDeleted {
+                msg_id,
+                conversacion_id,
+                tombstone_text,
+            } => {
+                self.apply_message_deleted_tombstone(&msg_id, &conversacion_id, &tombstone_text);
+                *need_sync = true;
+            }
+            WsPacket::CallModeration {
+                conversacion_id,
+                target_user_id,
+                action,
+                duration_secs,
+                expira_en,
+                ..
+            } => {
+                if target_user_id == self.state.local_user.id {
+                    match action.as_str() {
+                        "kick" => {
+                            if self.state.call_context_conv_id() == conversacion_id
+                                && !matches!(self.state.call_phase, CallSessionPhase::Idle)
+                            {
+                                self.handle_hangup_active_call();
+                                self.state.status_banner = Some(
+                                    "Te han echado de la llamada. Puedes volver a unirte cuando quieras."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        "timeout" => {
+                            if self.state.call_context_conv_id() == conversacion_id
+                                && !matches!(self.state.call_phase, CallSessionPhase::Idle)
+                            {
+                                self.handle_hangup_active_call();
+                            }
+                            let secs = duration_secs.unwrap_or(30);
+                            self.state
+                                .active_timeouts
+                                .retain(|t| !(t.id_conversacion == conversacion_id && t.id_usuario == target_user_id));
+                            self.state.active_timeouts.push(ExpulsionTemporalDto {
+                                id_conversacion: conversacion_id,
+                                id_usuario: target_user_id,
+                                expira_en: expira_en.unwrap_or_default(),
+                                segundos_restantes: secs,
+                            });
+                            self.state.timeouts_synced_at = Instant::now();
+                            self.state.status_banner = Some(format!(
+                                "Has sido expulsado temporalmente de este grupo durante {}.",
+                                EchoUiState::format_countdown(secs)
+                            ));
+                        }
+                        "lift_timeout" => {
+                            self.state.active_timeouts.retain(|t| {
+                                !(t.id_conversacion == conversacion_id
+                                    && t.id_usuario == target_user_id)
+                            });
+                            self.state.status_banner = Some(
+                                "Se ha retirado tu expulsión temporal. Ya puedes escribir y unirte a llamadas."
+                                    .to_owned(),
+                            );
+                        }
+                        "mute" => {
+                            if let Some(local) = self
+                                .state
+                                .spatial_avatars
+                                .iter_mut()
+                                .find(|p| p.user_id == self.state.local_user.id)
+                            {
+                                local.is_muted = true;
+                            }
+                            self.state.audio_engine.set_mic_muted(true);
+                            self.broadcast_local_call_state();
+                            self.state.status_banner = Some(
+                                "Un administrador silenció tu micrófono. Puedes desilenciarte desde Controles."
+                                    .to_owned(),
+                            );
+                        }
+                        "unmute" => {
+                            if !self.state.is_deafened {
+                                if let Some(local) = self
+                                    .state
+                                    .spatial_avatars
+                                    .iter_mut()
+                                    .find(|p| p.user_id == self.state.local_user.id)
+                                {
+                                    local.is_muted = false;
+                                }
+                                self.state.audio_engine.set_mic_muted(false);
+                                self.broadcast_local_call_state();
+                            }
+                        }
+                        "deafen" => {
+                            self.state.is_deafened = true;
+                            if let Some(local) = self
+                                .state
+                                .spatial_avatars
+                                .iter_mut()
+                                .find(|p| p.user_id == self.state.local_user.id)
+                            {
+                                self.state.pre_deafen_muted = local.is_muted;
+                                local.is_deafened = true;
+                                local.is_muted = true;
+                            }
+                            self.state.audio_engine.set_deafened(true);
+                            self.state.audio_engine.set_mic_muted(true);
+                            self.broadcast_local_call_state();
+                            self.state.status_banner = Some(
+                                "Un administrador te ha ensordecido. Puedes desensordecerte desde Controles."
+                                    .to_owned(),
+                            );
+                        }
+                        "undeafen" => {
+                            self.state.is_deafened = false;
+                            let restored_muted = self.state.pre_deafen_muted;
+                            if let Some(local) = self
+                                .state
+                                .spatial_avatars
+                                .iter_mut()
+                                .find(|p| p.user_id == self.state.local_user.id)
+                            {
+                                local.is_deafened = false;
+                                local.is_muted = restored_muted;
+                            }
+                            self.state.audio_engine.set_deafened(false);
+                            self.state.audio_engine.set_mic_muted(restored_muted);
+                            self.broadcast_local_call_state();
+                        }
+                        _ => {}
+                    }
+                } else if matches!(action.as_str(), "timeout" | "lift_timeout") {
+                    *need_sync = true;
+                }
+            }
         }
     }
 
@@ -2224,6 +2756,13 @@ impl EchoApp {
                 Some("Selecciona primero una conversación o amigo para llamar.".to_owned());
             return Task::none();
         };
+        if let Some(rem) = self.state.local_timeout_remaining_secs(&conv.id) {
+            self.state.status_banner = Some(format!(
+                "Estás expulsado temporalmente de este grupo. Podrás unirte en {}.",
+                EchoUiState::format_countdown(rem)
+            ));
+            return Task::none();
+        }
         if !matches!(self.state.call_phase, CallSessionPhase::Idle) {
             return self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D);
         }
@@ -2290,6 +2829,14 @@ impl EchoApp {
             return Task::none();
         };
 
+        if let Some(rem) = self.state.local_timeout_remaining_secs(&conversacion_id) {
+            self.state.teardown_call_media();
+            self.state.status_banner = Some(format!(
+                "Estás expulsado temporalmente de este grupo. Podrás unirte en {}.",
+                EchoUiState::format_countdown(rem)
+            ));
+            return Task::none();
+        }
         self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
         match P2pMediaSession::start() {
             Ok(session) => {
@@ -2313,6 +2860,7 @@ impl EchoApp {
             self.state.device_config.modo_audio_llamada = audio_mode;
         }
         self.state.audio_engine.set_in_call(true);
+        self.state.call_started_at = Some(Instant::now());
         self.state.call_phase = CallSessionPhase::Active {
             call_id: call_id.clone(),
             conversacion_id: conversacion_id.clone(),
@@ -2475,6 +3023,7 @@ impl EchoApp {
             x,
             z,
             is_muted,
+            is_deafened: self.state.is_deafened,
             has_camera,
             is_sharing_screen,
         });
@@ -2486,7 +3035,11 @@ impl EchoApp {
 
         if is_3d {
             for (peer, cue) in self.state.compute_active_binaural_cues() {
-                let vol = (peer.volume_pct / 100.0).clamp(0.0, 2.0);
+                let vol = if self.state.locally_muted_peers.contains(&peer.user_id) {
+                    0.0
+                } else {
+                    (peer.volume_pct / 100.0).clamp(0.0, 2.0)
+                };
                 let pan = cue.azimuth_radians.sin().clamp(-1.0, 1.0);
                 let atten = cue.gain_attenuation.clamp(0.05, 1.0);
                 let left_gain = ((1.0 - pan) * 0.5).sqrt() * atten * vol;
@@ -2504,7 +3057,11 @@ impl EchoApp {
                 if peer.user_id == self.state.local_user.id {
                     continue;
                 }
-                let vol = (peer.volume_pct / 100.0).clamp(0.0, 2.0);
+                let vol = if self.state.locally_muted_peers.contains(&peer.user_id) {
+                    0.0
+                } else {
+                    (peer.volume_pct / 100.0).clamp(0.0, 2.0)
+                };
                 mix_map.insert(
                     peer.user_id.clone(),
                     PeerMixParams {
@@ -2742,8 +3299,20 @@ impl EchoApp {
             }
             EchoUiMessage::ToggleRightInspector => {
                 self.state.active_context_menu = None;
-                let modal_task = self.open_group_info_modal();
+                let modal_task = self.open_group_info_modal_from(ModalSourceKind::ChatHeaderTitle);
                 return Task::batch([modal_task, self.spawn_sync_workspace()]);
+            }
+            EchoUiMessage::OpenCallGroupInfoModal => {
+                self.state.active_context_menu = None;
+                let call_cid = self.state.call_context_conv_id().to_owned();
+                let mut tasks = Vec::new();
+                if !call_cid.is_empty() && self.state.active_conversacion_id != call_cid {
+                    self.state.active_conversacion_id = call_cid;
+                    tasks.push(self.spawn_load_active_conversation());
+                }
+                tasks.push(self.open_group_info_modal_from(ModalSourceKind::CallHeaderTitle));
+                tasks.push(self.spawn_sync_workspace());
+                return Task::batch(tasks);
             }
             EchoUiMessage::ToggleNewGroupForm => {
                 self.state.active_context_menu = None;
@@ -3035,12 +3604,40 @@ impl EchoApp {
                 self.state.active_context_menu = None;
                 let api = self.state.api.clone();
                 return Task::perform(
-                    async move {
-                        api.delete_message(&msg_id).await?;
-                        Ok(None)
-                    },
-                    EchoUiMessage::NetworkActionResult,
+                    async move { api.delete_message(&msg_id).await },
+                    EchoUiMessage::DeleteMessageFinished,
                 );
+            }
+            EchoUiMessage::DeleteMessageFinished(res) => match res {
+                Ok(resp) => {
+                    self.apply_message_deleted_tombstone(
+                        &resp.msg_id,
+                        &resp.conversacion_id,
+                        &resp.tombstone_text,
+                    );
+                    return self.spawn_sync_workspace();
+                }
+                Err(err) => {
+                    self.state.status_banner = Some(err);
+                }
+            },
+            EchoUiMessage::MuteConversationNotifications {
+                conv_id,
+                duration_secs,
+            } => {
+                self.state.active_context_menu = None;
+                let until_unix = duration_secs.map(|s| Local::now().timestamp().saturating_add(s));
+                self.state
+                    .muted_conversations
+                    .insert(conv_id.clone(), until_unix);
+                let _ = self.state.db.set_conversation_mute(&conv_id, until_unix);
+                self.state.status_banner = Some("Notificaciones silenciadas para este chat.".to_owned());
+            }
+            EchoUiMessage::UnmuteConversationNotifications(conv_id) => {
+                self.state.active_context_menu = None;
+                self.state.muted_conversations.remove(&conv_id);
+                let _ = self.state.db.clear_conversation_mute(&conv_id);
+                self.state.status_banner = Some("Notificaciones reactivadas para este chat.".to_owned());
             }
             EchoUiMessage::SetReplyTarget(target) => {
                 self.state.active_context_menu = None;
@@ -3162,7 +3759,13 @@ impl EchoApp {
     ) -> Task<EchoUiMessage> {
         match message {
             EchoUiMessage::SetCallAudioMode(mode) => {
+                let is_3d = mode == "3D";
                 self.state.device_config.modo_audio_llamada = mode;
+                self.state
+                    .call_mode_switch_spring
+                    .set_target(if is_3d { 1.0 } else { 0.0 });
+                self.state.sync_mosaic_tile_targets();
+                self.state.last_animation_instant = None;
                 let _ = self
                     .state
                     .db
@@ -3209,6 +3812,7 @@ impl EchoApp {
                         // Unmuting while deafened automatically undeafens too (Discord convention)
                         self.state.is_deafened = false;
                         self.state.audio_engine.set_deafened(false);
+                        p.is_deafened = false;
                         p.is_muted = false;
                     } else {
                         p.is_muted = !p.is_muted;
@@ -3229,6 +3833,7 @@ impl EchoApp {
                     .iter_mut()
                     .find(|a| a.user_id == self.state.local_user.id)
                 {
+                    p.is_deafened = new_deafened;
                     if new_deafened {
                         self.state.pre_deafen_muted = p.is_muted;
                         p.is_muted = true;
@@ -3241,6 +3846,62 @@ impl EchoApp {
                 self.state.audio_engine.set_mic_muted(new_muted);
                 self.broadcast_local_call_state();
             }
+            EchoUiMessage::ToggleLocalMutePeer(uid) => {
+                if self.state.locally_muted_peers.contains(&uid) {
+                    self.state.locally_muted_peers.remove(&uid);
+                } else {
+                    self.state.locally_muted_peers.insert(uid);
+                }
+                self.refresh_audio_mixer_gains();
+            }
+            EchoUiMessage::KickFromCall(target_id) => {
+                self.state.active_context_menu = None;
+                self.send_call_moderation_ws(&target_id, "kick");
+            }
+            EchoUiMessage::RemoteMuteCallParticipant { user_id, muted } => {
+                self.state.active_context_menu = None;
+                self.send_call_moderation_ws(&user_id, if muted { "mute" } else { "unmute" });
+            }
+            EchoUiMessage::RemoteDeafenCallParticipant { user_id, deafened } => {
+                self.state.active_context_menu = None;
+                self.send_call_moderation_ws(
+                    &user_id,
+                    if deafened { "deafen" } else { "undeafen" },
+                );
+            }
+            EchoUiMessage::TimeoutSliderChanged(level) => {
+                self.state.timeout_slider_level = level.min(9);
+            }
+            EchoUiMessage::ApplyMemberTimeout {
+                conv_id,
+                user_id,
+                level,
+            } => {
+                self.state.active_context_menu = None;
+                let (duration_secs, label) = TIMEOUT_LEVELS[usize::from(level.min(9))];
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.apply_member_timeout(&conv_id, &user_id, duration_secs)
+                            .await?;
+                        Ok(Some(format!(
+                            "Expulsión temporal aplicada ({label})."
+                        )))
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
+            EchoUiMessage::LiftMemberTimeout { conv_id, user_id } => {
+                self.state.active_context_menu = None;
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move {
+                        api.lift_member_timeout(&conv_id, &user_id).await?;
+                        Ok(Some("Expulsión temporal eliminada.".to_owned()))
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                );
+            }
             EchoUiMessage::ToggleLocalScreenShare => {
                 self.state.ensure_local_call_participant();
                 let starting = self.state.screen_capture.is_none();
@@ -3248,6 +3909,7 @@ impl EchoApp {
                     let cfg = &self.state.device_config;
                     let sink = self.make_p2p_screen_sink();
                     match ScreenCaptureHandle::start(
+                        self.state.selected_monitor_index,
                         cfg.res_captura_ancho,
                         cfg.res_captura_alto,
                         cfg.fps,
@@ -3269,6 +3931,7 @@ impl EchoApp {
                         prev.stop();
                     }
                     self.state.local_screen_frame = None;
+                    self.state.sync_mosaic_tile_targets();
                 }
                 if let Some(p) = self
                     .state
@@ -3282,6 +3945,8 @@ impl EchoApp {
             }
             EchoUiMessage::SelectPreferredCodec(codec) => {
                 self.state.device_config.codec_preferido = codec;
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
+                self.state.call_dropdown_spring.set_immediate(0.0);
                 let _ = self
                     .state
                     .db
@@ -3302,10 +3967,13 @@ impl EchoApp {
                 self.restart_screen_share_if_active();
             }
             EchoUiMessage::SelectResolutionPreset(pw, ph) => {
+                let mon = self.state.selected_monitor();
                 self.state.custom_resolution_enabled = false;
-                self.state.device_config.res_captura_ancho = pw;
-                self.state.device_config.res_captura_alto = ph;
+                self.state.device_config.res_captura_ancho = pw.min(mon.width);
+                self.state.device_config.res_captura_alto = ph.clamp(720, mon.height.max(720));
                 self.state.resolution_warning = None;
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
+                self.state.call_dropdown_spring.set_immediate(0.0);
                 let _ = self
                     .state
                     .db
@@ -3360,9 +4028,11 @@ impl EchoApp {
                 };
                 self.state.resolution_warning = if was_clamped {
                     Some(format!(
-                        "La resolución mínima permitida equivale a 720p verticales. Ajustado automáticamente a {w}x{h}."
+                        "Rango permitido: entre 720p y la resolución nativa del monitor. Ajustado a {w}×{h}."
                     ))
                 } else {
+                    self.state.active_call_dropdown = ActiveCallDropdown::None;
+                    self.state.call_dropdown_spring.set_immediate(0.0);
                     None
                 };
                 let _ = self
@@ -3372,7 +4042,14 @@ impl EchoApp {
                 self.restart_screen_share_if_active();
             }
             EchoUiMessage::SelectCaptureFps(fps) => {
-                self.state.device_config.fps = fps.clamp(24, 120);
+                let mon = self.state.selected_monitor();
+                let allowed = ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(
+                    mon.refresh_rate_hz,
+                );
+                let max_fps = *allowed.last().unwrap_or(&60);
+                self.state.device_config.fps = fps.clamp(24, max_fps);
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
+                self.state.call_dropdown_spring.set_immediate(0.0);
                 let _ = self
                     .state
                     .db
@@ -3380,7 +4057,9 @@ impl EchoApp {
                 self.restart_screen_share_if_active();
             }
             EchoUiMessage::SelectCaptureBitrateMbps(br) => {
-                self.state.device_config.bitrate_mbps = br.clamp(2, 25);
+                self.state.device_config.bitrate_mbps = br.clamp(6, 32);
+                self.state.active_call_dropdown = ActiveCallDropdown::None;
+                self.state.call_dropdown_spring.set_immediate(0.0);
                 let _ = self
                     .state
                     .db
@@ -3486,6 +4165,17 @@ impl EchoApp {
                 );
             }
             EchoUiMessage::DeleteWeeklySchedule(hid) => {
+                let has_own_schedule = self
+                    .state
+                    .horarios_semanales
+                    .iter()
+                    .any(|h| h.id_usuario == self.state.local_user.id && h.id == hid);
+                if hid.trim().is_empty() || !has_own_schedule {
+                    self.state.status_banner = Some(
+                        "No hay ningún horario recurrente añadido para eliminar.".to_owned(),
+                    );
+                    return Task::none();
+                }
                 self.state.selected_horario_id.clear();
                 let api = self.state.api.clone();
                 return Task::perform(
@@ -3497,14 +4187,7 @@ impl EchoApp {
                 );
             }
             EchoUiMessage::NavigateCalendarMonth(delta) => {
-                let total_months = self.state.calendar_year * 12
-                    + i32::try_from(self.state.calendar_month).unwrap_or(11)
-                    - 1
-                    + delta;
-                self.state.calendar_year = total_months.div_euclid(12);
-                self.state.calendar_month =
-                    u32::try_from(total_months.rem_euclid(12) + 1).unwrap_or(11);
-                self.state.selected_calendar_day = 1;
+                return self.transition_calendar_month(delta);
             }
             EchoUiMessage::SelectCalendarDay(day) => {
                 self.state.selected_calendar_day = day;
@@ -3558,10 +4241,23 @@ impl EchoApp {
                 self.state.busy_reason_input = val;
             }
             EchoUiMessage::AddBusyDateSubmitted => {
-                let api = self.state.api.clone();
-                let start = self.state.busy_start_input.clone();
-                let end = self.state.busy_end_input.clone();
+                let start = self.state.busy_start_input.trim().to_owned();
+                let end = self.state.busy_end_input.trim().to_owned();
                 let reason = self.state.busy_reason_input.clone();
+                let date_prefix = start.get(0..10).unwrap_or("");
+                let Ok(parsed_day) = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d") else {
+                    self.state.status_banner = Some(
+                        "Formato de fecha inválido (usa YYYY-MM-DD HH:MM).".to_owned(),
+                    );
+                    return Task::none();
+                };
+                if parsed_day < self.state.server_today {
+                    self.state.status_banner = Some(
+                        "No puedes añadir eventos en fechas pasadas.".to_owned(),
+                    );
+                    return Task::none();
+                }
+                let api = self.state.api.clone();
                 self.state.busy_reason_input.clear();
                 return Task::perform(
                     async move {
@@ -3616,6 +4312,7 @@ impl EchoApp {
             let sink = self.make_p2p_screen_sink();
             let cfg = &self.state.device_config;
             if let Ok(handle) = ScreenCaptureHandle::start(
+                self.state.selected_monitor_index,
                 cfg.res_captura_ancho,
                 cfg.res_captura_alto,
                 cfg.fps,
@@ -3871,6 +4568,7 @@ impl EchoApp {
             ModalSourceKind::MyProfileAvatar => Some(self.state.my_profile_btn_id.clone()),
             ModalSourceKind::NewChatButton => Some(self.state.new_chat_btn_id.clone()),
             ModalSourceKind::ChatHeaderTitle => Some(self.state.chat_header_title_id.clone()),
+            ModalSourceKind::CallHeaderTitle => Some(self.state.call_header_title_id.clone()),
             ModalSourceKind::ExternalContact | ModalSourceKind::None => None,
         };
 
@@ -3896,7 +4594,7 @@ impl EchoApp {
         }
     }
 
-    fn open_group_info_modal(&mut self) -> Task<EchoUiMessage> {
+    fn open_group_info_modal_from(&mut self, source: ModalSourceKind) -> Task<EchoUiMessage> {
         if let Some((title, desc, color)) = self.state.active_conversacion().map(|c| {
             (
                 c.titulo.clone(),
@@ -3914,15 +4612,133 @@ impl EchoApp {
         self.state.modal_cal_year = self.state.now.year();
         self.state.modal_cal_month = self.state.now.month();
         self.state.modal_cal_day = self.state.now.day();
-        let origin = self.clicked_origin(
-            480.0,
-            104.0,
-            180.0,
-            48.0,
-            10.0,
-            ModalSourceKind::ChatHeaderTitle,
-        );
+        let origin = self.clicked_origin(480.0, 104.0, 180.0, 48.0, 10.0, source);
         self.open_modal_animated(ActiveModal::GroupInfoAndMembers, origin)
+    }
+
+    fn send_call_moderation_ws(&self, target_user_id: &str, action: &str) {
+        let Some(ref ws) = self.state.ws else {
+            return;
+        };
+        let call_id = match &self.state.call_phase {
+            CallSessionPhase::Active { call_id, .. }
+            | CallSessionPhase::OutgoingRinging { call_id, .. }
+            | CallSessionPhase::IncomingRinging { call_id, .. } => call_id.clone(),
+            CallSessionPhase::Idle => String::new(),
+        };
+        let conv_id = self.state.call_context_conv_id().to_owned();
+        if conv_id.is_empty() {
+            return;
+        }
+        ws.send(WsPacket::CallModeration {
+            call_id,
+            conversacion_id: conv_id,
+            actor_id: self.state.local_user.id.clone(),
+            target_user_id: target_user_id.to_owned(),
+            action: action.to_owned(),
+            duration_secs: None,
+            expira_en: None,
+        });
+    }
+
+    fn apply_message_deleted_tombstone(
+        &mut self,
+        msg_id: &str,
+        conversacion_id: &str,
+        tombstone_text: &str,
+    ) {
+        for m in &mut self.state.mensajes {
+            if m.id == msg_id {
+                m.id_tipo_mensaje = "tipo_eliminado".to_owned();
+                m.tipo_mensaje_nombre = "Eliminado".to_owned();
+                m.contenido = tombstone_text.to_owned();
+                m.etiquetas_cluster.clear();
+            }
+        }
+        if let Some(cached) = self.state.cached_messages_by_conv.get_mut(conversacion_id) {
+            for m in cached {
+                if m.id == msg_id {
+                    m.id_tipo_mensaje = "tipo_eliminado".to_owned();
+                    m.tipo_mensaje_nombre = "Eliminado".to_owned();
+                    m.contenido = tombstone_text.to_owned();
+                    m.etiquetas_cluster.clear();
+                }
+            }
+        }
+    }
+
+    fn transition_calendar_month(&mut self, delta: i32) -> Task<EchoUiMessage> {
+        if delta == 0 {
+            return Task::none();
+        }
+        let base_year = self
+            .state
+            .pending_calendar_slide
+            .as_ref()
+            .map_or(self.state.calendar_year, |p| p.target_year);
+        let base_month = self
+            .state
+            .pending_calendar_slide
+            .as_ref()
+            .map_or(self.state.calendar_month, |p| p.target_month);
+
+        let total_months =
+            base_year * 12 + i32::try_from(base_month).unwrap_or(11) - 1 + delta;
+        let target_year = total_months.div_euclid(12);
+        let target_month = u32::try_from(total_months.rem_euclid(12) + 1).unwrap_or(11);
+        let direction = if delta > 0 { 1.0_f32 } else { -1.0_f32 };
+
+        self.state.calendar_slide_seq = self.state.calendar_slide_seq.wrapping_add(1);
+        let seq = self.state.calendar_slide_seq;
+        self.state.pending_calendar_slide = Some(PendingCalendarSlide {
+            seq,
+            target_year,
+            target_month,
+            direction,
+            bounds: None,
+            bounds_ready: false,
+            screenshot: None,
+            screenshot_ready: false,
+        });
+
+        let bounds_task = container::visible_bounds(self.state.calendar_grid_container_id.clone())
+            .map(move |rect| EchoUiMessage::CalendarSlideBoundsReady(seq, rect));
+        let shot_task = if let Some(wid) = self.state.main_window_id {
+            window::screenshot(wid)
+                .map(move |shot| EchoUiMessage::CalendarSlideScreenshotReady(seq, Some(shot)))
+        } else {
+            window::get_latest().then(move |id_opt| match id_opt {
+                Some(id) => window::screenshot(id)
+                    .map(move |shot| EchoUiMessage::CalendarSlideScreenshotReady(seq, Some(shot))),
+                None => Task::done(EchoUiMessage::CalendarSlideScreenshotReady(seq, None)),
+            })
+        };
+
+        Task::batch([bounds_task, shot_task])
+    }
+
+    fn commit_pending_calendar_slide(&mut self) {
+        let Some(pending) = self.state.pending_calendar_slide.take() else {
+            return;
+        };
+        let cropped = match (pending.bounds, pending.screenshot) {
+            (Some(rect), Some(shot)) => crop_screenshot_to_handle(
+                &shot.bytes,
+                shot.size.width,
+                shot.size.height,
+                shot.scale_factor,
+                rect,
+            ),
+            _ => None,
+        };
+        self.state.calendar_year = pending.target_year;
+        self.state.calendar_month = pending.target_month;
+        self.state.selected_calendar_day = 1;
+        self.state.calendar_slide_snapshot = cropped;
+        self.state.calendar_slide_dir = pending.direction;
+        self.state.calendar_slide_spring = DampedSpring::new(0.0, SpringConfig::SLIDE_GLIDE);
+        self.state.calendar_slide_spring.set_target(1.0);
+        self.state.last_animation_instant = None;
     }
 
     fn handle_create_group(&mut self) -> Task<EchoUiMessage> {
@@ -4252,8 +5068,13 @@ impl EchoApp {
             .map_or(self.state.active_pane, |p| p.target_pane);
         self.sync_nav_pill_spring(target_pane);
         self.state.active_context_menu = None;
+        self.state.active_call_dropdown = ActiveCallDropdown::None;
+        self.state.call_dropdown_spring.set_immediate(0.0);
         self.state.sending_flight = None;
         self.state.status_banner = None;
+        if target_pane == ActiveWorkspacePane::SpatialRoom3D {
+            self.state.sync_mosaic_tile_targets();
+        }
 
         if target_pane == from_pane {
             self.state.sync_screen_share_preview_mode();

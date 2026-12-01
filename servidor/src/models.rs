@@ -112,6 +112,15 @@ pub struct ProveedorCalendarioDto {
     pub fecha_expiracion: Option<String>,
 }
 
+/// Active temporary timeout preventing a user from sending messages or joining calls in a group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpulsionTemporalDto {
+    pub id_conversacion: String,
+    pub id_usuario: String,
+    pub expira_en: String,
+    pub segundos_restantes: u64,
+}
+
 /// Complete workspace snapshot returned by `GET /api/v1/sync` (minimizes roundtrips on slow networks).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceSnapshotDto {
@@ -124,6 +133,10 @@ pub struct WorkspaceSnapshotDto {
     pub horarios_semanales: Vec<HorarioSemanalDto>,
     pub fechas_ocupadas: Vec<FechaOcupadaDto>,
     pub proveedores_calendario: Vec<ProveedorCalendarioDto>,
+    #[serde(default)]
+    pub expulsiones_activas: Vec<ExpulsionTemporalDto>,
+    #[serde(default)]
+    pub server_date: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +159,52 @@ pub struct LoginRequest {
 pub struct AuthResponse {
     pub token: String,
     pub user: UsuarioDto,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuthChallengeResponse {
+    pub requires_verification: bool,
+    pub challenge_id: String,
+    pub email_masked: String,
+    pub expires_in_secs: u64,
+    pub purpose: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyCodeRequest {
+    pub challenge_id: String,
+    pub code: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResendCodeRequest {
+    pub challenge_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimeoutMemberRequest {
+    pub user_id: String,
+    pub duration_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckAttachmentHashRequest {
+    pub sha256: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckAttachmentHashResponse {
+    pub exists: bool,
+    pub attachment: Option<UploadAttachmentResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteMessageResponse {
+    pub msg_id: String,
+    pub conversacion_id: String,
+    pub tombstone_text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,7 +338,7 @@ pub enum WsPacket {
         local_addr: Option<String>,
         x25519_pubkey_hex: String,
     },
-    /// Client <-> Server: live 3D room coordinate & mute/camera/screen state sync.
+    /// Client <-> Server: live 3D room coordinate & mute/deafen/camera/screen state sync.
     CallStateUpdate {
         call_id: String,
         conversacion_id: String,
@@ -287,8 +346,26 @@ pub enum WsPacket {
         x: f32,
         z: f32,
         is_muted: bool,
+        #[serde(default)]
+        is_deafened: bool,
         has_camera: bool,
         is_sharing_screen: bool,
+    },
+    /// Server -> Client: live tombstone replacement when an author deletes an unseen message within 5 minutes.
+    MessageDeleted {
+        msg_id: String,
+        conversacion_id: String,
+        tombstone_text: String,
+    },
+    /// Client <-> Server: call moderation event (`kick`, `mute`, `unmute`, `deafen`, `undeafen`, `timeout`, `lift_timeout`).
+    CallModeration {
+        call_id: String,
+        conversacion_id: String,
+        actor_id: String,
+        target_user_id: String,
+        action: String,
+        duration_secs: Option<u64>,
+        expira_en: Option<String>,
     },
     /// Keepalive ping/pong.
     Ping,

@@ -121,8 +121,39 @@ CREATE TABLE IF NOT EXISTS ADJUNTOS (
     tamano_bytes INTEGER NOT NULL,
     es_imagen INTEGER NOT NULL DEFAULT 0,
     creado_en TEXT NOT NULL,
+    sha256 TEXT,
+    storage_name TEXT,
     FOREIGN KEY (id_conversacion) REFERENCES CONVERSACION(id) ON DELETE CASCADE,
     FOREIGN KEY (id_autor) REFERENCES USUARIOS(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS ADJUNTOS_BLOB (
+    sha256 TEXT PRIMARY KEY,
+    storage_name TEXT NOT NULL,
+    tamano_bytes INTEGER NOT NULL,
+    es_imagen INTEGER NOT NULL DEFAULT 0,
+    creado_en TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS EXPULSIONES_TEMPORALES (
+    id_conversacion TEXT NOT NULL,
+    id_usuario TEXT NOT NULL,
+    expulsado_por TEXT NOT NULL,
+    expira_en TEXT NOT NULL,
+    PRIMARY KEY (id_conversacion, id_usuario),
+    FOREIGN KEY (id_conversacion) REFERENCES CONVERSACION(id) ON DELETE CASCADE,
+    FOREIGN KEY (id_usuario) REFERENCES USUARIOS(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS CODIGOS_VERIFICACION (
+    id TEXT PRIMARY KEY,
+    correo TEXT NOT NULL,
+    proposito TEXT NOT NULL,
+    codigo_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    expira_en TEXT NOT NULL,
+    intentos INTEGER NOT NULL DEFAULT 0,
+    creado_en TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS FECHAS_OCUPADAS (
@@ -185,7 +216,38 @@ AFTER DELETE ON MENSAJES
 BEGIN
     DELETE FROM MENSAJES_FTS WHERE id = old.id;
 END;
+
+CREATE TRIGGER IF NOT EXISTS trg_mensajes_fts_update
+AFTER UPDATE OF contenido ON MENSAJES
+BEGIN
+    DELETE FROM MENSAJES_FTS WHERE id = old.id;
+    INSERT INTO MENSAJES_FTS(id, id_conversacion, contenido)
+    VALUES (new.id, new.id_conversacion, new.contenido);
+END;
 ";
+
+/// Safely applies additive migrations to existing production SQLite databases.
+pub fn run_schema_migrations(conn: &Connection) {
+    // Ignore errors when columns already exist on upgraded databases.
+    let _ = conn.execute("ALTER TABLE ADJUNTOS ADD COLUMN sha256 TEXT", []);
+    let _ = conn.execute("ALTER TABLE ADJUNTOS ADD COLUMN storage_name TEXT", []);
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_adjuntos_sha256 ON ADJUNTOS(sha256)",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_adjuntos_storage ON ADJUNTOS(storage_name)",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_expulsiones_expira ON EXPULSIONES_TEMPORALES(expira_en)",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_codigos_expira ON CODIGOS_VERIFICACION(expira_en)",
+        [],
+    );
+}
 
 /// Inserts ONLY static lookup reference tables (`ESTADOS`, `ROLES`, `TIPO_MENSAJE`, `PROVEEDORES_CALENDARIO`).
 /// Strictly ZERO demo users, ZERO demo groups, ZERO demo messages!
@@ -206,13 +268,14 @@ INSERT OR IGNORE INTO ROLES (id, nombre, descripcion) VALUES
     ('rol_member', 'Miembro',          'Participación estándar en chat, hilos y sala 3D');
 
 INSERT OR IGNORE INTO TIPO_MENSAJE (id, nombre, descripcion) VALUES
-    ('tipo_texto',   'Texto',              'Mensaje de texto enriquecido con @ y #'),
-    ('tipo_hilo',    'Hilo',               'Respuesta contextual dentro de un hilo'),
-    ('tipo_media',   'Multimedia',         'Nota de voz o clip multimedia'),
-    ('medios',       'Imagen / Medios',    'Imagen adjunta o pegada desde portapapeles'),
-    ('documento',    'Documento',          'Archivo o documento adjunto'),
-    ('tipo_enlace',  'Enlace Enriquecido', 'Enlace compartido'),
-    ('tipo_sistema', 'Sistema',            'Evento del sistema');
+    ('tipo_texto',     'Texto',              'Mensaje de texto enriquecido con @ y #'),
+    ('tipo_hilo',      'Hilo',               'Respuesta contextual dentro de un hilo'),
+    ('tipo_media',     'Multimedia',         'Nota de voz o clip multimedia'),
+    ('medios',         'Imagen / Medios',    'Imagen adjunta o pegada desde portapapeles'),
+    ('documento',      'Documento',          'Archivo o documento adjunto'),
+    ('tipo_enlace',    'Enlace Enriquecido', 'Enlace compartido'),
+    ('tipo_sistema',   'Sistema',            'Evento del sistema'),
+    ('tipo_eliminado', 'Eliminado',          'Mensaje eliminado por el autor');
 
 INSERT OR IGNORE INTO PROVEEDORES_CALENDARIO (id, nombre, descripcion) VALUES
     ('prov_google',  'Google Calendar',   'Sincronización con Google Calendar'),

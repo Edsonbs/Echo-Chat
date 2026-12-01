@@ -11,6 +11,7 @@ use iced::{Alignment, Color, Element, Length};
 
 use crate::icons::Icon;
 use crate::message::EchoUiMessage;
+use crate::slide_transition::{SlideAxis, SlideTransition};
 use crate::state::EchoUiState;
 use crate::theme::{
     active_resonance_badge_style, danger_pill_button_style, dark_scrollable_style,
@@ -145,7 +146,7 @@ fn render_module1_weekly_schedules(state: &EchoUiState) -> Element<'_, EchoUiMes
         .collect();
 
     let mut tabs_row = row![
-        text("MÓDULO 1 // MIS HORARIOS SEMANALES RECURRENTES:")
+        text("MIS HORARIOS SEMANALES RECURRENTES:")
             .size(11)
             .color(INDIGO_400),
         Space::with_width(6),
@@ -262,7 +263,7 @@ fn render_module2_monthly_calendar_and_busy_form(
     );
 
     let month_nav = row![
-        text("MÓDULO 2 // CALENDARIO MENSUAL Y DÍAS OCUPADOS")
+        text("CALENDARIO MENSUAL Y DÍAS OCUPADOS")
             .size(11)
             .color(ACCENT_HARMONIC_AMBER),
         Space::with_width(Length::Fill),
@@ -311,6 +312,17 @@ fn render_module2_monthly_calendar_and_busy_form(
         }
         grid_col = grid_col.push(week_row);
     }
+
+    let sliding_grid = container(SlideTransition::new(
+        grid_col,
+        state.calendar_slide_snapshot.clone(),
+        state.calendar_slide_dir,
+        SlideAxis::Horizontal,
+        state.calendar_slide_spring.value(),
+    ))
+    .id(state.calendar_grid_container_id.clone())
+    .width(Length::Fill)
+    .clip(true);
 
     // Specific Busy Date / Range Form
     let all_day_btn = button(
@@ -411,7 +423,7 @@ fn render_module2_monthly_calendar_and_busy_form(
     container(
         column![
             month_nav,
-            grid_col,
+            sliding_grid,
             horizontal_rule(1).style(subtle_rule_style),
             add_busy_bar,
             busy_items_row.wrap(),
@@ -432,6 +444,8 @@ fn render_module2_monthly_calendar_and_busy_form(
 
 fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUiMessage> {
     let is_selected = day == state.selected_calendar_day;
+    let is_past = NaiveDate::from_ymd_opt(state.calendar_year, state.calendar_month, day)
+        .is_some_and(|d| d < state.server_today);
     let slots = state.compute_personal_day_hourly_breakdown(day);
     let free_hours = slots.iter().filter(|s| s.busy_members.is_empty()).count();
     let date_prefix = format!(
@@ -447,15 +461,17 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
         date_prefix.as_str() >= s && date_prefix.as_str() <= e
     });
 
-    let status_text = if free_hours >= 10 {
-        format!("{free_hours}h libres")
+    let status_text = if is_past {
+        "Pasado".to_owned()
     } else if free_hours > 0 {
         format!("{free_hours}h libres")
     } else {
         "Ocupado".to_owned()
     };
 
-    let status_color = if free_hours >= 5 {
+    let status_color = if is_past {
+        TEXT_ZINC_500
+    } else if free_hours >= 12 {
         ACCENT_EMERALD_SYNC
     } else if free_hours > 0 {
         ACCENT_HARMONIC_AMBER
@@ -465,7 +481,7 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
 
     let cell_style = if is_selected {
         primary_pill_button_style
-    } else if free_hours >= 6 && !has_specific_event {
+    } else if !is_past && free_hours >= 12 && !has_specific_event {
         emerald_pill_button_style
     } else {
         subtle_pill_button_style_fn
@@ -476,6 +492,8 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
             row![
                 text(format!("{day}")).size(13).color(if is_selected {
                     Color::WHITE
+                } else if is_past {
+                    TEXT_ZINC_500
                 } else {
                     TEXT_PRIMARY
                 }),
@@ -502,7 +520,7 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
     .into()
 }
 
-fn subtle_pill_button_style_fn(theme: & iced::Theme, status: button::Status) -> button::Style {
+fn subtle_pill_button_style_fn(theme: &iced::Theme, status: button::Status) -> button::Style {
     subtle_pill_button_style(false)(theme, status)
 }
 
@@ -517,9 +535,16 @@ fn render_module3_hourly_group_breakdown(
     );
     let slots = state.compute_personal_day_hourly_breakdown(state.selected_calendar_day);
     let free_count = slots.iter().filter(|s| s.busy_members.is_empty()).count();
+    let day_events = state.compute_personal_day_events(state.selected_calendar_day);
+    let is_past = NaiveDate::from_ymd_opt(
+        state.calendar_year,
+        state.calendar_month,
+        state.selected_calendar_day,
+    )
+    .is_some_and(|d| d < state.server_today);
 
     let header = column![
-        text("MÓDULO 3 // TU DISPONIBILIDAD PERSONAL DEL DÍA")
+        text("EVENTOS DEL DÍA SELECCIONADO")
             .size(11)
             .color(ACCENT_EMERALD_SYNC),
         row![
@@ -531,7 +556,7 @@ fn render_module3_hourly_group_breakdown(
             .color(TEXT_PRIMARY),
             Space::with_width(Length::Fill),
             container(
-                text(format!("{free_count} franjas libres"))
+                text(format!("{free_count}h libres"))
                     .size(10)
                     .color(ACCENT_EMERALD_SYNC)
             )
@@ -543,56 +568,96 @@ fn render_module3_hourly_group_breakdown(
     ]
     .spacing(4);
 
-    let mut slots_col = column![].spacing(6);
-    for slot in slots {
-        let is_all_free = slot.busy_members.is_empty();
-        if is_all_free {
-            let free_card = container(
-                row![
-                    Icon::Check.view(13.0, ACCENT_EMERALD_SYNC),
-                    Space::with_width(8),
-                    text(slot.label).size(12).color(ACCENT_EMERALD_SYNC),
-                    Space::with_width(Length::Fill),
-                    text("LIBRE").size(11).color(ACCENT_EMERALD_SYNC),
-                ]
-                .align_y(Alignment::Center),
+    let mut events_col = column![].spacing(8);
+    if is_past {
+        events_col = events_col.push(
+            container(
+                text("Fecha pasada · No se pueden añadir nuevos eventos en días anteriores a hoy.")
+                    .size(11)
+                    .color(TEXT_ZINC_500),
             )
-            .padding([7, 10])
+            .padding([8, 10])
             .width(Length::Fill)
             .clip(true)
-            .style(|t| emerald_pill_button_style(t, button::Status::Active).into_slot_box());
-            slots_col = slots_col.push(free_card);
-        } else {
-            let reasons: String = slot
-                .busy_members
-                .iter()
-                .map(|(_, why)| why.as_str())
-                .collect::<Vec<_>>()
-                .join(" • ");
+            .style(resonance_card_style),
+        );
+    }
 
-            let busy_card = container(
+    if day_events.is_empty() {
+        events_col = events_col.push(
+            container(
+                column![
+                    Icon::Calendar.view(24.0, TEXT_ZINC_500),
+                    text("No hay eventos para este día.")
+                        .size(13)
+                        .color(TEXT_PRIMARY),
+                    text(format!("Tienes las {free_count} horas libres."))
+                        .size(11)
+                        .color(ACCENT_EMERALD_SYNC),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .padding([28, 16])
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .clip(true)
+            .style(resonance_card_style),
+        );
+    } else {
+        for ev in day_events {
+            let mut card_row = row![
                 column![
                     row![
-                        text(slot.label).size(12).color(TEXT_MUTED),
-                        Space::with_width(Length::Fill),
-                        text("Ocupado").size(10).color(ACCENT_HARMONIC_AMBER),
-                    ],
-                    text(reasons).size(10).color(TEXT_ZINC_500),
+                        text(ev.title).size(13).color(TEXT_PRIMARY),
+                        Space::with_width(8),
+                        if ev.is_recurring {
+                            Element::from(
+                                container(text("Recurrente").size(9).color(INDIGO_400))
+                                    .padding([2, 6])
+                                    .clip(true)
+                                    .style(active_resonance_badge_style),
+                            )
+                        } else {
+                            Space::with_width(0).into()
+                        },
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        Icon::Clock.view(11.0, ACCENT_HARMONIC_AMBER),
+                        Space::with_width(5),
+                        text(ev.time_range).size(11).color(TEXT_MUTED),
+                    ]
+                    .align_y(Alignment::Center),
                 ]
-                .spacing(2),
-            )
-            .padding([6, 10])
-            .width(Length::Fill)
-            .clip(true)
-            .style(resonance_card_style);
-            slots_col = slots_col.push(busy_card);
+                .spacing(3),
+                Space::with_width(Length::Fill),
+            ]
+            .align_y(Alignment::Center);
+
+            if let Some(busy_id) = ev.busy_id {
+                card_row = card_row.push(
+                    button(Icon::Trash.view(13.0, ACCENT_CRIMSON))
+                        .padding([5, 8])
+                        .style(danger_pill_button_style)
+                        .on_press(EchoUiMessage::DeleteBusyDate(busy_id)),
+                );
+            }
+
+            events_col = events_col.push(
+                container(card_row)
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .clip(true)
+                    .style(resonance_card_style),
+            );
         }
     }
 
     let body_list: Element<'_, EchoUiMessage> = if stacked {
-        slots_col.into()
+        events_col.into()
     } else {
-        scrollable(slots_col)
+        scrollable(events_col)
             .height(Length::Fill)
             .style(dark_scrollable_style)
             .into()
@@ -616,21 +681,6 @@ fn render_module3_hourly_group_breakdown(
     .clip(true)
     .style(resonance_card_style)
     .into()
-}
-
-trait SlotButtonStyleExt {
-    fn into_slot_box(self) -> container::Style;
-}
-
-impl SlotButtonStyleExt for button::Style {
-    fn into_slot_box(self) -> container::Style {
-        container::Style {
-            background: self.background,
-            text_color: Some(self.text_color),
-            border: self.border,
-            shadow: self.shadow,
-        }
-    }
 }
 
 const fn spanish_month_name(month: u32) -> &'static str {

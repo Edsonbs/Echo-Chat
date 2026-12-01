@@ -326,9 +326,18 @@ impl ParsedAttachment {
 }
 
 impl MensajeDetail {
+    /// Returns `true` if this message was deleted by its author and replaced with a tombstone.
+    #[must_use]
+    pub fn is_deleted_tombstone(&self) -> bool {
+        self.id_tipo_mensaje == "tipo_eliminado"
+    }
+
     /// Parses attachment metadata if this message carries a real file or image attachment.
     #[must_use]
     pub fn parsed_attachment(&self) -> Option<ParsedAttachment> {
+        if self.is_deleted_tombstone() {
+            return None;
+        }
         let rest = self.contenido.strip_prefix("ATTACHMENT|")?;
         let mut parts = rest.splitn(4, '|');
         let file_path = parts.next()?.to_owned();
@@ -473,16 +482,19 @@ impl ConfiguracionDispositivoRecord {
             / f64::from(self.monitor_alto_nativo.max(720))
     }
 
-    /// Generates aspect-ratio-locked resolution presets from native down to 720p vertical minimum.
+    /// Generates aspect-ratio-locked resolution presets from the selected monitor's exact native
+    /// resolution down to `720p` vertical minimum (never offering anything above native).
     #[must_use]
     pub fn aspect_ratio_presets(&self) -> Vec<(u32, u32, String)> {
-        let mut heights = vec![self.monitor_alto_nativo.max(720)];
-        for candidate_h in [1440_u32, 1080, 900, 720] {
-            if candidate_h < self.monitor_alto_nativo && !heights.contains(&candidate_h) {
+        let native_h = self.monitor_alto_nativo.max(720);
+        let native_w = self.monitor_ancho_nativo.max(1280);
+        let mut heights = vec![native_h];
+        for candidate_h in [2160_u32, 1440, 1080, 900, 720] {
+            if candidate_h < native_h && !heights.contains(&candidate_h) {
                 heights.push(candidate_h);
             }
         }
-        if !heights.contains(&720) {
+        if !heights.contains(&720) && native_h >= 720 {
             heights.push(720);
         }
 
@@ -491,15 +503,13 @@ impl ConfiguracionDispositivoRecord {
             .into_iter()
             .map(|h| {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let w = if h == self.monitor_alto_nativo {
-                    self.monitor_ancho_nativo
+                let w = if h == native_h {
+                    native_w
                 } else {
-                    (f64::from(h) * ratio).round() as u32
+                    ((f64::from(h) * ratio).round() as u32).min(native_w)
                 };
-                let label = if h == self.monitor_alto_nativo {
+                let label = if h == native_h {
                     format!("{w}x{h} (Nativa)")
-                } else if h == 720 {
-                    format!("{w}x{h} (Mín 720p)")
                 } else {
                     format!("{w}x{h}")
                 };
@@ -508,41 +518,65 @@ impl ConfiguracionDispositivoRecord {
             .collect()
     }
 
-    /// Calculates `(width, height, clamped_below_720p)` when the user edits the Vertical (Height) axis.
-    /// Enforces the strict minimum of `720` vertical pixels.
+    /// Calculates `(width, height, was_clamped)` when the user edits the Vertical (Height) axis.
+    /// Strictly enforces `720 <= height <= monitor_alto_nativo` (never above the selected monitor's native resolution).
     #[must_use]
     pub fn compute_from_height(&self, requested_height: u32) -> (u32, u32, bool) {
-        let clamped = requested_height < 720;
-        let h = requested_height.max(720).min(self.monitor_alto_nativo.max(2160));
+        let max_h = self.monitor_alto_nativo.max(720);
+        let max_w = self.monitor_ancho_nativo.max(1280);
+        let clamped = requested_height < 720 || requested_height > max_h;
+        let h = requested_height.clamp(720, max_h);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let w = if h == self.monitor_alto_nativo {
-            self.monitor_ancho_nativo
+        let w = if h == max_h {
+            max_w
         } else {
-            (f64::from(h) * self.aspect_ratio()).round() as u32
+            ((f64::from(h) * self.aspect_ratio()).round() as u32).min(max_w)
         };
         (w, h, clamped)
     }
 
-    /// Calculates `(width, height, clamped_below_720p)` when the user edits the Horizontal (Width) axis.
-    /// Enforces that the resulting vertical height is never below `720` pixels.
+    /// Calculates `(width, height, was_clamped)` when the user edits the Horizontal (Width) axis.
+    /// Strictly enforces `720p <= resolution <= native` of the currently selected monitor.
     #[must_use]
     pub fn compute_from_width(&self, requested_width: u32) -> (u32, u32, bool) {
+        let max_h = self.monitor_alto_nativo.max(720);
+        let max_w = self.monitor_ancho_nativo.max(1280);
         let ratio = self.aspect_ratio();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let raw_h = (f64::from(requested_width) / ratio).round() as u32;
         if raw_h < 720 {
             let (min_w, min_h, _) = self.compute_from_height(720);
             (min_w, min_h, true)
+        } else if requested_width > max_w || raw_h > max_h {
+            (max_w, max_h, true)
         } else {
-            let h = raw_h.min(self.monitor_alto_nativo.max(2160));
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let w = if h == self.monitor_alto_nativo {
-                self.monitor_ancho_nativo
+            let h = raw_h.clamp(720, max_h);
+            let w = if h == max_h {
+                max_w
             } else {
-                requested_width
+                requested_width.min(max_w)
             };
             (w, h, false)
         }
+    }
+
+    /// Returns the allowed screen-share FPS options capped by the selected monitor's refresh rate
+    /// and a strict `120 FPS` ceiling:
+    /// - `>= 120 Hz` -> `[24, 30, 60, 90, 120]`
+    /// - `90..119 Hz` -> `[24, 30, 60, 90]`
+    /// - `60..89 Hz` (e.g. `60 Hz` or `75 Hz`) -> `[24, 30, 60]`
+    /// - `30..59 Hz` -> `[24, 30]`
+    #[must_use]
+    pub fn allowed_fps_for_refresh_rate(refresh_rate_hz: u32) -> Vec<u32> {
+        let cap = refresh_rate_hz.clamp(24, 120);
+        let mut out: Vec<u32> = [24_u32, 30, 60, 90, 120]
+            .into_iter()
+            .filter(|&fps| fps <= cap)
+            .collect();
+        if out.is_empty() {
+            out.push(24);
+        }
+        out
     }
 }
 

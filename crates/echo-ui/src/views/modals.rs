@@ -9,13 +9,15 @@ use chrono::{Datelike, NaiveDate};
 use echo_storage::models::{RolGrupoNivel, UsuarioRecord};
 use iced::widget::{
     button, column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable,
-    stack, text, text_input, Space,
+    slider, stack, text, text_input, Space,
 };
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
-use crate::state::{format_file_size, ActiveModal, EchoUiState, ModalSourceKind};
+use crate::state::{
+    format_file_size, ActiveModal, EchoUiState, ModalSourceKind, TIMEOUT_LEVELS,
+};
 use crate::theme::{
     active_resonance_badge_style, avatar_circle_style, composite_over, danger_pill_button_style,
     dark_scrollable_style, emerald_pill_button_style, floating_input_style,
@@ -296,6 +298,66 @@ fn render_morph_origin_pill(
         .clip(true)
         .style(modal_card_morph_style(anim_t, cur_radius))
         .into(),
+        (ActiveModal::GroupInfoAndMembers, ModalSourceKind::CallHeaderTitle) => {
+            let call_conv_id = state.call_context_conv_id();
+            let conv_opt = state
+                .conversaciones
+                .iter()
+                .find(|c| c.id == call_conv_id)
+                .or_else(|| state.active_conversacion());
+            let conv_title = conv_opt.map_or("Sala de Llamada", |c| c.titulo.as_str());
+            let conv_photo = conv_opt.and_then(|c| c.url_foto.as_deref());
+            let duration_label = state.call_duration_label();
+            let initials: String = conv_title
+                .split_whitespace()
+                .filter(|w| w.chars().any(char::is_alphanumeric))
+                .filter_map(|w| w.chars().next())
+                .take(2)
+                .collect::<String>()
+                .to_uppercase();
+            let avatar_inner: Element<'_, EchoUiMessage> =
+                if let Some(handle) = state.resolve_circular_avatar_handle(conv_photo) {
+                    iced_image(handle.clone())
+                        .width(Length::Fixed(30.0))
+                        .height(Length::Fixed(30.0))
+                        .into()
+                } else {
+                    container(text(initials).size(11).color(Color::WHITE))
+                        .width(Length::Fixed(30.0))
+                        .height(Length::Fixed(30.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .clip(true)
+                        .style(avatar_circle_style(conv_photo))
+                        .into()
+                };
+            container(
+                row![
+                    avatar_inner,
+                    Space::with_width(8),
+                    column![
+                        text(conv_title)
+                            .size(13)
+                            .color(TEXT_PRIMARY)
+                            .wrapping(text::Wrapping::None),
+                        text(duration_label)
+                            .size(10)
+                            .color(ACCENT_EMERALD_SYNC)
+                            .wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(1),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 8])
+            .width(Length::Fixed(cur_w))
+            .height(Length::Fixed(cur_h))
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Center)
+            .clip(true)
+            .style(modal_card_morph_style_ex(anim_t, cur_radius, true))
+            .into()
+        }
         (ActiveModal::GroupInfoAndMembers, ModalSourceKind::ChatHeaderTitle)
         | (ActiveModal::GroupInfoAndMembers, _) => {
             let conv_opt = state.active_conversacion();
@@ -461,11 +523,17 @@ pub fn render_context_menu_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
             file_path,
             file_name,
         } => render_image_context_menu(state, file_path, file_name),
+        ContextMenuTarget::CallParticipant { user_id, handle } => {
+            render_call_participant_context_menu(state, user_id, handle)
+        }
     };
+
+    // Click barrier keeps interactive sliders/chips inside the context menu from closing the overlay
+    let shielded_card = mouse_area(menu_card).on_press(EchoUiMessage::ModalSurfaceClicked);
 
     Some(
         mouse_area(
-            container(menu_card)
+            container(shielded_card)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)
@@ -601,9 +669,56 @@ fn render_conversation_context_menu<'a>(
             ));
     }
 
+    // Notification mute / unmute controls (1h, 5h, 1d, 1w, Indefinite) for both groups and 1-on-1 DMs
+    let is_muted_notif = state.is_conversation_muted_now(conv_id);
+    col = col.push(horizontal_rule(1).style(subtle_rule_style));
+    if is_muted_notif {
+        col = col.push(context_menu_item(
+            Icon::Bell,
+            ACCENT_EMERALD_SYNC,
+            "Desilenciar notificaciones",
+            EchoUiMessage::UnmuteConversationNotifications(conv_id.to_owned()),
+        ));
+    } else {
+        let mut mute_chips_row = row![].spacing(5);
+        for (label, secs) in [
+            ("1 hora", Some(3_600_i64)),
+            ("5 horas", Some(18_000_i64)),
+            ("1 día", Some(86_400_i64)),
+            ("1 semana", Some(604_800_i64)),
+            ("Indefinido", None),
+        ] {
+            mute_chips_row = mute_chips_row.push(
+                button(text(label).size(11).color(TEXT_PRIMARY))
+                    .padding([4, 9])
+                    .style(subtle_pill_button_style(false))
+                    .on_press(EchoUiMessage::MuteConversationNotifications {
+                        conv_id: conv_id.to_owned(),
+                        duration_secs: secs,
+                    }),
+            );
+        }
+        let mute_chips = mute_chips_row.wrap();
+        col = col.push(
+            column![
+                row![
+                    Icon::BellOff.view(13.0, ACCENT_HARMONIC_AMBER),
+                    Space::with_width(6),
+                    text("Silenciar notificaciones")
+                        .size(12)
+                        .color(ACCENT_HARMONIC_AMBER),
+                ]
+                .align_y(Alignment::Center),
+                mute_chips,
+            ]
+            .spacing(6)
+            .padding([4, 6]),
+        );
+    }
+
     container(col)
         .padding(14)
-        .width(Length::Fixed(metrics.modal_width(310.0)))
+        .width(Length::Fixed(metrics.modal_width(330.0)))
         .clip(true)
         .style(popover_menu_style)
         .into()
@@ -616,12 +731,28 @@ fn render_message_context_menu<'a>(
     let Some(msg) = state.mensajes.iter().find(|m| m.id == msg_id) else {
         return container(text("Mensaje no disponible").size(12)).into();
     };
-    let is_group = state
-        .active_conversacion()
-        .is_some_and(echo_storage::models::ConversacionSummary::es_grupo);
-    let my_role = state.my_role_in_active_group();
-    let is_author = msg.id_autor == state.local_user.id;
-    let can_delete = my_role.can_delete_message(is_author, is_group);
+    if msg.is_deleted_tombstone() {
+        return container(
+            column![
+                row![
+                    text("Mensaje eliminado").size(13).color(TEXT_MUTED),
+                    Space::with_width(Length::Fill),
+                    button(Icon::Close.view(13.0, TEXT_MUTED))
+                        .padding([2, 6])
+                        .style(ghost_text_button_style)
+                        .on_press(EchoUiMessage::CloseContextMenu),
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6),
+        )
+        .padding(14)
+        .width(Length::Fixed(state.responsive().modal_width(260.0)))
+        .clip(true)
+        .style(popover_menu_style)
+        .into();
+    }
+    let can_delete = state.can_delete_message_now(msg);
 
     let mut col = column![
         row![
@@ -742,9 +873,23 @@ fn render_user_context_menu<'a>(
             let can_demote = my_role.can_demote_admin(target_role);
             let can_transfer = my_role.can_transfer_ownership(is_self);
             let can_kick = my_role.can_expel(target_role, is_self);
+            let active_timeout =
+                state.active_timeout_remaining_secs(&state.active_conversacion_id, &uid);
 
             if can_promote || can_demote || can_transfer || can_kick {
-                col = col.push(horizontal_rule(1));
+                col = col.push(horizontal_rule(1).style(subtle_rule_style));
+            }
+            // Lift an active temporary timeout right from the Group Members list!
+            if active_timeout.is_some() && can_kick {
+                col = col.push(context_menu_item(
+                    Icon::Clock,
+                    ACCENT_EMERALD_SYNC,
+                    "Quitar expulsión temporal",
+                    EchoUiMessage::LiftMemberTimeout {
+                        conv_id: state.active_conversacion_id.clone(),
+                        user_id: uid.clone(),
+                    },
+                ));
             }
             if can_promote {
                 col = col.push(context_menu_item(
@@ -775,7 +920,7 @@ fn render_user_context_menu<'a>(
                     Icon::UserMinus,
                     ACCENT_CRIMSON,
                     "Expulsar del grupo",
-                    EchoUiMessage::ExpelMemberFromActiveGroup(uid),
+                    EchoUiMessage::ExpelMemberFromActiveGroup(uid.clone()),
                 ));
             }
         }
@@ -783,7 +928,230 @@ fn render_user_context_menu<'a>(
 
     container(col)
         .padding(14)
-        .width(Length::Fixed(state.responsive().modal_width(300.0)))
+        .width(Length::Fixed(state.responsive().modal_width(310.0)))
+        .clip(true)
+        .style(popover_menu_style)
+        .into()
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_call_participant_context_menu<'a>(
+    state: &'a EchoUiState,
+    user_id: &str,
+    handle: &str,
+) -> Element<'a, EchoUiMessage> {
+    let peer_opt = state
+        .spatial_avatars
+        .iter()
+        .find(|p| p.user_id == user_id);
+    let display_name = peer_opt
+        .map(|p| p.nombre.clone())
+        .unwrap_or_else(|| format!("@{handle}"));
+    let volume_pct = peer_opt.map_or(100.0, |p| p.volume_pct);
+    let peer_is_muted = peer_opt.is_some_and(|p| p.is_muted);
+    let peer_is_deafened = peer_opt.is_some_and(|p| p.is_deafened);
+    let is_locally_muted = state.locally_muted_peers.contains(user_id);
+
+    let call_conv_id = state.call_context_conv_id().to_owned();
+    let is_group = state
+        .conversaciones
+        .iter()
+        .find(|c| c.id == call_conv_id)
+        .is_some_and(echo_storage::models::ConversacionSummary::es_grupo);
+    let my_role = state.my_role_in_conversacion(&call_conv_id);
+    let target_role = state
+        .cached_participants_by_conv
+        .get(&call_conv_id)
+        .unwrap_or(&state.participantes)
+        .iter()
+        .find(|p| p.usuario.id == user_id)
+        .map_or(RolGrupoNivel::Miembro, echo_storage::models::ParticipanteDetail::nivel_rol);
+    let is_admin_or_owner = matches!(my_role, RolGrupoNivel::Propietario | RolGrupoNivel::Admin);
+    let can_timeout = is_group && my_role.can_expel(target_role, user_id == state.local_user.id);
+
+    let uid_vol = user_id.to_owned();
+    let mut col = column![
+        row![
+            text(display_name).size(14).color(TEXT_PRIMARY),
+            Space::with_width(Length::Fill),
+            button(Icon::Close.view(13.0, TEXT_MUTED))
+                .padding([2, 6])
+                .style(ghost_text_button_style)
+                .on_press(EchoUiMessage::CloseContextMenu),
+        ]
+        .align_y(Alignment::Center),
+        horizontal_rule(1).style(subtle_rule_style),
+        // 1. Per-user volume slider 0%..=200% (1% precision: 11%, 43%, 88%, 175%...)
+        container(
+            column![
+                row![
+                    Icon::Volume.view(13.0, INDIGO_400),
+                    Space::with_width(6),
+                    text("Volumen de usuario").size(12).color(TEXT_PRIMARY),
+                    Space::with_width(Length::Fill),
+                    text(format!("{volume_pct:.0}%"))
+                        .size(12)
+                        .color(ACCENT_RESONANCE_CYAN),
+                ]
+                .align_y(Alignment::Center),
+                slider(0.0..=200.0, volume_pct, move |v| {
+                    EchoUiMessage::SetParticipantVolume {
+                        user_id: uid_vol.clone(),
+                        volume_pct: v,
+                    }
+                })
+                .step(1.0_f32),
+                row![
+                    text("0%").size(9).color(TEXT_ZINC_500),
+                    Space::with_width(Length::Fill),
+                    text("100%").size(9).color(TEXT_ZINC_500),
+                    Space::with_width(Length::Fill),
+                    text("200%").size(9).color(TEXT_ZINC_500),
+                ],
+            ]
+            .spacing(5),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .clip(true)
+        .style(resonance_card_style),
+        // 2. Local-only mute ("Silenciar para mí" — distinct from remote mute!)
+        context_menu_item(
+            if is_locally_muted {
+                Icon::Volume
+            } else {
+                Icon::VolumeOff
+            },
+            if is_locally_muted {
+                ACCENT_EMERALD_SYNC
+            } else {
+                UNREAD_PURPLE_BRIGHT
+            },
+            if is_locally_muted {
+                "Quitar silencio (para mí)"
+            } else {
+                "Silenciar para mí"
+            },
+            EchoUiMessage::ToggleLocalMutePeer(user_id.to_owned()),
+        ),
+    ]
+    .spacing(6);
+
+    // 3. Kick from call (ANY group member can kick target; target can rejoin immediately)
+    if is_group {
+        col = col.push(horizontal_rule(1).style(subtle_rule_style));
+        col = col.push(context_menu_item(
+            Icon::PhoneOff,
+            ACCENT_HARMONIC_AMBER,
+            "Echar de la llamada",
+            EchoUiMessage::KickFromCall(user_id.to_owned()),
+        ));
+    }
+
+    // 4. Remote Mute & Remote Deafen (Admin & Owner ONLY — admins CAN mutually mute/deafen each other!)
+    if is_group && is_admin_or_owner {
+        col = col.push(context_menu_item(
+            if peer_is_muted {
+                Icon::Mic
+            } else {
+                Icon::MicOff
+            },
+            if peer_is_muted {
+                ACCENT_EMERALD_SYNC
+            } else {
+                ACCENT_HARMONIC_AMBER
+            },
+            if peer_is_muted {
+                "Quitar silencio de micrófono"
+            } else {
+                "Silenciar micrófono (para todos)"
+            },
+            EchoUiMessage::RemoteMuteCallParticipant {
+                user_id: user_id.to_owned(),
+                muted: !peer_is_muted,
+            },
+        ));
+        col = col.push(context_menu_item(
+            if peer_is_deafened {
+                Icon::Headphones
+            } else {
+                Icon::HeadphonesOff
+            },
+            if peer_is_deafened {
+                ACCENT_EMERALD_SYNC
+            } else {
+                ACCENT_CRIMSON
+            },
+            if peer_is_deafened {
+                "Quitar ensordecimiento"
+            } else {
+                "Ensordecer usuario"
+            },
+            EchoUiMessage::RemoteDeafenCallParticipant {
+                user_id: user_id.to_owned(),
+                deafened: !peer_is_deafened,
+            },
+        ));
+    }
+
+    // 5. Temporary Timeout 10-Level Slider (Owner -> anyone; Admin -> Members ONLY!)
+    if can_timeout {
+        let lvl = usize::from(state.timeout_slider_level.min(9));
+        let (_, dur_label) = TIMEOUT_LEVELS[lvl];
+        col = col.push(horizontal_rule(1).style(subtle_rule_style));
+        col = col.push(
+            container(
+                column![
+                    row![
+                        Icon::Clock.view(13.0, ACCENT_CRIMSON),
+                        Space::with_width(6),
+                        text("Expulsión temporal").size(12).color(ACCENT_CRIMSON),
+                        Space::with_width(Length::Fill),
+                        text(dur_label).size(11).color(TEXT_PRIMARY),
+                    ]
+                    .align_y(Alignment::Center),
+                    slider(0_u8..=9_u8, state.timeout_slider_level.min(9), |v| {
+                        EchoUiMessage::TimeoutSliderChanged(v)
+                    })
+                    .step(1_u8),
+                    row![
+                        text("30s").size(9).color(TEXT_ZINC_500),
+                        Space::with_width(Length::Fill),
+                        text("15m").size(9).color(TEXT_ZINC_500),
+                        Space::with_width(Length::Fill),
+                        text("1h").size(9).color(TEXT_ZINC_500),
+                        Space::with_width(Length::Fill),
+                        text("1 sem").size(9).color(TEXT_ZINC_500),
+                    ],
+                    button(
+                        row![
+                            Icon::UserMinus.view(13.0, ACCENT_CRIMSON),
+                            Space::with_width(6),
+                            text(format!("Echar temporalmente ({dur_label})")).size(12),
+                        ]
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([7, 12])
+                    .width(Length::Fill)
+                    .style(danger_pill_button_style)
+                    .on_press(EchoUiMessage::ApplyMemberTimeout {
+                        conv_id: call_conv_id,
+                        user_id: user_id.to_owned(),
+                        level: state.timeout_slider_level.min(9),
+                    }),
+                ]
+                .spacing(6),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .clip(true)
+            .style(resonance_card_style),
+        );
+    }
+
+    container(col)
+        .padding(14)
+        .width(Length::Fixed(state.responsive().modal_width(340.0)))
         .clip(true)
         .style(popover_menu_style)
         .into()
@@ -1606,12 +1974,78 @@ fn render_group_info_modal(
         let is_self = part.usuario.id == state.local_user.id;
         let target_role = part.nivel_rol();
         let dot_color = status_dot_color(&part.usuario.estado_id);
+        let in_active_call = state
+            .spatial_avatars
+            .iter()
+            .any(|a| a.user_id == part.usuario.id)
+            && state.call_context_conv_id() == state.active_conversacion_id;
+        let timeout_rem =
+            state.active_timeout_remaining_secs(&state.active_conversacion_id, &part.usuario.id);
 
         let role_icon = match target_role {
             RolGrupoNivel::Propietario => Icon::Crown.view(13.0, ACCENT_HARMONIC_AMBER),
             RolGrupoNivel::Admin => Icon::Shield.view(13.0, ACCENT_RESONANCE_CYAN),
             RolGrupoNivel::Miembro => Icon::User.view(13.0, TEXT_ZINC_500),
         };
+
+        let mut name_line = row![
+            role_icon,
+            Space::with_width(5),
+            text(if is_self {
+                format!("{} (Tú)", part.usuario.nombre)
+            } else {
+                part.usuario.nombre.clone()
+            })
+            .size(13)
+            .color(TEXT_PRIMARY),
+        ]
+        .align_y(Alignment::Center);
+
+        // Discreet tiny emerald green dot indicating this member is currently in the call
+        if in_active_call {
+            name_line = name_line.push(Space::with_width(7)).push(
+                container(Space::new(Length::Fixed(7.0), Length::Fixed(7.0)))
+                    .clip(true)
+                    .style(|_theme: &iced::Theme| container::Style {
+                        background: Some(iced::Background::Color(ACCENT_EMERALD_SYNC)),
+                        border: iced::Border {
+                            radius: 999.0.into(),
+                            ..iced::Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+            );
+        }
+
+        if let Some(rem) = timeout_rem {
+            name_line = name_line.push(Space::with_width(8)).push(
+                container(
+                    row![
+                        Icon::Clock.view(10.0, ACCENT_CRIMSON),
+                        Space::with_width(4),
+                        text(EchoUiState::format_countdown(rem))
+                            .size(10)
+                            .color(ACCENT_CRIMSON),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 6])
+                .clip(true)
+                .style(|_theme: &iced::Theme| container::Style {
+                    background: Some(iced::Background::Color(composite_over(
+                        ZINC_900,
+                        ACCENT_CRIMSON,
+                        0.16,
+                    ))),
+                    border: iced::Border {
+                        color: composite_over(ZINC_900, ACCENT_CRIMSON, 0.35),
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
 
         let mut item_row = row![
             button(
@@ -1627,18 +2061,7 @@ fn render_group_info_modal(
                         )),
                     Space::with_width(10),
                     column![
-                        row![
-                            role_icon,
-                            Space::with_width(5),
-                            text(if is_self {
-                                format!("{} (Tú)", part.usuario.nombre)
-                            } else {
-                                part.usuario.nombre.clone()
-                            })
-                            .size(13)
-                            .color(TEXT_PRIMARY),
-                        ]
-                        .align_y(Alignment::Center),
+                        name_line,
                         text(format!(
                             "@{} • {} • {}",
                             part.usuario.id_publico, part.rol_nombre, part.usuario.estado_nombre

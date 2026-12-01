@@ -1,6 +1,8 @@
 //! Fullscreen Image Lightbox (pure mouse-wheel zoom, left-click drag-to-pan, click outside to exit)
 //! and Fullscreen Call Video Overlay (for live full-resolution screen shares and HD webcams).
 
+use std::time::Instant;
+
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{
@@ -11,12 +13,13 @@ use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, 
 use crate::icons::Icon;
 use crate::message::{ContextMenuTarget, EchoUiMessage};
 use crate::state::{
-    format_file_size, CallFullscreenTarget, EchoUiState, ImageLightboxState, LiveVideoFrame,
+    format_file_size, CallFullscreenTarget, CallPipState, EchoUiState, ImageLightboxState,
+    LiveVideoFrame,
 };
 use crate::theme::{
     danger_pill_button_style, modal_backdrop_animated_style, modal_card_animated_style,
     modal_card_style, subtle_pill_button_style, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC,
-    ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, TEXT_MUTED, TEXT_PRIMARY,
+    ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 /// Renders the full-window Image Lightbox overlay:
@@ -360,27 +363,36 @@ impl canvas::Program<EchoUiMessage> for ImageLightboxCanvas<'_> {
 }
 
 /// Renders a live call screen share or webcam in full-window cinema mode with mouse-wheel zoom,
-/// left-click drag-to-pan (just like the image lightbox), and live hardware encoder telemetry.
+/// left-click drag-to-pan, and—whenever the participant shares both screen and webcam—an
+/// interactive floating Picture-in-Picture (PiP) window with Discord-style drag inertia, corner
+/// gravity snapping, live resizing, visibility toggle, and 1-click fullscreen <-> PiP swapping.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
     let target = state.call_fullscreen_video.as_ref()?;
 
-    let (title, subtitle, frame_opt): (String, String, Option<&LiveVideoFrame>) = match target {
+    // Resolve primary stream + optional paired stream (camera + screen of the same participant)
+    let (base_title, base_sub, base_frame, pair_title, pair_sub, pair_frame): (
+        String,
+        String,
+        Option<&LiveVideoFrame>,
+        String,
+        String,
+        Option<&LiveVideoFrame>,
+    ) = match target {
         CallFullscreenTarget::LocalWebcam => (
-            "Tu Cámara HD — Pantalla completa".to_owned(),
-            "Rueda: zoom | Clic izq. y arrastrar: mover".to_owned(),
+            "Tu Cámara HD".to_owned(),
+            "Rueda: zoom | Arrastrar: mover".to_owned(),
             state.local_webcam_frame.as_ref(),
+            "Tu Pantalla".to_owned(),
+            "Retransmisión en directo".to_owned(),
+            state.local_screen_frame.as_ref(),
         ),
         CallFullscreenTarget::LocalScreen => {
             let live_fps = state
                 .screen_capture
                 .as_ref()
                 .map_or(state.device_config.fps, |s| s.measured_fps());
-            let backend = state
-                .screen_capture
-                .as_ref()
-                .map_or_else(|| state.device_config.codec_preferido.clone(), |s| s.active_backend_label());
             let (ew, eh) = state
                 .screen_capture
                 .as_ref()
@@ -393,11 +405,14 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 );
             (
                 format!(
-                    "Tu Pantalla ({ew}x{eh} • {live_fps}/{} FPS • {} Mbps)",
-                    state.device_config.fps, state.device_config.bitrate_mbps,
+                    "Tu Pantalla ({ew}×{eh} · {live_fps} FPS · {} Mbps)",
+                    state.device_config.bitrate_mbps,
                 ),
-                format!("{backend} • Rueda: zoom | Clic izq. y arrastrar: mover"),
+                "Rueda: zoom | Arrastrar: mover".to_owned(),
                 state.local_screen_frame.as_ref(),
+                "Tu Cámara HD".to_owned(),
+                "Cámara en directo".to_owned(),
+                state.local_webcam_frame.as_ref(),
             )
         }
         CallFullscreenTarget::RemoteWebcam(uid) => {
@@ -407,9 +422,12 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 .find(|p| p.user_id == *uid)
                 .map_or("Participante", |p| p.nombre.as_str());
             (
-                format!("Cámara de {name} — Pantalla completa"),
-                "Rueda: zoom | Clic izq. y arrastrar: mover".to_owned(),
+                format!("Cámara de {name}"),
+                "Rueda: zoom | Arrastrar: mover".to_owned(),
                 state.remote_webcam_frames.get(uid),
+                format!("Pantalla de {name}"),
+                "Retransmisión en directo".to_owned(),
+                state.remote_screen_frames.get(uid),
             )
         }
         CallFullscreenTarget::RemoteScreen(uid) => {
@@ -421,13 +439,23 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             let dims = state
                 .remote_screen_frames
                 .get(uid)
-                .map_or_else(String::new, |f| format!(" ({}x{})", f.width, f.height));
+                .map_or_else(String::new, |f| format!(" ({}×{})", f.width, f.height));
             (
-                format!("Pantalla compartida de {name}{dims}"),
-                "Decodificación GPU HW • Rueda: zoom | Clic izq. y arrastrar: mover".to_owned(),
+                format!("Pantalla de {name}{dims}"),
+                "Rueda: zoom | Arrastrar: mover".to_owned(),
                 state.remote_screen_frames.get(uid),
+                format!("Cámara de {name}"),
+                "Cámara en directo".to_owned(),
+                state.remote_webcam_frames.get(uid),
             )
         }
+    };
+
+    let has_paired_stream = base_frame.is_some() && pair_frame.is_some();
+    let (title, subtitle, main_frame, pip_frame) = if has_paired_stream && state.call_pip.swapped {
+        (pair_title, pair_sub, pair_frame, base_frame)
+    } else {
+        (base_title, base_sub, base_frame, pair_frame)
     };
 
     let is_muted = state
@@ -437,29 +465,98 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         .is_some_and(|p| p.is_muted);
     let zoom_pct = (state.call_fullscreen_zoom * 100.0).round();
 
-    let top_bar = container(
-        row![
-            Icon::ScreenShare.view(16.0, ACCENT_RESONANCE_CYAN),
-            Space::with_width(8),
-            column![
-                text(title).size(13).color(TEXT_PRIMARY),
-                text(subtitle).size(11).color(TEXT_MUTED),
-            ]
-            .spacing(1),
-            Space::with_width(Length::Fill),
+    let mut top_row = row![
+        Icon::ScreenShare.view(16.0, ACCENT_RESONANCE_CYAN),
+        Space::with_width(8),
+        column![
+            text(title).size(13).color(TEXT_PRIMARY),
+            text(if has_paired_stream {
+                format!("{subtitle} | Arrastra o redimensiona la ventana PiP")
+            } else {
+                subtitle
+            })
+            .size(11)
+            .color(TEXT_MUTED),
+        ]
+        .spacing(1),
+        Space::with_width(Length::Fill),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    if has_paired_stream {
+        top_row = top_row
+            .push(
+                button(
+                    row![
+                        Icon::Swap.view(13.0, ACCENT_RESONANCE_CYAN),
+                        Space::with_width(5),
+                        text("Intercambiar").size(11),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 11])
+                .style(subtle_pill_button_style(state.call_pip.swapped))
+                .on_press(EchoUiMessage::SwapFullscreenAndPip),
+            )
+            .push(
+                button(
+                    row![
+                        if state.call_pip.hidden {
+                            Icon::Eye.view(13.0, INDIGO_400)
+                        } else {
+                            Icon::EyeOff.view(13.0, TEXT_MUTED)
+                        },
+                        Space::with_width(5),
+                        text(if state.call_pip.hidden {
+                            "Mostrar PiP"
+                        } else {
+                            "Ocultar PiP"
+                        })
+                        .size(11),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 11])
+                .style(subtle_pill_button_style(!state.call_pip.hidden))
+                .on_press(EchoUiMessage::TogglePipHidden),
+            )
+            .push(
+                button(text("PiP −").size(11))
+                    .padding([6, 9])
+                    .style(subtle_pill_button_style(false))
+                    .on_press(EchoUiMessage::PipResizeTo(state.call_pip.width_px - 44.0)),
+            )
+            .push(
+                button(text("PiP +").size(11))
+                    .padding([6, 9])
+                    .style(subtle_pill_button_style(false))
+                    .on_press(EchoUiMessage::PipResizeTo(state.call_pip.width_px + 44.0)),
+            )
+            .push(Space::with_width(4));
+    }
+
+    top_row = top_row
+        .push(
             button(text("−").size(14))
                 .padding([5, 11])
                 .style(subtle_pill_button_style(false))
                 .on_press(EchoUiMessage::ZoomCallFullscreen(-0.25)),
+        )
+        .push(
             button(text(format!("{zoom_pct:.0}%")).size(11))
                 .padding([6, 10])
                 .style(subtle_pill_button_style(true))
                 .on_press(EchoUiMessage::ResetCallFullscreenZoom),
+        )
+        .push(
             button(text("+").size(14))
                 .padding([5, 11])
                 .style(subtle_pill_button_style(false))
                 .on_press(EchoUiMessage::ZoomCallFullscreen(0.25)),
-            Space::with_width(6),
+        )
+        .push(Space::with_width(4))
+        .push(
             button(
                 row![
                     if is_muted {
@@ -468,13 +565,15 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                         Icon::Mic.view(13.0, ACCENT_EMERALD_SYNC)
                     },
                     Space::with_width(5),
-                    text(if is_muted { "Silenciado" } else { "Mic Activo" }).size(12),
+                    text(if is_muted { "Silenciado" } else { "Mic" }).size(12),
                 ]
-                .align_y(Alignment::Center)
+                .align_y(Alignment::Center),
             )
-            .padding([6, 12])
+            .padding([6, 11])
             .style(subtle_pill_button_style(!is_muted))
             .on_press(EchoUiMessage::ToggleLocalMute),
+        )
+        .push(
             button(
                 row![
                     if state.is_deafened {
@@ -486,53 +585,58 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                     text(if state.is_deafened {
                         "Ensordecido"
                     } else {
-                        "Ensordecer"
+                        "Audio"
                     })
                     .size(12),
                 ]
-                .align_y(Alignment::Center)
+                .align_y(Alignment::Center),
             )
-            .padding([6, 12])
+            .padding([6, 11])
             .style(if state.is_deafened {
                 danger_pill_button_style
             } else {
                 subtle_pill_button_style_inactive
             })
             .on_press(EchoUiMessage::ToggleLocalDeafen),
+        )
+        .push(
             button(
                 row![
                     Icon::Minimize.view(13.0, ACCENT_RESONANCE_CYAN),
                     Space::with_width(5),
                     text("Salir (Esc)").size(12),
                 ]
-                .align_y(Alignment::Center)
+                .align_y(Alignment::Center),
             )
-            .padding([6, 14])
+            .padding([6, 13])
             .style(subtle_pill_button_style(true))
             .on_press(EchoUiMessage::CloseCallVideoFullscreen),
+        )
+        .push(
             button(
                 row![
                     Icon::PhoneOff.view(13.0, ACCENT_CRIMSON),
                     Space::with_width(5),
                     text("Colgar").size(12),
                 ]
-                .align_y(Alignment::Center)
+                .align_y(Alignment::Center),
             )
             .padding([6, 12])
             .style(danger_pill_button_style)
             .on_press(EchoUiMessage::HangupActiveCall),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([10, 16])
-    .width(Length::Fill)
-    .clip(true)
-    .style(modal_card_style);
+        );
 
-    let video_body: Element<'_, EchoUiMessage> = if let Some(frame) = frame_opt {
+    let top_bar = container(top_row.wrap())
+        .padding([10, 16])
+        .width(Length::Fill)
+        .clip(true)
+        .style(modal_card_style);
+
+    let video_body: Element<'_, EchoUiMessage> = if let Some(frame) = main_frame {
         Canvas::new(CallVideoFullscreenCanvas {
             frame,
+            pip_frame,
+            pip: state.call_pip,
             zoom: state.call_fullscreen_zoom,
             pan_x: state.call_fullscreen_pan_x,
             pan_y: state.call_fullscreen_pan_y,
@@ -582,8 +686,37 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
     )
 }
 
+#[derive(Default)]
+enum CallFullscreenDragMode {
+    #[default]
+    Idle,
+    PanMain {
+        last_pos: Point,
+    },
+    DragPip {
+        offset_x: f32,
+        offset_y: f32,
+        last_x: f32,
+        last_y: f32,
+        last_time: Instant,
+        vx: f32,
+        vy: f32,
+    },
+    ResizePip {
+        start_cursor_x: f32,
+        start_width: f32,
+    },
+}
+
+#[derive(Default)]
+struct CallFullscreenCanvasState {
+    mode: CallFullscreenDragMode,
+}
+
 struct CallVideoFullscreenCanvas<'a> {
     frame: &'a LiveVideoFrame,
+    pip_frame: Option<&'a LiveVideoFrame>,
+    pip: CallPipState,
     zoom: f32,
     pan_x: f32,
     pan_y: f32,
@@ -598,7 +731,6 @@ impl CallVideoFullscreenCanvas<'_> {
         #[allow(clippy::cast_precision_loss)]
         let nat_h = self.frame.height.max(1) as f32;
 
-        // Fit inside viewport at 1.0x (preserving exact aspect ratio), then scale by user zoom
         let fit_scale = (avail_w / nat_w).min(avail_h / nat_h);
         let draw_w = (nat_w * fit_scale * self.zoom).max(96.0);
         let draw_h = (nat_h * fit_scale * self.zoom).max(64.0);
@@ -613,14 +745,64 @@ impl CallVideoFullscreenCanvas<'_> {
             height: draw_h,
         }
     }
+
+    fn compute_pip_rect(&self, bounds: Rectangle) -> Option<Rectangle> {
+        let pf = self.pip_frame?;
+        if self.pip.hidden {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let aspect = (pf.width.max(1) as f32 / pf.height.max(1) as f32).clamp(0.75, 2.5);
+        let max_w = (bounds.width * 0.45).clamp(180.0, 520.0);
+        let pip_w = self.pip.width_px.clamp(160.0, max_w);
+        let pip_h = (pip_w / aspect).clamp(90.0, (bounds.height * 0.45).max(110.0));
+
+        let (x, y) = if self.pip.initialized && (self.pip.dragging || self.pip.is_animating()) {
+            (
+                self.pip
+                    .spring_x
+                    .value()
+                    .clamp(8.0, (bounds.width - pip_w - 8.0).max(8.0)),
+                self.pip
+                    .spring_y
+                    .value()
+                    .clamp(8.0, (bounds.height - pip_h - 8.0).max(8.0)),
+            )
+        } else {
+            CallPipState::snap_target_for_corner(
+                self.pip.corner,
+                bounds.width,
+                bounds.height,
+                pip_w,
+                pip_h,
+            )
+        };
+
+        Some(Rectangle {
+            x,
+            y,
+            width: pip_w,
+            height: pip_h,
+        })
+    }
+
+    fn pip_resize_handle_rect(pip_rect: Rectangle) -> Rectangle {
+        let sz = 22.0_f32;
+        Rectangle {
+            x: pip_rect.x + pip_rect.width - sz,
+            y: pip_rect.y + pip_rect.height - sz,
+            width: sz,
+            height: sz,
+        }
+    }
 }
 
 impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
-    type State = LightboxDragState;
+    type State = CallFullscreenCanvasState;
 
     fn update(
         &self,
-        drag: &mut Self::State,
+        state: &mut Self::State,
         event: canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -642,36 +824,124 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds) {
+                    if let Some(pip_rect) = self.compute_pip_rect(bounds) {
+                        if Self::pip_resize_handle_rect(pip_rect).contains(pos) {
+                            state.mode = CallFullscreenDragMode::ResizePip {
+                                start_cursor_x: pos.x,
+                                start_width: pip_rect.width,
+                            };
+                            return (canvas::event::Status::Captured, None);
+                        }
+                        if pip_rect.contains(pos) {
+                            state.mode = CallFullscreenDragMode::DragPip {
+                                offset_x: pos.x - pip_rect.x,
+                                offset_y: pos.y - pip_rect.y,
+                                last_x: pip_rect.x,
+                                last_y: pip_rect.y,
+                                last_time: Instant::now(),
+                                vx: 0.0,
+                                vy: 0.0,
+                            };
+                            return (
+                                canvas::event::Status::Captured,
+                                Some(EchoUiMessage::PipDragMoved {
+                                    x: pip_rect.x,
+                                    y: pip_rect.y,
+                                }),
+                            );
+                        }
+                    }
+
                     let vid_rect = self.compute_video_rect(bounds);
                     if vid_rect.contains(pos) || self.zoom > 1.01 {
-                        drag.dragging = true;
-                        drag.last_pos = Some(pos);
+                        state.mode = CallFullscreenDragMode::PanMain { last_pos: pos };
                         return (canvas::event::Status::Captured, None);
                     }
                 }
             }
-            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if drag.dragging => {
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(pos) = cursor.position_in(bounds) {
-                    if let Some(prev) = drag.last_pos {
-                        let dx = pos.x - prev.x;
-                        let dy = pos.y - prev.y;
-                        drag.last_pos = Some(pos);
-                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                    match &mut state.mode {
+                        CallFullscreenDragMode::ResizePip {
+                            start_cursor_x,
+                            start_width,
+                        } => {
+                            let new_w = (*start_width + (pos.x - *start_cursor_x)).clamp(160.0, 520.0);
                             return (
                                 canvas::event::Status::Captured,
-                                Some(EchoUiMessage::PanCallFullscreen { dx, dy }),
+                                Some(EchoUiMessage::PipResizeTo(new_w)),
                             );
                         }
+                        CallFullscreenDragMode::DragPip {
+                            offset_x,
+                            offset_y,
+                            last_x,
+                            last_y,
+                            last_time,
+                            vx,
+                            vy,
+                        } => {
+                            let new_x = pos.x - *offset_x;
+                            let new_y = pos.y - *offset_y;
+                            let now = Instant::now();
+                            let dt = now.saturating_duration_since(*last_time).as_secs_f32();
+                            if dt >= 0.002 {
+                                let inst_vx = ((new_x - *last_x) / dt).clamp(-3_200.0, 3_200.0);
+                                let inst_vy = ((new_y - *last_y) / dt).clamp(-3_200.0, 3_200.0);
+                                *vx = *vx * 0.45 + inst_vx * 0.55;
+                                *vy = *vy * 0.45 + inst_vy * 0.55;
+                                *last_x = new_x;
+                                *last_y = new_y;
+                                *last_time = now;
+                            }
+                            return (
+                                canvas::event::Status::Captured,
+                                Some(EchoUiMessage::PipDragMoved { x: new_x, y: new_y }),
+                            );
+                        }
+                        CallFullscreenDragMode::PanMain { last_pos } => {
+                            let dx = pos.x - last_pos.x;
+                            let dy = pos.y - last_pos.y;
+                            *last_pos = pos;
+                            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                return (
+                                    canvas::event::Status::Captured,
+                                    Some(EchoUiMessage::PanCallFullscreen { dx, dy }),
+                                );
+                            }
+                            return (canvas::event::Status::Captured, None);
+                        }
+                        CallFullscreenDragMode::Idle => {}
                     }
-                    drag.last_pos = Some(pos);
-                    return (canvas::event::Status::Captured, None);
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if drag.dragging {
-                    drag.dragging = false;
-                    drag.last_pos = None;
-                    return (canvas::event::Status::Captured, None);
+                let prev_mode = std::mem::take(&mut state.mode);
+                match prev_mode {
+                    CallFullscreenDragMode::DragPip {
+                        last_x,
+                        last_y,
+                        vx,
+                        vy,
+                        ..
+                    } => {
+                        return (
+                            canvas::event::Status::Captured,
+                            Some(EchoUiMessage::PipDragReleased {
+                                x: last_x,
+                                y: last_y,
+                                vx,
+                                vy,
+                                stage_w: bounds.width,
+                                stage_h: bounds.height,
+                            }),
+                        );
+                    }
+                    CallFullscreenDragMode::ResizePip { .. }
+                    | CallFullscreenDragMode::PanMain { .. } => {
+                        return (canvas::event::Status::Captured, None);
+                    }
+                    CallFullscreenDragMode::Idle => {}
                 }
             }
             _ => {}
@@ -681,14 +951,28 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
 
     fn mouse_interaction(
         &self,
-        drag: &Self::State,
+        state: &Self::State,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if drag.dragging {
-            return mouse::Interaction::Grabbing;
+        match state.mode {
+            CallFullscreenDragMode::DragPip { .. } | CallFullscreenDragMode::PanMain { .. } => {
+                return mouse::Interaction::Grabbing;
+            }
+            CallFullscreenDragMode::ResizePip { .. } => {
+                return mouse::Interaction::ResizingDiagonallyDown;
+            }
+            CallFullscreenDragMode::Idle => {}
         }
         if let Some(pos) = cursor.position_in(bounds) {
+            if let Some(pip_rect) = self.compute_pip_rect(bounds) {
+                if Self::pip_resize_handle_rect(pip_rect).contains(pos) {
+                    return mouse::Interaction::ResizingDiagonallyDown;
+                }
+                if pip_rect.contains(pos) {
+                    return mouse::Interaction::Grab;
+                }
+            }
             let vid_rect = self.compute_video_rect(bounds);
             if vid_rect.contains(pos) || self.zoom > 1.01 {
                 return mouse::Interaction::Grab;
@@ -699,7 +983,7 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
 
     fn draw(
         &self,
-        _drag: &Self::State,
+        _state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -708,7 +992,7 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
         let mut frame = Frame::new(renderer, bounds.size());
         let vid_rect = self.compute_video_rect(bounds);
 
-        // Zero-copy GPU draw using the pre-built ref-counted RGBA texture handle!
+        // 1. Primary fullscreen video stream
         frame.draw_image(vid_rect, &self.frame.handle);
 
         let border_path = Path::rectangle(
@@ -721,6 +1005,41 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
                 .with_width(1.0)
                 .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
         );
+
+        // 2. Floating interactive Picture-in-Picture (PiP) overlay with shadow, luminous glass frame & resize grip
+        if let (Some(pf), Some(pip_rect)) = (self.pip_frame, self.compute_pip_rect(bounds)) {
+            // Soft layered elevation shadow behind the floating PiP
+            let shadow_rect = Path::rectangle(
+                Point::new(pip_rect.x - 4.0, pip_rect.y + 4.0),
+                Size::new(pip_rect.width + 8.0, pip_rect.height + 8.0),
+            );
+            frame.fill(&shadow_rect, Color::from_rgba(0.0, 0.0, 0.0, 0.55));
+
+            frame.draw_image(pip_rect, &pf.handle);
+
+            let pip_border = Path::rectangle(
+                Point::new(pip_rect.x, pip_rect.y),
+                Size::new(pip_rect.width, pip_rect.height),
+            );
+            frame.stroke(
+                &pip_border,
+                Stroke::default()
+                    .with_width(2.0)
+                    .with_color(Color::from_rgba(0.506, 0.549, 0.973, 0.72)),
+            );
+
+            // Subtle diagonal resize grip lines in the bottom-right corner of the PiP
+            let gx = pip_rect.x + pip_rect.width;
+            let gy = pip_rect.y + pip_rect.height;
+            let grip_col = Color::from_rgba(1.0, 1.0, 1.0, 0.75);
+            for offset in [6.0_f32, 11.0, 16.0] {
+                let line = Path::line(
+                    Point::new(gx - offset, gy - 3.0),
+                    Point::new(gx - 3.0, gy - offset),
+                );
+                frame.stroke(&line, Stroke::default().with_width(1.3).with_color(grip_col));
+            }
+        }
 
         vec![frame.into_geometry()]
     }

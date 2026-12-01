@@ -22,6 +22,64 @@ pub const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
 pub const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Session lifetime in days before re-authentication is required.
 pub const SESSION_LIFETIME_DAYS: i64 = 30;
+/// Verification code lifetime in seconds (10 minutes).
+pub const VERIFICATION_CODE_TTL_SECS: i64 = 600;
+/// Maximum allowed age in seconds for deleting an unseen message (5 minutes).
+pub const MAX_DELETE_MESSAGE_SECS: i64 = 300;
+/// Allowed discrete timeout levels (30s, 60s, 3m, 5m, 15m, 30m, 1h, 2h, 1d, 1w).
+pub const ALLOWED_TIMEOUT_SECONDS: [u64; 10] = [
+    30,
+    60,
+    180,
+    300,
+    900,
+    1_800,
+    3_600,
+    7_200,
+    86_400,
+    604_800,
+];
+
+/// Curated allowlist of mainstream email providers enforced server-side during registration
+/// (prevents fake/disposable/random domains even though client source is open).
+pub const ALLOWED_EMAIL_DOMAINS: &[&str] = &[
+    // Google
+    "gmail.com",
+    "googlemail.com",
+    // Microsoft
+    "outlook.com",
+    "outlook.es",
+    "hotmail.com",
+    "hotmail.es",
+    "live.com",
+    "live.es",
+    "msn.com",
+    // Proton
+    "proton.me",
+    "protonmail.com",
+    "protonmail.ch",
+    "pm.me",
+    // Apple
+    "icloud.com",
+    "me.com",
+    "mac.com",
+    // Yahoo
+    "yahoo.com",
+    "yahoo.es",
+    "ymail.com",
+    // Mainstream privacy & international providers
+    "gmx.com",
+    "gmx.es",
+    "gmx.net",
+    "zoho.com",
+    "zohomail.eu",
+    "tuta.com",
+    "tuta.io",
+    "tutanota.com",
+    "fastmail.com",
+    "aol.com",
+    "mail.com",
+];
 
 /// Precomputed dummy Argon2id hash executed when a login email does not exist,
 /// mitigating timing side-channel user enumeration.
@@ -73,9 +131,54 @@ pub fn generate_session_token() -> String {
 /// Even if the SQLite database file were compromised, active bearer tokens cannot be recovered.
 #[must_use]
 pub fn hash_token(raw_token: &str) -> String {
+    sha256_bytes_hex(raw_token.as_bytes())
+}
+
+/// Computes lowercase hex SHA-256 digest of arbitrary bytes (used for token hashing & attachment deduplication).
+#[must_use]
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(raw_token.as_bytes());
+    hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+/// Generates a cryptographically uniform 6-digit numeric verification code (`000000..=999999`) via `OsRng`.
+#[must_use]
+pub fn generate_verification_code() -> String {
+    const LIMIT: u32 = 4_294_000_000;
+    loop {
+        let mut buf = [0_u8; 4];
+        OsRng.fill_bytes(&mut buf);
+        let n = u32::from_le_bytes(buf);
+        if n < LIMIT {
+            return format!("{:06}", n % 1_000_000);
+        }
+    }
+}
+
+/// Masks an email address for UI hints (e.g. `alice@gmail.com` -> `al***e@gmail.com`).
+#[must_use]
+pub fn mask_email(email: &str) -> String {
+    let Some((local, domain)) = email.split_once('@') else {
+        return "***".to_owned();
+    };
+    let chars: Vec<char> = local.chars().collect();
+    if chars.len() <= 2 {
+        format!("{}***@{domain}", chars.first().copied().unwrap_or('*'))
+    } else {
+        format!(
+            "{}{}***{}@{domain}",
+            chars[0],
+            chars[1],
+            chars[chars.len() - 1]
+        )
+    }
+}
+
+/// Returns `true` if `secs` matches one of the 10 discrete temporary timeout levels.
+#[must_use]
+pub fn is_valid_timeout_duration(secs: u64) -> bool {
+    ALLOWED_TIMEOUT_SECONDS.contains(&secs)
 }
 
 /// Validates email syntax and length.
@@ -92,6 +195,18 @@ pub fn validate_email(email: &str) -> Result<String, &'static str> {
         || clean.contains(char::is_whitespace)
     {
         return Err("Formato de correo electrónico inválido.");
+    }
+    Ok(clean)
+}
+
+/// Validates email syntax AND strictly enforces the server-side allowlist of popular email providers.
+pub fn validate_popular_email(email: &str) -> Result<String, &'static str> {
+    let clean = validate_email(email)?;
+    let domain = clean.split('@').nth(1).unwrap_or_default();
+    if !ALLOWED_EMAIL_DOMAINS.contains(&domain) {
+        return Err(
+            "Solo se permiten correos de proveedores populares (Gmail, Outlook, Hotmail, Proton, iCloud, Yahoo, etc.).",
+        );
     }
     Ok(clean)
 }

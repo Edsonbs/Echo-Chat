@@ -1,151 +1,88 @@
-//! 2D Standard Stereo vs 3D Spatial Audio (Own POV) Call Stage + Hardware Auto-Detected
-//! Screen-Share & Hi-Fi Audio Configuration (`CONFIGURACION_DISPOSITIVO`).
+//! Redesigned Echo Glass Call Interface:
+//! - Minimal top bar with spring-animated 2D / 3D pill switch & collapsible 3D Spatial Room toggle
+//! - Dynamic Discord-style spring-animated participant mosaic (`AnimatedMosaicLayout`) with:
+//!   - Dominant avatar-photo background color smoothly transitioning to Echo's bluish tone when speaking
+//!   - Ultra-subtle expanding "echo" ring just outside the circular profile photo while speaking
+//!   - Full-bleed rounded webcam cover tiles with bottom-left name pill & 1-click fullscreen expansion
+//!   - Smooth drop-in from above when new participants join while existing tiles resize & reflow
+//! - Collapsible 3D Spatial POV Radar & Participant column (half-width, smooth `SIDEBAR_GLIDE` spring)
+//! - Cleanly grouped bottom dock (`Retransmisión`, `Audio`, `Cámara`, `Controles`) with styled Echo Glass dropdowns.
 
+use echo_storage::models::ConfiguracionDispositivoRecord;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text as CanvasText};
 use iced::widget::{
     button, column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable,
-    slider, text, text_input, Space,
+    slider, stack, text, text_input, Space,
 };
 use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
 use crate::icons::Icon;
-use crate::message::{ActiveWorkspacePane, EchoUiMessage, EditableResolutionAxis};
-use crate::state::{CallFullscreenTarget, CallSessionPhase, EchoUiState, SpatialAvatarNode};
+use crate::message::{
+    ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage, EditableResolutionAxis,
+};
+use crate::mosaic_layout::AnimatedMosaicLayout;
+use crate::state::{
+    ActiveCallDropdown, CallFullscreenTarget, CallSessionPhase, CallTileAnimState, EchoUiState,
+    LiveVideoFrame, ModalSourceKind, SpatialAvatarNode,
+};
 use crate::theme::{
-    active_resonance_badge_style, avatar_circle_style, danger_pill_button_style,
-    dark_scrollable_style, floating_input_style, floating_island_style, icon_circle_button_style,
+    active_resonance_badge_style, avatar_circle_style, call_dock_group_style,
+    call_dropdown_option_style, call_dropdown_popover_style, call_dropdown_trigger_style,
+    call_mode_pill_shell_style, call_pill_segment_button_style, call_quick_action_button_style,
+    call_tile_name_pill_style, composite_over, dark_scrollable_style, floating_input_style,
+    floating_island_style, ghost_text_button_style, icon_circle_button_style, lerp_color,
     primary_pill_button_style, resonance_card_style, subtle_pill_button_style, subtle_rule_style,
-    ACCENT_CRIMSON, ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN,
-    AURA_INDIGO, INDIGO_400, TEXT_MUTED, TEXT_PRIMARY,
+    CallActionTone, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER,
+    ACCENT_RESONANCE_CYAN, AURA_INDIGO, CALL_SPEAKING_TILE_BLUE, INDIGO_400, ISLAND_SURFACE,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_ZINC_500, TOP_NAV_SURFACE, UNREAD_PURPLE_BRIGHT,
 };
 
-/// Renders the Call Stage (2D Standard vs 3D Own-POV Spatial Room) and Screen-Share / Audio Settings Island.
+/// Renders the redesigned Call Workspace (`2D` animated mosaic, optional collapsible `3D` POV stage,
+/// and grouped Echo Glass bottom dock with animated dropdown menus).
 #[must_use]
 pub fn render_spatial_room_view(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     let metrics = state.responsive();
-    let header = render_call_header(state);
-    let is_3d_mode = state.device_config.modo_audio_llamada == "3D";
-    let stacked = metrics.stack_split_panels;
+    let top_bar = render_call_top_bar(state);
+    let center_stage = render_call_center_stage(state);
+    let bottom_dock = render_call_bottom_dock(state);
 
-    let hardware_and_dsp_panel = render_hardware_and_audio_settings(state);
-    let device_selectors_bar = column![
-        render_microphone_selector_bar(state),
-        render_webcam_selector_bar(state),
-    ]
-    .spacing(8)
-    .width(Length::Fill);
-    let live_video_strip = render_live_video_feeds(state);
-
-    let body: Element<'_, EchoUiMessage> = if stacked {
-        let stacked_stage: Element<'_, EchoUiMessage> = if is_3d_mode {
-            column![
-                render_3d_pov_radar_card(state, true),
-                render_3d_pov_participants_column(state, true),
-            ]
-            .spacing(12)
-            .into()
-        } else {
-            render_2d_standard_grid(state, true)
-        };
-
-        let mut stack_col = column![device_selectors_bar].spacing(12).width(Length::Fill);
-        if let Some(vid) = live_video_strip {
-            stack_col = stack_col.push(vid);
-        }
-        stack_col = stack_col.push(stacked_stage).push(hardware_and_dsp_panel);
-
-        scrollable(stack_col)
-            .height(Length::Fill)
-            .style(dark_scrollable_style)
-            .into()
-    } else {
-        let main_stage: Element<'_, EchoUiMessage> = if is_3d_mode {
-            row![
-                render_3d_pov_radar_card(state, false),
-                render_3d_pov_participants_column(state, false),
-            ]
-            .spacing(14)
-            .height(Length::FillPortion(6))
-            .into()
-        } else {
-            render_2d_standard_grid(state, false)
-        };
-
-        let mut desktop_col = column![device_selectors_bar].spacing(10).height(Length::Fill);
-        if let Some(vid) = live_video_strip {
-            desktop_col = desktop_col.push(vid);
-        }
-        desktop_col = desktop_col.push(main_stage).push(hardware_and_dsp_panel);
-        desktop_col.into()
-    };
-
-    container(
+    let main_layout = container(
         column![
-            header,
-            horizontal_rule(1).style(subtle_rule_style),
-            body,
+            top_bar,
+            center_stage,
+            bottom_dock,
         ]
         .spacing(12)
-        .padding([metrics.island_pad_v, metrics.island_pad_h]),
+        .padding([metrics.island_pad_v, metrics.island_pad_h])
+        .width(Length::Fill)
+        .height(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fill)
     .clip(true)
-    .style(floating_island_style)
-    .into()
+    .style(floating_island_style);
+
+    if let Some(dropdown_overlay) = render_active_call_dropdown_overlay(state) {
+        stack![main_layout, dropdown_overlay]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        main_layout.into()
+    }
 }
 
+// =============================================================================
+// 1. MINIMAL TOP BAR WITH ANIMATED 2D / 3D PILL SWITCH
+// =============================================================================
+
 #[allow(clippy::too_many_lines)]
-fn render_call_header(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
-    let local = state
-        .spatial_avatars
-        .iter()
-        .find(|p| p.user_id == state.local_user.id);
-    let pos = local.map_or(echo_domain::spatial::Position3D::ORIGIN, |p| p.position);
-    let is_muted = local.is_some_and(|p| p.is_muted);
-    let is_sharing = local.is_some_and(|p| p.is_sharing_screen);
+fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     let is_3d = state.device_config.modo_audio_llamada == "3D";
+    let mode_pos = state.call_mode_switch_spring.value().clamp(0.0, 1.0);
 
-    let mode_switcher = container(
-        row![
-            button(
-                row![
-                    Icon::Volume.view(13.0, if !is_3d { INDIGO_400 } else { TEXT_MUTED }),
-                    Space::with_width(5),
-                    text("Modo 2D (Estándar)").size(12),
-                ]
-                .align_y(Alignment::Center)
-            )
-            .padding([6, 12])
-            .style(subtle_pill_button_style(!is_3d))
-            .on_press(EchoUiMessage::SetCallAudioMode("2D".to_owned())),
-            button(
-                row![
-                    Icon::Spatial3D.view(
-                        13.0,
-                        if is_3d {
-                            ACCENT_RESONANCE_CYAN
-                        } else {
-                            TEXT_MUTED
-                        }
-                    ),
-                    Space::with_width(5),
-                    text("Modo 3D (Habitación POV)").size(12),
-                ]
-                .align_y(Alignment::Center)
-            )
-            .padding([6, 12])
-            .style(subtle_pill_button_style(is_3d))
-            .on_press(EchoUiMessage::SetCallAudioMode("3D".to_owned())),
-        ]
-        .spacing(6),
-    )
-    .padding(4)
-    .clip(true)
-    .style(resonance_card_style);
-
-    let toggle_btn = button(
+    let toggle_sidebar_btn = button(
         container(Icon::SidebarToggle.view(16.0, TEXT_PRIMARY))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -158,389 +95,862 @@ fn render_call_header(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     .style(icon_circle_button_style(!state.left_sidebar_open))
     .on_press(EchoUiMessage::ToggleLeftSidebar);
 
-    let left_block = row![
-        toggle_btn,
-        button(
-            row![
-                Icon::Chat.view(14.0, ACCENT_RESONANCE_CYAN),
-                Space::with_width(6),
-                text("Volver al Chat").size(12),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .padding([7, 12])
-        .style(subtle_pill_button_style(false))
-        .on_press(EchoUiMessage::SwitchWorkspacePane(
-            ActiveWorkspacePane::ChatFeed
-        )),
-        column![
-            text(if is_3d {
-                "Llamada Espacial 3D (Escucha centrada en tu propio POV)"
-            } else {
-                "Llamada de Voz 2D Estándar (Estéreo centrado clásico)"
-            })
-            .size(15)
-            .color(TEXT_PRIMARY),
-            text(format!(
-                "GPU: {} • {}x{} @ {} FPS ({} Mbps {})",
-                state.device_config.gpu_nombre,
-                state.device_config.res_captura_ancho,
-                state.device_config.res_captura_alto,
-                state.device_config.fps,
-                state.device_config.bitrate_mbps,
-                state.device_config.codec_preferido
-            ))
-            .size(11)
-            .color(TEXT_MUTED),
-        ]
-        .spacing(2),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .wrap();
-
-    let controls_wrap = row![
-        mode_switcher,
-        button(
-            row![
-                if is_muted {
-                    Icon::MicOff.view(14.0, ACCENT_HARMONIC_AMBER)
-                } else {
-                    Icon::Mic.view(14.0, ACCENT_EMERALD_SYNC)
-                },
-                Space::with_width(5),
-                text(if is_muted { "Silenciado" } else { "Mic Activo" }).size(12),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .padding([7, 12])
-        .style(subtle_pill_button_style(!is_muted))
-        .on_press(EchoUiMessage::ToggleLocalMute),
-        button(
-            row![
-                if state.is_deafened {
-                    Icon::HeadphonesOff.view(14.0, ACCENT_CRIMSON)
-                } else {
-                    Icon::Headphones.view(14.0, ACCENT_EMERALD_SYNC)
-                },
-                Space::with_width(5),
-                text(if state.is_deafened {
-                    "Ensordecido"
-                } else {
-                    "Ensordecer"
-                })
-                .size(12),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .padding([7, 12])
-        .style(if state.is_deafened {
-            danger_pill_button_style
-        } else {
-            subtle_pill_button_style_inactive
-        })
-        .on_press(EchoUiMessage::ToggleLocalDeafen),
-        button(
-            row![
-                Icon::ScreenShare.view(14.0, ACCENT_RESONANCE_CYAN),
-                Space::with_width(5),
-                text(if is_sharing {
-                    format!("Compartiendo {}", state.device_config.codec_preferido)
-                } else {
-                    "Compartir Pantalla".to_owned()
-                })
-                .size(12),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .padding([7, 12])
-        .style(subtle_pill_button_style(is_sharing))
-        .on_press(EchoUiMessage::ToggleLocalScreenShare),
-        container(
-            text(format!("Tu POV: ({:+.1}m, {:+.1}m)", pos.x, pos.z))
-                .size(11)
-                .color(INDIGO_400)
-        )
-        .padding([7, 10])
-        .clip(true)
-        .style(active_resonance_badge_style),
-        if matches!(
-            state.call_phase,
-            CallSessionPhase::Active { .. } | CallSessionPhase::OutgoingRinging { .. }
-        ) {
-            Element::from(
-                button(
-                    row![
-                        Icon::PhoneOff.view(14.0, ACCENT_CRIMSON),
-                        Space::with_width(5),
-                        text("Colgar").size(12),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 14])
-                .style(danger_pill_button_style)
-                .on_press(EchoUiMessage::HangupActiveCall),
-            )
-        } else {
-            Element::from(
-                button(
-                    row![
-                        Icon::Phone.view(14.0, ACCENT_EMERALD_SYNC),
-                        Space::with_width(5),
-                        text("Llamar Ahora").size(12),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 14])
-                .style(crate::theme::emerald_pill_button_style)
-                .on_press(EchoUiMessage::StartOutgoingCall { with_video: false }),
-            )
-        },
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .wrap();
-
-    if state.responsive().stack_split_panels {
-        column![left_block, controls_wrap].spacing(8).into()
-    } else {
-        row![left_block, Space::with_width(Length::Fill), controls_wrap]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into()
-    }
-}
-
-fn subtle_pill_button_style_inactive(theme: &Theme, status: button::Status) -> button::Style {
-    subtle_pill_button_style(false)(theme, status)
-}
-
-/// Renders Mode 2D Standard Stereo (Discord / Telegram style):
-/// All voices centered in stereo without distance attenuation, with per-user volume sliders (`0% - 200%`).
-fn render_2d_standard_grid(state: &EchoUiState, stacked: bool) -> Element<'_, EchoUiMessage> {
-    let mut cards_col = column![
+    let back_to_chat_btn = button(
         row![
-            Icon::Volume.view(15.0, ACCENT_EMERALD_SYNC),
-            Space::with_width(8),
-            text("MODO 2D ESTÁNDAR // VOCES CENTRADAS EN ESTÉREO SIN ATENUACIÓN POR DISTANCIA")
-                .size(12)
-                .color(ACCENT_EMERALD_SYNC),
+            Icon::Chat.view(13.0, ACCENT_RESONANCE_CYAN),
+            Space::with_width(5),
+            text("Chat").size(12),
         ]
-        .align_y(Alignment::Center)
-    ]
-    .spacing(10);
+        .align_y(Alignment::Center),
+    )
+    .padding([7, 12])
+    .style(subtle_pill_button_style(false))
+    .on_press(EchoUiMessage::SwitchWorkspacePane(
+        ActiveWorkspacePane::ChatFeed,
+    ));
 
-    let mut grid_row = row![].spacing(12);
-    for peer in &state.spatial_avatars {
-        let is_local = peer.user_id == state.local_user.id;
-        let uid = peer.user_id.clone();
-        let initials: String = peer
-            .nombre
-            .split_whitespace()
-            .filter_map(|w| w.chars().next())
-            .take(2)
-            .collect();
+    // Top-left Call Group Header Pill: Group/Chat avatar + name + live duration right below name,
+    // launching Group Info & Members with pixel-exact hero-morph zoom!
+    let call_conv_id = state.call_context_conv_id();
+    let call_conv = state
+        .conversaciones
+        .iter()
+        .find(|c| c.id == call_conv_id)
+        .or_else(|| state.active_conversacion());
+    let conv_title = call_conv.map_or("Sala de Llamada", |c| c.titulo.as_str());
+    let conv_photo = call_conv.and_then(|c| c.url_foto.as_deref());
+    let duration_label = state.call_duration_label();
+    let is_call_live = matches!(state.call_phase, CallSessionPhase::Active { .. });
+    let initials: String = conv_title
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
 
-        let voice_badge = if is_local && state.is_deafened {
-            container(
-                text("Ensordecido • Sin audio")
-                    .size(10)
-                    .color(ACCENT_CRIMSON),
-            )
-            .padding([3, 8])
-            .clip(true)
-            .style(resonance_card_style)
-        } else if peer.is_muted {
-            container(text("Mic Silenciado").size(10).color(ACCENT_HARMONIC_AMBER))
-                .padding([3, 8])
-                .clip(true)
-                .style(resonance_card_style)
-        } else {
-            container(
-                text("Voz Activa • Estéreo L 50% / R 50%")
-                    .size(10)
-                    .color(ACCENT_EMERALD_SYNC),
-            )
-            .padding([3, 8])
-            .clip(true)
-            .style(active_resonance_badge_style)
-        };
-
-        let vol_control: Element<'_, EchoUiMessage> = if is_local {
-            text("Tu micrófono local (Monitoreo 0 ms)")
-                .size(11)
-                .color(TEXT_MUTED)
+    let call_avatar: Element<'_, EchoUiMessage> =
+        if let Some(handle) = state.resolve_circular_avatar_handle(conv_photo) {
+            iced_image(handle.clone())
+                .width(Length::Fixed(30.0))
+                .height(Length::Fixed(30.0))
                 .into()
         } else {
-            column![
-                row![
-                    text("Volumen individual:").size(11).color(TEXT_MUTED),
-                    Space::with_width(Length::Fill),
-                    text(format!("{:.0}%", peer.volume_pct))
-                        .size(11)
-                        .color(INDIGO_400),
-                ],
-                slider(0.0..=200.0, peer.volume_pct, move |v| {
-                    EchoUiMessage::SetParticipantVolume {
-                        user_id: uid.clone(),
-                        volume_pct: v,
-                    }
+            container(
+                text(if initials.is_empty() {
+                    "EC".to_owned()
+                } else {
+                    initials
                 })
-                .step(1.0_f32),
-            ]
-            .spacing(4)
+                .size(11)
+                .color(Color::WHITE),
+            )
+            .width(Length::Fixed(30.0))
+            .height(Length::Fixed(30.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .clip(true)
+            .style(avatar_circle_style(conv_photo))
             .into()
         };
 
-        let card = container(
-            column![
+    let group_header_inner: Element<'_, EchoUiMessage> =
+        if state.hidden_morph_source == ModalSourceKind::CallHeaderTitle {
+            // Preserve exact footprint while the shared-element pill flies to center
+            container(
                 row![
-                    container(text(initials).size(14).color(Color::WHITE))
-                        .width(Length::Fixed(44.0))
-                        .height(Length::Fixed(44.0))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .clip(true)
-                        .style(avatar_circle_style(Some(&peer.color_hex))),
-                    Space::with_width(10),
+                    Space::with_width(30.0),
+                    Space::with_width(8),
                     column![
-                        text(&peer.nombre).size(14).color(TEXT_PRIMARY),
-                        text(format!("@{}", peer.id_publico))
-                            .size(11)
-                            .color(ACCENT_RESONANCE_CYAN),
+                        text(conv_title)
+                            .size(13)
+                            .color(Color::TRANSPARENT)
+                            .wrapping(text::Wrapping::None),
+                        text(duration_label)
+                            .size(10)
+                            .color(Color::TRANSPARENT)
+                            .wrapping(text::Wrapping::None),
                     ]
-                    .spacing(2),
+                    .spacing(1),
                 ]
                 .align_y(Alignment::Center),
-                voice_badge,
-                vol_control,
+            )
+            .padding([3, 8])
+            .into()
+        } else {
+            button(
+                row![
+                    call_avatar,
+                    Space::with_width(8),
+                    column![
+                        text(conv_title)
+                            .size(13)
+                            .color(TEXT_PRIMARY)
+                            .wrapping(text::Wrapping::None),
+                        row![
+                            Icon::Clock.view(
+                                10.0,
+                                if is_call_live {
+                                    ACCENT_EMERALD_SYNC
+                                } else {
+                                    TEXT_ZINC_500
+                                },
+                            ),
+                            Space::with_width(4),
+                            text(duration_label)
+                                .size(10)
+                                .color(if is_call_live {
+                                    ACCENT_EMERALD_SYNC
+                                } else {
+                                    TEXT_MUTED
+                                })
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(1),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 8])
+            .style(ghost_text_button_style)
+            .on_press(EchoUiMessage::OpenCallGroupInfoModal)
+            .into()
+        };
+
+    let group_header_btn = container(group_header_inner).id(state.call_header_title_id.clone());
+
+    let mut left_group = row![toggle_sidebar_btn, back_to_chat_btn, group_header_btn]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+    // Live temporary timeout countdown pill right beside the top-left call controls if local user is timed out
+    if let Some(rem_secs) = state.local_timeout_remaining_secs(call_conv_id) {
+        let countdown_pill = container(
+            row![
+                Icon::Clock.view(12.0, ACCENT_CRIMSON),
+                Space::with_width(5),
+                text(format!(
+                    "Expulsado · {}",
+                    EchoUiState::format_countdown(rem_secs)
+                ))
+                .size(11)
+                .color(ACCENT_CRIMSON)
+                .wrapping(text::Wrapping::None),
             ]
-            .spacing(10),
+            .align_y(Alignment::Center),
         )
-        .padding(14)
-        .width(if stacked {
-            Length::Fixed(240.0)
-        } else {
-            Length::FillPortion(1)
-        })
+        .padding([5, 10])
         .clip(true)
-        .style(resonance_card_style);
-
-        grid_row = grid_row.push(card);
+        .style(call_quick_action_button_style_badge());
+        left_group = left_group.push(countdown_pill);
     }
 
-    if stacked {
-        cards_col = cards_col.push(grid_row.wrap());
-    } else {
-        cards_col = cards_col.push(grid_row);
-    }
+    // Centered sleek 2D | 3D animated pill switch (padded cleanly so curved top/bottom borders are 100% unclipped)
+    let seg_w = 78.0_f32;
+    let seg_h = 36.0_f32;
+    let seg_gap = 4.0_f32;
+    let strip_w = seg_w * 2.0 + seg_gap;
 
-    container(cards_col)
-        .padding(14)
+    let col_2d = lerp_color(TEXT_ZINC_500, Color::WHITE, 1.0 - mode_pos);
+    let col_3d = lerp_color(TEXT_ZINC_500, Color::WHITE, mode_pos);
+    let icon_2d = lerp_color(TEXT_ZINC_500, INDIGO_400, 1.0 - mode_pos);
+    let icon_3d = lerp_color(TEXT_ZINC_500, ACCENT_RESONANCE_CYAN, mode_pos);
+
+    let btn_2d = button(
+        container(
+            row![
+                Icon::Volume.view(13.0, icon_2d),
+                Space::with_width(5),
+                text("2D").size(12).color(col_2d),
+            ]
+            .align_y(Alignment::Center),
+        )
         .width(Length::Fill)
-        .height(if stacked {
-            Length::Shrink
-        } else {
-            Length::FillPortion(5)
-        })
-        .clip(true)
-        .style(resonance_card_style)
-        .into()
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(seg_w))
+    .height(Length::Fixed(seg_h))
+    .padding(0)
+    .style(call_pill_segment_button_style(!is_3d))
+    .on_press(EchoUiMessage::SetCallAudioMode("2D".to_owned()));
+
+    let btn_3d = button(
+        container(
+            row![
+                Icon::Spatial3D.view(13.0, icon_3d),
+                Space::with_width(5),
+                text("3D").size(12).color(col_3d),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(seg_w))
+    .height(Length::Fixed(seg_h))
+    .padding(0)
+    .style(call_pill_segment_button_style(is_3d))
+    .on_press(EchoUiMessage::SetCallAudioMode("3D".to_owned()));
+
+    let switch_bg = Canvas::new(SlidingPillSwitchCanvas {
+        indicator_pos: mode_pos,
+        seg_w,
+        seg_h,
+        gap: seg_gap,
+        accent: lerp_color(AURA_INDIGO, ACCENT_RESONANCE_CYAN, mode_pos),
+    })
+    .width(Length::Fixed(strip_w))
+    .height(Length::Fixed(seg_h));
+
+    let mode_switch_pill = container(
+        stack![
+            switch_bg,
+            row![btn_2d, btn_3d]
+                .spacing(seg_gap)
+                .align_y(Alignment::Center),
+        ]
+        .width(Length::Fixed(strip_w))
+        .height(Length::Fixed(seg_h)),
+    )
+    .padding([4, 6])
+    .style(call_mode_pill_shell_style);
+
+    // Right group: optional collapsible 3D Spatial Room toggle + hardware refresh icon
+    let mut right_group = row![].spacing(8).align_y(Alignment::Center);
+
+    if is_3d {
+        right_group = right_group.push(
+            button(
+                row![
+                    Icon::PanelRight.view(
+                        14.0,
+                        if state.spatial_panel_open {
+                            ACCENT_RESONANCE_CYAN
+                        } else {
+                            TEXT_MUTED
+                        },
+                    ),
+                    Space::with_width(6),
+                    text(if state.spatial_panel_open {
+                        "Ocultar 3D"
+                    } else {
+                        "Sala 3D"
+                    })
+                    .size(12),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 12])
+            .style(subtle_pill_button_style(state.spatial_panel_open))
+            .on_press(EchoUiMessage::ToggleSpatialPanel),
+        );
+    }
+
+    right_group = right_group.push(
+        button(
+            container(Icon::Refresh.view(14.0, TEXT_MUTED))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(34.0))
+        .height(Length::Fixed(34.0))
+        .padding(0)
+        .style(icon_circle_button_style(false))
+        .on_press(EchoUiMessage::RefreshCallDevices),
+    );
+
+    row![
+        container(left_group)
+            .width(Length::FillPortion(1))
+            .align_x(Alignment::Start),
+        container(mode_switch_pill)
+            .width(Length::Shrink)
+            .align_x(Alignment::Center),
+        container(right_group)
+            .width(Length::FillPortion(1))
+            .align_x(Alignment::End),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
 }
 
-fn render_3d_pov_radar_card(state: &EchoUiState, stacked: bool) -> Element<'_, EchoUiMessage> {
-    let canvas_widget = Canvas::new(AcousticRadarProgram {
-        avatars: &state.spatial_avatars,
-        local_user_id: &state.local_user.id,
-    })
-    .width(Length::Fill)
-    .height(if stacked {
-        Length::Fixed(280.0)
+// =============================================================================
+// 2. CENTER STAGE: ANIMATED DISCORD-STYLE MOSAIC + COLLAPSIBLE 3D POV PANEL
+// =============================================================================
+
+fn render_call_center_stage(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
+    let mosaic = render_animated_participant_mosaic(state);
+    let is_3d = state.device_config.modo_audio_llamada == "3D";
+    let metrics = state.responsive();
+
+    if !is_3d {
+        return container(mosaic)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    let panel_t = state.spatial_panel_spring.value().clamp(0.0, 1.0);
+    if metrics.stack_split_panels {
+        if panel_t < 0.05 {
+            return container(mosaic)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+        return column![
+            container(mosaic)
+                .width(Length::Fill)
+                .height(Length::FillPortion(5)),
+            container(render_3d_spatial_side_panel(state))
+                .width(Length::Fill)
+                .height(Length::FillPortion(5)),
+        ]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+    }
+
+    let used_sidebar_w = if metrics.overlay_sidebar {
+        0.0
     } else {
-        Length::Fill
+        metrics.sidebar_target_width * state.sidebar_spring.value().clamp(0.0, 1.0)
+    };
+    let avail_right_w = (state.window_width - used_sidebar_w - 56.0).max(480.0);
+    let target_panel_w = (avail_right_w * 0.48).clamp(300.0, 720.0);
+    let current_panel_w = target_panel_w * panel_t;
+
+    if current_panel_w < 1.0 {
+        return container(mosaic)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    }
+
+    // Identical smooth spring-glide collapse pattern to the left "Mensajes" sidebar!
+    let spatial_panel: Element<'_, EchoUiMessage> = if current_panel_w < 72.0 {
+        container(Space::new(Length::Fill, Length::Fill))
+            .width(Length::Fixed(current_panel_w))
+            .height(Length::Fill)
+            .clip(true)
+            .style(resonance_card_style)
+            .into()
+    } else {
+        container(render_3d_spatial_side_panel(state))
+            .width(Length::Fixed(current_panel_w))
+            .height(Length::Fill)
+            .clip(true)
+            .into()
+    };
+
+    let gap_w = (12.0 * panel_t).max(0.0);
+
+    row![
+        container(mosaic)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        Space::with_width(gap_w),
+        spatial_panel,
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
+    let mut items: Vec<(Rectangle, Element<'_, EchoUiMessage>)> = Vec::new();
+    let total_tiles = state.call_tile_anims.len().max(1);
+
+    if state.spatial_avatars.is_empty() {
+        // Sleek idle self-preview tile ready to start a call
+        let local_key = if state.local_user.id.is_empty() {
+            "__local_preview__"
+        } else {
+            state.local_user.id.as_str()
+        };
+        let anim = state
+            .call_tile_anims
+            .get(local_key)
+            .copied()
+            .unwrap_or_else(|| {
+                CallTileAnimState::settled(Rectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                })
+            });
+        let display_name = if state.local_user.nombre.trim().is_empty() {
+            "Tú".to_owned()
+        } else {
+            state.local_user.nombre.clone()
+        };
+        let tile = build_participant_tile(
+            state,
+            &state.local_user.id,
+            &state.local_user.id_publico,
+            &display_name,
+            state.local_user.url_foto_perfil.as_deref(),
+            true,
+            false,
+            state.is_deafened,
+            false,
+            state.local_webcam_frame.as_ref(),
+            Some(CallFullscreenTarget::LocalWebcam),
+            anim,
+            total_tiles,
+        );
+        items.push((anim.current_rect(), tile));
+    } else {
+        for peer in &state.spatial_avatars {
+            let is_local = peer.user_id == state.local_user.id;
+            let anim = state
+                .call_tile_anims
+                .get(&peer.user_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    CallTileAnimState::settled(Rectangle {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                    })
+                });
+            let (cam_frame, cam_target) = if is_local {
+                (
+                    state.local_webcam_frame.as_ref(),
+                    Some(CallFullscreenTarget::LocalWebcam),
+                )
+            } else {
+                (
+                    state.remote_webcam_frames.get(&peer.user_id),
+                    Some(CallFullscreenTarget::RemoteWebcam(peer.user_id.clone())),
+                )
+            };
+            let avatar_ref = if is_local {
+                state
+                    .local_user
+                    .url_foto_perfil
+                    .as_deref()
+                    .or(Some(peer.color_hex.as_str()))
+            } else {
+                Some(peer.color_hex.as_str())
+            };
+            let clean_name = peer.nombre.trim_end_matches(" (Tú)");
+            let is_deafened = if is_local {
+                state.is_deafened
+            } else {
+                peer.is_deafened
+            };
+            let is_locally_muted = !is_local
+                && (state.locally_muted_peers.contains(&peer.user_id) || peer.volume_pct <= 0.5);
+            let tile = build_participant_tile(
+                state,
+                &peer.user_id,
+                &peer.id_publico,
+                clean_name,
+                avatar_ref,
+                is_local,
+                peer.is_muted,
+                is_deafened,
+                is_locally_muted,
+                cam_frame,
+                cam_target,
+                anim,
+                total_tiles,
+            );
+            items.push((anim.current_rect(), tile));
+        }
+    }
+
+    // Active screen shares seamlessly join the animated mosaic as clickable fullscreen tiles
+    if let Some(ref scr_frame) = state.local_screen_frame {
+        let anim = state
+            .call_tile_anims
+            .get("__screen_local__")
+            .copied()
+            .unwrap_or_else(|| {
+                CallTileAnimState::settled(Rectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0,
+                })
+            });
+        let live_fps = state
+            .screen_capture
+            .as_ref()
+            .map_or(state.device_config.fps, |s| s.measured_fps());
+        let label = format!("Tu pantalla · {} FPS", live_fps);
+        items.push((
+            anim.current_rect(),
+            build_screen_share_mosaic_tile(scr_frame, &label, CallFullscreenTarget::LocalScreen),
+        ));
+    }
+
+    let mut remote_screen_ids: Vec<&String> = state.remote_screen_frames.keys().collect();
+    remote_screen_ids.sort();
+    for uid in remote_screen_ids {
+        if let Some(scr_frame) = state.remote_screen_frames.get(uid) {
+            let key = format!("__screen_{uid}__");
+            let anim = state
+                .call_tile_anims
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| {
+                    CallTileAnimState::settled(Rectangle {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 1.0,
+                        height: 1.0,
+                    })
+                });
+            let peer_name = state
+                .spatial_avatars
+                .iter()
+                .find(|p| p.user_id == *uid)
+                .map_or("Participante", |p| p.nombre.as_str());
+            let label = format!("Pantalla de {peer_name}");
+            items.push((
+                anim.current_rect(),
+                build_screen_share_mosaic_tile(
+                    scr_frame,
+                    &label,
+                    CallFullscreenTarget::RemoteScreen(uid.clone()),
+                ),
+            ));
+        }
+    }
+
+    AnimatedMosaicLayout::new(items, 10.0).into()
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_participant_tile<'a>(
+    state: &'a EchoUiState,
+    user_id: &str,
+    handle: &str,
+    display_name: &str,
+    avatar_ref: Option<&str>,
+    is_local: bool,
+    is_muted: bool,
+    is_deafened: bool,
+    is_locally_muted: bool,
+    webcam_frame: Option<&'a LiveVideoFrame>,
+    fullscreen_target: Option<CallFullscreenTarget>,
+    anim: CallTileAnimState,
+    total_tiles: usize,
+) -> Element<'a, EchoUiMessage> {
+    let speaking_t = anim.speaking.value().clamp(0.0, 1.0);
+    let right_click_msg = (!is_local).then(|| {
+        EchoUiMessage::OpenContextMenu(ContextMenuTarget::CallParticipant {
+            user_id: user_id.to_owned(),
+            handle: handle.to_owned(),
+        })
     });
 
-    let controls_row = row![
-        text("Arrastra tu punto azul en la sala:").size(11).color(TEXT_MUTED),
-        button(text("← Izq").size(11))
-            .padding([4, 9])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: -0.8, dz: 0.0 }),
-        button(text("Der →").size(11))
-            .padding([4, 9])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: 0.8, dz: 0.0 }),
-        button(text("↑ Frente").size(11))
-            .padding([4, 9])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: 0.0, dz: -0.8 }),
-        button(text("↓ Atrás").size(11))
-            .padding([4, 9])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: 0.0, dz: 0.8 }),
-        button(text("Centrar (0,0)").size(11))
-            .padding([4, 10])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::MoveSpatialAvatarTo { x: 0.0, z: 0.0 }),
-        container(
-            text(if state.p2p.is_some() {
-                "Enlace P2P Directo Cifrado (X25519 + ChaCha20)"
-            } else {
-                "Listo para enlace P2P directo"
+    // 1. CAMERA ACTIVE MODE: Live full-bleed rounded webcam filling the whole tile + bottom name pill
+    if let Some(frame) = webcam_frame {
+        let video_canvas = container(
+            Canvas::new(RoundedVideoTileCanvas {
+                frame,
+                cover_fit: true,
+                speaking_t,
+                corner_radius: 20.0,
             })
-            .size(10)
-            .color(ACCENT_EMERALD_SYNC),
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
-        .padding([4, 10])
-        .clip(true)
-        .style(active_resonance_badge_style),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .wrap();
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true);
 
-    container(column![canvas_widget, controls_row].spacing(8))
-        .padding(12)
-        .width(if stacked {
-            Length::Fill
+        let mut name_items = row![text(display_name.to_owned()).size(12).color(Color::WHITE)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if is_muted {
+            name_items = name_items.push(Icon::MicOff.view(12.0, ACCENT_HARMONIC_AMBER));
+        }
+        if is_deafened {
+            name_items = name_items.push(Icon::HeadphonesOff.view(12.0, ACCENT_CRIMSON));
+        }
+        if is_locally_muted {
+            name_items = name_items.push(Icon::VolumeOff.view(12.0, UNREAD_PURPLE_BRIGHT));
+        }
+
+        let bottom_name_pill = container(name_items)
+            .padding([5, 11])
+            .clip(true)
+            .style(call_tile_name_pill_style);
+
+        let expand_badge = container(Icon::Maximize.view(12.0, Color::WHITE))
+            .padding([6, 7])
+            .clip(true)
+            .style(call_tile_name_pill_style);
+
+        let overlay_chrome = column![
+            row![Space::with_width(Length::Fill), expand_badge].padding([10, 10]),
+            Space::with_height(Length::Fill),
+            row![bottom_name_pill, Space::with_width(Length::Fill)].padding([10, 12]),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let tile_body: Element<'a, EchoUiMessage> = stack![video_canvas, overlay_chrome]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+
+        let mut area = mouse_area(tile_body).interaction(mouse::Interaction::Pointer);
+        if let Some(target) = fullscreen_target {
+            area = area.on_press(EchoUiMessage::OpenCallVideoFullscreen(target));
+        }
+        if let Some(rc) = right_click_msg {
+            area = area.on_right_press(rc);
+        }
+        return area.into();
+    }
+
+    // 2. VOICE / AVATAR MODE: Dominant photo color -> Echo bluish speaking tint + subtle expanding echo ring
+    let base_color = state.resolve_tile_base_color(avatar_ref);
+    let avatar_handle = state.resolve_circular_avatar_handle(avatar_ref).cloned();
+    let initials: String = display_name
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    let fallback_circle_color = if let Some(raw) = avatar_ref {
+        if raw.starts_with('#') {
+            parse_hex_accent(raw)
         } else {
-            Length::FillPortion(6)
-        })
-        .height(if stacked { Length::Shrink } else { Length::Fill })
-        .clip(true)
-        .style(resonance_card_style)
-        .into()
+            AURA_INDIGO
+        }
+    } else {
+        AURA_INDIGO
+    };
+
+    let tile_canvas = Canvas::new(VoiceParticipantTileCanvas {
+        base_color,
+        fallback_circle_color,
+        avatar_handle,
+        initials: if initials.is_empty() {
+            "?".to_owned()
+        } else {
+            initials
+        },
+        display_name: display_name.to_owned(),
+        speaking_t,
+        echo_phase: anim.echo_phase,
+        is_muted,
+        is_deafened,
+        compact_density: total_tiles >= 5,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    // Distinct status badges inside the participant tile:
+    // - MicOff (amber): muted (visible to all)
+    // - HeadphonesOff (crimson): deafened (visible to all)
+    // - VolumeOff (purple): locally muted ("Silenciado para mí", visible ONLY to you!)
+    let mut top_badges = row![Space::with_width(Length::Fill)]
+        .spacing(6)
+        .padding([10, 12]);
+    if is_locally_muted {
+        top_badges = top_badges.push(
+            container(Icon::VolumeOff.view(13.0, UNREAD_PURPLE_BRIGHT))
+                .padding([5, 7])
+                .clip(true)
+                .style(call_tile_name_pill_style),
+        );
+    }
+    if is_muted {
+        top_badges = top_badges.push(
+            container(Icon::MicOff.view(13.0, ACCENT_HARMONIC_AMBER))
+                .padding([5, 7])
+                .clip(true)
+                .style(call_tile_name_pill_style),
+        );
+    }
+    if is_deafened {
+        top_badges = top_badges.push(
+            container(Icon::HeadphonesOff.view(13.0, ACCENT_CRIMSON))
+                .padding([5, 7])
+                .clip(true)
+                .style(call_tile_name_pill_style),
+        );
+    }
+
+    let overlay_col = column![top_badges, Space::with_height(Length::Fill)]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let tile_stack = stack![tile_canvas, overlay_col]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    if let Some(rc) = right_click_msg {
+        mouse_area(tile_stack).on_right_press(rc).into()
+    } else {
+        tile_stack.into()
+    }
 }
 
-fn render_3d_pov_participants_column(
-    state: &EchoUiState,
-    stacked: bool,
-) -> Element<'_, EchoUiMessage> {
+fn build_screen_share_mosaic_tile<'a>(
+    frame: &'a LiveVideoFrame,
+    label: &str,
+    target: CallFullscreenTarget,
+) -> Element<'a, EchoUiMessage> {
+    let screen_canvas = Canvas::new(RoundedVideoTileCanvas {
+        frame,
+        cover_fit: false,
+        speaking_t: 0.0,
+        corner_radius: 20.0,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let live_pill = container(
+        row![
+            Icon::ScreenShare.view(12.0, ACCENT_RESONANCE_CYAN),
+            Space::with_width(6),
+            text(label.to_owned()).size(12).color(Color::WHITE),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 11])
+    .clip(true)
+    .style(call_tile_name_pill_style);
+
+    let expand_pill = container(
+        row![
+            Icon::Maximize.view(11.0, ACCENT_RESONANCE_CYAN),
+            Space::with_width(5),
+            text("Pantalla completa").size(10).color(TEXT_PRIMARY),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 10])
+    .clip(true)
+    .style(call_tile_name_pill_style);
+
+    let overlay_chrome = column![
+        row![Space::with_width(Length::Fill), expand_pill].padding([10, 10]),
+        Space::with_height(Length::Fill),
+        row![live_pill, Space::with_width(Length::Fill)].padding([10, 12]),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    mouse_area(
+        stack![screen_canvas, overlay_chrome]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .interaction(mouse::Interaction::Pointer)
+    .on_press(EchoUiMessage::OpenCallVideoFullscreen(target))
+    .into()
+}
+
+// =============================================================================
+// 3. COLLAPSIBLE 3D SPATIAL POV SIDE PANEL (HALF SCREEN IN 3D MODE)
+// =============================================================================
+
+#[allow(clippy::too_many_lines)]
+fn render_3d_spatial_side_panel(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     let local_pos = state
         .spatial_avatars
         .iter()
         .find(|p| p.user_id == state.local_user.id)
         .map_or(echo_domain::spatial::Position3D::ORIGIN, |p| p.position);
 
-    let mut col = column![
-        text(format!(
-            "ESCUCHA DESDE TU POV ({:+.1}m, {:+.1}m)",
-            local_pos.x, local_pos.z
-        ))
-        .size(12)
-        .color(ACCENT_HARMONIC_AMBER)
-    ]
-    .spacing(8);
+    let radar_canvas = Canvas::new(AcousticRadarProgram {
+        avatars: &state.spatial_avatars,
+        local_user_id: &state.local_user.id,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill);
 
-    for (peer, cue) in state.compute_active_binaural_cues() {
-        let dx = peer.position.x - local_pos.x;
-        let dz = peer.position.z - local_pos.z;
-        let azimuth_deg = cue.azimuth_radians.to_degrees();
+    let nudge_controls = row![
+        button(text("←").size(11))
+            .padding([4, 9])
+            .style(subtle_pill_button_style(false))
+            .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: -0.8, dz: 0.0 }),
+        button(text("→").size(11))
+            .padding([4, 9])
+            .style(subtle_pill_button_style(false))
+            .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: 0.8, dz: 0.0 }),
+        button(text("↑").size(11))
+            .padding([4, 9])
+            .style(subtle_pill_button_style(false))
+            .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: 0.0, dz: -0.8 }),
+        button(text("↓").size(11))
+            .padding([4, 9])
+            .style(subtle_pill_button_style(false))
+            .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: 0.0, dz: 0.8 }),
+        button(text("Centrar").size(11))
+            .padding([4, 10])
+            .style(subtle_pill_button_style(false))
+            .on_press(EchoUiMessage::MoveSpatialAvatarTo { x: 0.0, z: 0.0 }),
+        Space::with_width(Length::Fill),
+        container(
+            text(format!("POV ({:+.1}m, {:+.1}m)", local_pos.x, local_pos.z))
+                .size(10)
+                .color(ACCENT_RESONANCE_CYAN)
+        )
+        .padding([4, 9])
+        .clip(true)
+        .style(active_resonance_badge_style),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    let cues = state.compute_active_binaural_cues();
+    let has_remote_peers = !cues.is_empty();
+
+    let subtle_hint = text("Arrastra tu punto azul para posicionar tu escucha espacial 3D")
+        .size(10)
+        .color(Color::from_rgba(0.68, 0.70, 0.78, 0.55));
+
+    let radar_section = container(
+        column![
+            row![subtle_hint, Space::with_width(Length::Fill)].align_y(Alignment::Center),
+            radar_canvas,
+            nudge_controls,
+        ]
+        .spacing(6),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .height(if has_remote_peers {
+        Length::FillPortion(7)
+    } else {
+        Length::Fill
+    })
+    .clip(true)
+    .style(resonance_card_style);
+
+    if !has_remote_peers {
+        return radar_section.into();
+    }
+
+    let mut peers_col = column![].spacing(6);
+    for (peer, cue) in cues {
         let pan = cue.azimuth_radians.sin().clamp(-1.0, 1.0);
         let left_pct = ((1.0 - pan) * 50.0).clamp(0.0, 100.0);
         let right_pct = ((1.0 + pan) * 50.0).clamp(0.0, 100.0);
         let uid = peer.user_id.clone();
-
         let initials: String = peer
             .nombre
             .split_whitespace()
@@ -548,526 +958,1131 @@ fn render_3d_pov_participants_column(
             .take(2)
             .collect();
 
-        let card = container(
-            column![
-                row![
-                    container(text(initials).size(11).color(Color::WHITE))
-                        .width(Length::Fixed(32.0))
-                        .height(Length::Fixed(32.0))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .clip(true)
-                        .style(avatar_circle_style(Some(&peer.color_hex))),
-                    Space::with_width(8),
+        peers_col = peers_col.push(
+            mouse_area(
+                container(
                     column![
-                        text(&peer.nombre).size(13).color(TEXT_PRIMARY),
-                        text(format!(
-                            "Δx={dx:+.1}m, Δy={dz:+.1}m • Dist: {:.2}m",
-                            cue.distance_m
-                        ))
-                        .size(11)
-                        .color(ACCENT_RESONANCE_CYAN),
+                        row![
+                            container(text(initials).size(10).color(Color::WHITE))
+                                .width(Length::Fixed(26.0))
+                                .height(Length::Fixed(26.0))
+                                .align_x(Alignment::Center)
+                                .align_y(Alignment::Center)
+                                .clip(true)
+                                .style(avatar_circle_style(Some(&peer.color_hex))),
+                            Space::with_width(8),
+                            column![
+                                text(&peer.nombre).size(12).color(TEXT_PRIMARY),
+                                text(format!(
+                                    "{:.1}m · L {left_pct:.0}% / R {right_pct:.0}%",
+                                    cue.distance_m
+                                ))
+                                .size(10)
+                                .color(ACCENT_RESONANCE_CYAN),
+                            ]
+                            .spacing(1),
+                            Space::with_width(Length::Fill),
+                            text(format!("{:.0}%", peer.volume_pct))
+                                .size(10)
+                                .color(INDIGO_400),
+                        ]
+                        .align_y(Alignment::Center),
+                        slider(0.0..=200.0, peer.volume_pct, move |v| {
+                            EchoUiMessage::SetParticipantVolume {
+                                user_id: uid.clone(),
+                                volume_pct: v,
+                            }
+                        })
+                        .step(1.0_f32),
                     ]
-                    .spacing(1),
-                    Space::with_width(Length::Fill),
-                    container(
-                        text(format!("L {left_pct:.0}% / R {right_pct:.0}%"))
-                            .size(10)
-                            .color(ACCENT_EMERALD_SYNC)
-                    )
-                    .padding([3, 8])
-                    .clip(true)
-                    .style(active_resonance_badge_style),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    text(format!("Azimut: {azimuth_deg:+.0}°"))
-                        .size(10)
-                        .color(TEXT_MUTED),
-                    Space::with_width(10),
-                    text(format!(
-                        "Atenuación POV: {:.0}%",
-                        cue.gain_attenuation * 100.0
-                    ))
-                    .size(10)
-                    .color(TEXT_MUTED),
-                    Space::with_width(Length::Fill),
-                    text(format!("Vol: {:.0}%", peer.volume_pct))
-                        .size(10)
-                        .color(INDIGO_400),
-                ],
-                slider(0.0..=200.0, peer.volume_pct, move |v| {
-                    EchoUiMessage::SetParticipantVolume {
-                        user_id: uid.clone(),
-                        volume_pct: v,
-                    }
-                })
-                .step(1.0_f32),
-            ]
-            .spacing(6),
-        )
-        .padding(10)
-        .width(Length::Fill)
-        .clip(true)
-        .style(resonance_card_style);
-
-        col = col.push(card);
-    }
-
-    if stacked {
-        container(col)
-            .width(Length::Fill)
-            .height(Length::Shrink)
-            .into()
-    } else {
-        container(
-            scrollable(col)
-                .height(Length::Fill)
-                .style(dark_scrollable_style),
-        )
-        .width(Length::FillPortion(4))
-        .height(Length::Fill)
-        .into()
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn render_hardware_and_audio_settings(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
-    let cfg = &state.device_config;
-    let presets = cfg.aspect_ratio_presets();
-
-    // 1. Codec + Monitor Aspect Ratio Row
-    let mut codec_row = row![
-        text("Códec Hardware:").size(11).color(TEXT_MUTED),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-
-    for codec_name in ["AV1", "HEVC", "VP9", "H.264"] {
-        let is_active = cfg.codec_preferido.eq_ignore_ascii_case(codec_name);
-        codec_row = codec_row.push(
-            button(text(codec_name).size(11))
-                .padding([4, 9])
-                .style(subtle_pill_button_style(is_active))
-                .on_press(EchoUiMessage::SelectPreferredCodec(codec_name.to_owned())),
-        );
-    }
-
-    codec_row = codec_row
-        .push(Space::with_width(12))
-        .push(text("Monitor Detectado:").size(11).color(TEXT_MUTED));
-
-    for (mw, mh, mlabel) in [
-        (3440_u32, 1440_u32, "3440x1440 (21:9)"),
-        (2560, 1440, "2560x1440 (16:9)"),
-        (1920, 1080, "1920x1080 (16:9)"),
-    ] {
-        let is_mon = cfg.monitor_ancho_nativo == mw && cfg.monitor_alto_nativo == mh;
-        codec_row = codec_row.push(
-            button(text(mlabel).size(10))
-                .padding([4, 8])
-                .style(subtle_pill_button_style(is_mon))
-                .on_press(EchoUiMessage::SelectNativeMonitorProfile(mw, mh)),
-        );
-    }
-
-    // 2. Aspect-Ratio Locked Presets + Single-Axis Custom Resolution Calculator (Min 720p)
-    let mut res_row = row![
-        text(format!(
-            "Resolución (Aspect Ratio {:.2}:1):",
-            cfg.aspect_ratio()
-        ))
-        .size(11)
-        .color(TEXT_MUTED),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-
-    for (pw, ph, plabel) in presets {
-        let is_sel = !state.custom_resolution_enabled
-            && cfg.res_captura_ancho == pw
-            && cfg.res_captura_alto == ph;
-        res_row = res_row.push(
-            button(text(plabel).size(11))
-                .padding([4, 9])
-                .style(subtle_pill_button_style(is_sel))
-                .on_press(EchoUiMessage::SelectResolutionPreset(pw, ph)),
-        );
-    }
-
-    res_row = res_row.push(
-        button(text("Personalizada (1 Eje)").size(11))
-            .padding([4, 10])
-            .style(subtle_pill_button_style(state.custom_resolution_enabled))
-            .on_press(EchoUiMessage::ToggleCustomResolutionMode),
-    );
-
-    let mut col = column![codec_row.wrap(), res_row.wrap()].spacing(8);
-
-    if state.custom_resolution_enabled {
-        let editing_height = state.editable_res_axis == EditableResolutionAxis::VerticalHeight;
-        let parsed_val = state
-            .custom_res_input
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(720);
-        let (preview_w, preview_h, _) = if editing_height {
-            let h = parsed_val.max(1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let w = (f64::from(h) * cfg.aspect_ratio()).round() as u32;
-            (w, h, h < 720)
-        } else {
-            let w = parsed_val.max(1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let h = (f64::from(w) / cfg.aspect_ratio()).round() as u32;
-            (w, h, h < 720)
-        };
-
-        let custom_calc_row = row![
-            button(text("Editar Eje Vertical (Alto)").size(11))
-                .padding([4, 9])
-                .style(subtle_pill_button_style(editing_height))
-                .on_press(EchoUiMessage::SelectEditableResolutionAxis(
-                    EditableResolutionAxis::VerticalHeight
-                )),
-            button(text("Editar Eje Horizontal (Ancho)").size(11))
-                .padding([4, 9])
-                .style(subtle_pill_button_style(!editing_height))
-                .on_press(EchoUiMessage::SelectEditableResolutionAxis(
-                    EditableResolutionAxis::HorizontalWidth
-                )),
-            Space::with_width(8),
-            text(if editing_height {
-                "Alto editable (px):"
-            } else {
-                "Ancho editable (px):"
-            })
-            .size(11)
-            .color(TEXT_PRIMARY),
-            text_input("720", &state.custom_res_input)
-                .on_input(EchoUiMessage::CustomResolutionInputChanged)
-                .on_submit(EchoUiMessage::ApplyCustomResolution)
-                .padding([4, 8])
-                .size(12)
-                .width(Length::Fixed(78.0))
-                .style(floating_input_style),
-            container(
-                text(if editing_height {
-                    format!("Ancho bloqueado auto: {preview_w} px")
-                } else {
-                    format!("Alto bloqueado auto: {preview_h} px")
-                })
-                .size(11)
-                .color(ACCENT_RESONANCE_CYAN)
-            )
-            .padding([4, 10])
-            .clip(true)
-            .style(active_resonance_badge_style),
-            button(text("Aplicar (Mín 720p)").size(11))
-                .padding([5, 12])
-                .style(primary_pill_button_style)
-                .on_press(EchoUiMessage::ApplyCustomResolution),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .wrap();
-
-        col = col.push(custom_calc_row);
-
-        if let Some(warn_msg) = &state.resolution_warning {
-            col = col.push(
-                container(text(warn_msg).size(11).color(ACCENT_CRIMSON))
-                    .padding([4, 10])
-                    .clip(true)
-                    .style(|_t| danger_pill_button_style(_t, button::Status::Active).into_container()),
-            );
-        }
-    }
-
-    // 3. FPS, Bitrate (2-25 Mbps) & Hi-Fi Audio (Sample Rate & Bit Depth)
-    let mut fps_and_audio_row = row![text("FPS:").size(11).color(TEXT_MUTED)]
-        .spacing(5)
-        .align_y(Alignment::Center);
-
-    for fps_val in [24_u32, 30, 60, 90, 120] {
-        fps_and_audio_row = fps_and_audio_row.push(
-            button(text(format!("{fps_val}")).size(11))
-                .padding([3, 8])
-                .style(subtle_pill_button_style(cfg.fps == fps_val))
-                .on_press(EchoUiMessage::SelectCaptureFps(fps_val)),
-        );
-    }
-
-    fps_and_audio_row = fps_and_audio_row
-        .push(Space::with_width(10))
-        .push(text("Bitrate:").size(11).color(TEXT_MUTED));
-
-    for br in [6_u32, 8, 12, 18, 25] {
-        fps_and_audio_row = fps_and_audio_row.push(
-            button(text(format!("{br} Mbps")).size(11))
-                .padding([3, 8])
-                .style(subtle_pill_button_style(cfg.bitrate_mbps == br))
-                .on_press(EchoUiMessage::SelectCaptureBitrateMbps(br)),
-        );
-    }
-
-    fps_and_audio_row = fps_and_audio_row
-        .push(Space::with_width(10))
-        .push(text("Audio Hi-Fi:").size(11).color(TEXT_MUTED));
-
-    for (hz, label) in [
-        (44_100_u32, "44.1 kHz"),
-        (48_000, "48 kHz"),
-        (96_000, "96 kHz"),
-        (192_000, "192 kHz"),
-    ] {
-        fps_and_audio_row = fps_and_audio_row.push(
-            button(text(label).size(11))
-                .padding([3, 7])
-                .style(subtle_pill_button_style(cfg.audio_sample_rate_hz == hz))
-                .on_press(EchoUiMessage::SelectAudioSampleRate(hz)),
-        );
-    }
-
-    fps_and_audio_row = fps_and_audio_row.push(Space::with_width(6));
-
-    for bits in [8_u32, 16, 24, 32] {
-        fps_and_audio_row = fps_and_audio_row.push(
-            button(text(format!("{bits} bits")).size(11))
-                .padding([3, 7])
-                .style(subtle_pill_button_style(cfg.audio_bit_depth == bits))
-                .on_press(EchoUiMessage::SelectAudioBitDepth(bits)),
-        );
-    }
-
-    col = col.push(fps_and_audio_row.wrap());
-
-    container(col)
-        .padding([10, 14])
-        .width(Length::Fill)
-        .clip(true)
-        .style(resonance_card_style)
-        .into()
-}
-
-/// Renders the real OS microphone selector so users with multiple audio inputs can choose their exact mic live.
-fn render_microphone_selector_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
-    let mut mic_row = row![
-        Icon::Mic.view(14.0, ACCENT_EMERALD_SYNC),
-        text("Micrófono en llamada:").size(11).color(TEXT_MUTED),
-        button(text("Predeterminado del sistema").size(11))
-            .padding([4, 10])
-            .style(subtle_pill_button_style(state.selected_microphone.is_none()))
-            .on_press(EchoUiMessage::SelectMicrophone(None)),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-
-    for mic in &state.available_microphones {
-        let is_selected = state.selected_microphone.as_deref() == Some(mic.name.as_str());
-        let short_name: String = if mic.name.chars().count() > 32 {
-            let mut s: String = mic.name.chars().take(31).collect();
-            s.push('…');
-            s
-        } else {
-            mic.name.clone()
-        };
-        mic_row = mic_row.push(
-            button(text(short_name).size(11))
-                .padding([4, 10])
-                .style(subtle_pill_button_style(is_selected))
-                .on_press(EchoUiMessage::SelectMicrophone(Some(mic.name.clone()))),
-        );
-    }
-
-    mic_row = mic_row.push(
-        button(text("Detectar micros").size(10))
-            .padding([4, 9])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::RefreshMicrophones),
-    );
-
-    container(mic_row.wrap())
-        .padding([8, 12])
-        .width(Length::Fill)
-        .clip(true)
-        .style(resonance_card_style)
-        .into()
-}
-
-/// Renders the real OS webcam selector allowing the user to pick any detected camera or "Sin cámara".
-fn render_webcam_selector_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
-    let mut cam_row = row![
-        Icon::Video.view(14.0, ACCENT_RESONANCE_CYAN),
-        text("Cámara en videollamada:").size(11).color(TEXT_MUTED),
-        button(
-            row![
-                Icon::Close.view(11.0, if state.selected_webcam.is_none() { INDIGO_400 } else { TEXT_MUTED }),
-                Space::with_width(4),
-                text("Sin cámara (Desactivada)").size(11),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .padding([4, 10])
-        .style(subtle_pill_button_style(state.selected_webcam.is_none()))
-        .on_press(EchoUiMessage::SelectWebcam(None)),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-
-    for cam in &state.available_webcams {
-        let is_selected = state.selected_webcam == Some(cam.index);
-        cam_row = cam_row.push(
-            button(text(&cam.name).size(11))
-                .padding([4, 10])
-                .style(subtle_pill_button_style(is_selected))
-                .on_press(EchoUiMessage::SelectWebcam(Some(cam.index))),
-        );
-    }
-
-    cam_row = cam_row.push(
-        button(text("Detectar cámaras").size(10))
-            .padding([4, 9])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::RefreshWebcams),
-    );
-
-    container(cam_row.wrap())
-        .padding([8, 12])
-        .width(Length::Fill)
-        .clip(true)
-        .style(resonance_card_style)
-        .into()
-}
-
-/// Renders live zero-copy GPU preview cards for local/remote webcams and screen shares when active.
-fn render_live_video_feeds(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
-    let mut feeds = row![].spacing(10).align_y(Alignment::Center);
-    let mut count = 0_usize;
-
-    if let Some(ref frame) = state.local_webcam_frame {
-        count += 1;
-        feeds = feeds.push(video_feed_tile(
-            "Tu Cámara (En directo)",
-            frame.handle.clone(),
-            220.0,
-            CallFullscreenTarget::LocalWebcam,
-        ));
-    }
-
-    if let Some(ref frame) = state.local_screen_frame {
-        let live_fps = state
-            .screen_capture
-            .as_ref()
-            .map_or(state.device_config.fps, |s| s.measured_fps());
-        let backend = state
-            .screen_capture
-            .as_ref()
-            .map_or_else(|| state.device_config.codec_preferido.clone(), |s| s.active_backend_label());
-        let (ew, eh) = state
-            .screen_capture
-            .as_ref()
-            .map_or((frame.width, frame.height), |s| s.encoded_dimensions());
-        count += 1;
-        feeds = feeds.push(video_feed_tile(
-            &format!(
-                "Tu Pantalla ({ew}x{eh} • {live_fps}/{} FPS • {backend})",
-                state.device_config.fps,
-            ),
-            frame.handle.clone(),
-            340.0,
-            CallFullscreenTarget::LocalScreen,
-        ));
-    }
-
-    for (uid, frame) in &state.remote_webcam_frames {
-        let name = state
-            .spatial_avatars
-            .iter()
-            .find(|p| p.user_id == *uid)
-            .map_or("Participante", |p| p.nombre.as_str());
-        count += 1;
-        feeds = feeds.push(video_feed_tile(
-            &format!("Cámara de {name}"),
-            frame.handle.clone(),
-            220.0,
-            CallFullscreenTarget::RemoteWebcam(uid.clone()),
-        ));
-    }
-
-    for (uid, frame) in &state.remote_screen_frames {
-        let name = state
-            .spatial_avatars
-            .iter()
-            .find(|p| p.user_id == *uid)
-            .map_or("Participante", |p| p.nombre.as_str());
-        count += 1;
-        feeds = feeds.push(video_feed_tile(
-            &format!("Pantalla de {name} ({}x{})", frame.width, frame.height),
-            frame.handle.clone(),
-            340.0,
-            CallFullscreenTarget::RemoteScreen(uid.clone()),
-        ));
-    }
-
-    if count == 0 {
-        None
-    } else {
-        Some(
-            container(feeds.wrap())
-                .padding(10)
+                    .spacing(5),
+                )
+                .padding([8, 10])
                 .width(Length::Fill)
                 .clip(true)
-                .style(resonance_card_style)
-                .into(),
-        )
+                .style(call_dock_group_style),
+            )
+            .on_right_press(EchoUiMessage::OpenContextMenu(
+                ContextMenuTarget::CallParticipant {
+                    user_id: peer.user_id.clone(),
+                    handle: peer.id_publico.clone(),
+                },
+            )),
+        );
     }
-}
 
-fn video_feed_tile<'a>(
-    label: &str,
-    handle: iced_image::Handle,
-    width_px: f32,
-    target: CallFullscreenTarget,
-) -> Element<'a, EchoUiMessage> {
-    let card = container(
-        column![
-            iced_image(handle).width(Length::Fixed(width_px)),
-            row![
-                text(label.to_owned()).size(10).color(ACCENT_RESONANCE_CYAN),
-                Space::with_width(Length::Fill),
-                Icon::Maximize.view(11.0, TEXT_PRIMARY),
-                Space::with_width(3),
-                text("Ampliar / Zoom").size(10).color(TEXT_MUTED),
-            ]
-            .width(Length::Fixed(width_px))
-            .align_y(Alignment::Center),
-        ]
-        .spacing(5)
-        .align_x(Alignment::Center),
+    let peers_section = container(
+        scrollable(peers_col)
+            .height(Length::Fill)
+            .style(dark_scrollable_style),
     )
-    .padding(6)
+    .padding(10)
+    .width(Length::Fill)
+    .height(Length::FillPortion(3))
     .clip(true)
     .style(resonance_card_style);
 
-    mouse_area(card)
-        .interaction(mouse::Interaction::Pointer)
-        .on_press(EchoUiMessage::OpenCallVideoFullscreen(target))
+    column![radar_section, peers_section]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 
-trait ButtonStyleToContainer {
-    fn into_container(self) -> container::Style;
+// =============================================================================
+// 4. BOTTOM GROUPED ECHO GLASS CONTROL DOCK
+// =============================================================================
+
+#[allow(clippy::too_many_lines)]
+fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
+    let cfg = &state.device_config;
+    let open_dd = state.active_call_dropdown;
+    let is_sharing = state.screen_capture.is_some();
+
+    // Unified row heights so ALL 4 bottom dock cards have identical visual height!
+    const DOCK_HEADER_H: f32 = 34.0;
+    const DOCK_BODY_H: f32 = 42.0;
+
+    // --- GROUP A: RETRANSMISIÓN (with Screen Share button moved right here!) ---
+    let mut broadcast_header = row![
+        Icon::ScreenShare.view(13.0, ACCENT_RESONANCE_CYAN),
+        text("Retransmisión").size(11).color(TEXT_MUTED),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+
+    // Animated Monitor Switch ONLY when 2 or more monitors are connected!
+    if state.available_monitors.len() > 1 {
+        let count = state.available_monitors.len();
+        let seg_w = 74.0_f32;
+        let seg_h = 26.0_f32;
+        let seg_gap = 3.0_f32;
+        #[allow(clippy::cast_precision_loss)]
+        let strip_w = seg_w * count as f32 + seg_gap * (count.saturating_sub(1)) as f32;
+        let mon_pos = state.monitor_switch_spring.value();
+
+        let mut mon_btns = row![].spacing(seg_gap).align_y(Alignment::Center);
+        for (idx, mon) in state.available_monitors.iter().enumerate() {
+            let is_sel = idx == state.selected_monitor_index;
+            #[allow(clippy::cast_precision_loss)]
+            let dist = (mon_pos - idx as f32).abs();
+            let txt_col = lerp_color(TEXT_ZINC_500, Color::WHITE, (1.0 - dist).clamp(0.0, 1.0));
+            mon_btns = mon_btns.push(
+                button(
+                    container(text(&mon.name).size(10).color(txt_col))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .width(Length::Fixed(seg_w))
+                .height(Length::Fixed(seg_h))
+                .padding(0)
+                .style(call_pill_segment_button_style(is_sel))
+                .on_press(EchoUiMessage::SelectScreenMonitor(idx)),
+            );
+        }
+
+        let mon_switch_bg = Canvas::new(SlidingPillSwitchCanvas {
+            indicator_pos: mon_pos,
+            seg_w,
+            seg_h,
+            gap: seg_gap,
+            accent: ACCENT_RESONANCE_CYAN,
+        })
+        .width(Length::Fixed(strip_w))
+        .height(Length::Fixed(seg_h));
+
+        let mon_switch_pill = container(
+            stack![mon_switch_bg, mon_btns]
+                .width(Length::Fixed(strip_w))
+                .height(Length::Fixed(seg_h)),
+        )
+        .padding([3, 4])
+        .style(call_mode_pill_shell_style);
+
+        broadcast_header = broadcast_header
+            .push(Space::with_width(8))
+            .push(mon_switch_pill);
+    }
+
+    let screen_btn = quick_circle_control(
+        Icon::ScreenShare,
+        if is_sharing {
+            ACCENT_RESONANCE_CYAN
+        } else {
+            TEXT_PRIMARY
+        },
+        if is_sharing {
+            CallActionTone::Cyan
+        } else {
+            CallActionTone::Neutral
+        },
+        EchoUiMessage::ToggleLocalScreenShare,
+    );
+
+    let broadcast_dropdowns = row![
+        screen_btn,
+        styled_dock_dropdown_trigger(
+            "Códec",
+            &cfg.codec_preferido,
+            Icon::Sliders,
+            ACCENT_RESONANCE_CYAN,
+            open_dd == ActiveCallDropdown::Codec,
+            EchoUiMessage::ToggleCallDropdown(ActiveCallDropdown::Codec),
+        ),
+        styled_dock_dropdown_trigger(
+            "Resolución",
+            &format!("{}×{}", cfg.res_captura_ancho, cfg.res_captura_alto),
+            Icon::Maximize,
+            INDIGO_400,
+            open_dd == ActiveCallDropdown::Resolution,
+            EchoUiMessage::ToggleCallDropdown(ActiveCallDropdown::Resolution),
+        ),
+        styled_dock_dropdown_trigger(
+            "FPS",
+            &format!("{} FPS", cfg.fps),
+            Icon::Spatial3D,
+            ACCENT_EMERALD_SYNC,
+            open_dd == ActiveCallDropdown::Fps,
+            EchoUiMessage::ToggleCallDropdown(ActiveCallDropdown::Fps),
+        ),
+        styled_dock_dropdown_trigger(
+            "Bitrate",
+            &format!("{} Mbps", cfg.bitrate_mbps),
+            Icon::Sliders,
+            ACCENT_HARMONIC_AMBER,
+            open_dd == ActiveCallDropdown::Bitrate,
+            EchoUiMessage::ToggleCallDropdown(ActiveCallDropdown::Bitrate),
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .wrap();
+
+    let broadcast_group = container(
+        column![
+            container(broadcast_header)
+                .height(Length::Fixed(DOCK_HEADER_H))
+                .align_y(Alignment::Center),
+            container(broadcast_dropdowns)
+                .height(Length::Fixed(DOCK_BODY_H))
+                .align_y(Alignment::Center),
+        ]
+        .spacing(6),
+    )
+    .padding([9, 12])
+    .clip(true)
+    .style(call_dock_group_style);
+
+    // --- GROUP B: AUDIO (AUTO-FOLLOWING WINDOWS NATIVE DEVICE FORMAT, NO MANUAL HI-FI BUTTONS) ---
+    let mic_label = state
+        .selected_microphone
+        .as_deref()
+        .map_or_else(|| "Predeterminado".to_owned(), |n| truncate_label(n, 16));
+    let out_label = state
+        .selected_audio_output
+        .as_deref()
+        .map_or_else(|| "Predeterminado".to_owned(), |n| truncate_label(n, 16));
+    let (in_sr, in_bits) = state.active_input_audio_fmt;
+    let in_kbps = (u64::from(in_sr) * u64::from(in_bits)) / 1024;
+    let (out_sr, out_bits) = state.active_output_audio_fmt;
+
+    let audio_group = container(
+        column![
+            container(
+                row![
+                    Icon::Headphones.view(13.0, ACCENT_EMERALD_SYNC),
+                    text("Audio").size(11).color(TEXT_MUTED),
+                    Space::with_width(4),
+                    text(format!("{} · {}b", format_khz(in_sr), in_bits))
+                        .size(10)
+                        .color(TEXT_ZINC_500),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(DOCK_HEADER_H))
+            .align_y(Alignment::Center),
+            container(
+                row![
+                    styled_dock_dropdown_trigger(
+                        &format!("Micrófono · {in_kbps} kbps"),
+                        &mic_label,
+                        Icon::Mic,
+                        ACCENT_EMERALD_SYNC,
+                        open_dd == ActiveCallDropdown::Microphone,
+                        EchoUiMessage::ToggleCallDropdown(ActiveCallDropdown::Microphone),
+                    ),
+                    styled_dock_dropdown_trigger(
+                        &format!("Salida · {} · {}b", format_khz(out_sr), out_bits),
+                        &out_label,
+                        Icon::Volume,
+                        INDIGO_400,
+                        open_dd == ActiveCallDropdown::OutputDevice,
+                        EchoUiMessage::ToggleCallDropdown(ActiveCallDropdown::OutputDevice),
+                    ),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap(),
+            )
+            .height(Length::Fixed(DOCK_BODY_H))
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6),
+    )
+    .padding([9, 12])
+    .clip(true)
+    .style(call_dock_group_style);
+
+    // --- GROUP C: CÁMARA ---
+    let cam_label = state
+        .selected_webcam
+        .and_then(|idx| state.available_webcams.iter().find(|c| c.index == idx))
+        .map_or_else(|| "Sin cámara".to_owned(), |c| truncate_label(&c.name, 16));
+
+    let camera_group = container(
+        column![
+            container(
+                row![
+                    Icon::Video.view(13.0, ACCENT_RESONANCE_CYAN),
+                    text("Cámara").size(11).color(TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(DOCK_HEADER_H))
+            .align_y(Alignment::Center),
+            container(styled_dock_dropdown_trigger(
+                "Dispositivo",
+                &cam_label,
+                Icon::Video,
+                ACCENT_RESONANCE_CYAN,
+                open_dd == ActiveCallDropdown::Camera,
+                EchoUiMessage::ToggleCallDropdown(ActiveCallDropdown::Camera),
+            ))
+            .height(Length::Fixed(DOCK_BODY_H))
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6),
+    )
+    .padding([9, 12])
+    .clip(true)
+    .style(call_dock_group_style);
+
+    // --- GROUP D: CONTROLES RÁPIDOS (MUTE, DEAFEN, CALL / HANGUP) ---
+    let local = state
+        .spatial_avatars
+        .iter()
+        .find(|p| p.user_id == state.local_user.id);
+    let is_muted = local.is_some_and(|p| p.is_muted);
+    let is_in_call = matches!(
+        state.call_phase,
+        CallSessionPhase::Active { .. } | CallSessionPhase::OutgoingRinging { .. }
+    );
+
+    let mute_btn = quick_circle_control(
+        if is_muted { Icon::MicOff } else { Icon::Mic },
+        if is_muted {
+            ACCENT_HARMONIC_AMBER
+        } else {
+            TEXT_PRIMARY
+        },
+        if is_muted {
+            CallActionTone::Amber
+        } else {
+            CallActionTone::Neutral
+        },
+        EchoUiMessage::ToggleLocalMute,
+    );
+
+    let deafen_btn = quick_circle_control(
+        if state.is_deafened {
+            Icon::HeadphonesOff
+        } else {
+            Icon::Headphones
+        },
+        if state.is_deafened {
+            ACCENT_CRIMSON
+        } else {
+            TEXT_PRIMARY
+        },
+        if state.is_deafened {
+            CallActionTone::Crimson
+        } else {
+            CallActionTone::Neutral
+        },
+        EchoUiMessage::ToggleLocalDeafen,
+    );
+
+    let call_action_btn: Element<'_, EchoUiMessage> = if is_in_call {
+        button(
+            row![
+                Icon::PhoneOff.view(16.0, ACCENT_CRIMSON),
+                Space::with_width(6),
+                text("Colgar").size(12).color(ACCENT_CRIMSON),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 16])
+        .style(call_quick_action_button_style(CallActionTone::Crimson))
+        .on_press(EchoUiMessage::HangupActiveCall)
+        .into()
+    } else {
+        button(
+            row![
+                Icon::Phone.view(16.0, ACCENT_EMERALD_SYNC),
+                Space::with_width(6),
+                text("Llamar").size(12).color(ACCENT_EMERALD_SYNC),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 16])
+        .style(call_quick_action_button_style(CallActionTone::Emerald))
+        .on_press(EchoUiMessage::StartOutgoingCall { with_video: false })
+        .into()
+    };
+
+    let quick_group = container(
+        column![
+            container(
+                row![
+                    Icon::Phone.view(12.0, TEXT_MUTED),
+                    text("Controles").size(11).color(TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(DOCK_HEADER_H))
+            .align_y(Alignment::Center),
+            container(
+                row![mute_btn, deafen_btn, call_action_btn]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(DOCK_BODY_H))
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6),
+    )
+    .padding([9, 12])
+    .clip(true)
+    .style(call_dock_group_style);
+
+    row![broadcast_group, audio_group, camera_group, quick_group]
+        .spacing(10)
+        .align_y(Alignment::End)
+        .wrap()
+        .into()
 }
 
-impl ButtonStyleToContainer for button::Style {
-    fn into_container(self) -> container::Style {
-        container::Style {
-            background: self.background,
-            text_color: Some(self.text_color),
-            border: self.border,
-            shadow: self.shadow,
+fn styled_dock_dropdown_trigger<'a>(
+    caption: &str,
+    value: &str,
+    icon: Icon,
+    accent: Color,
+    is_open: bool,
+    on_press: EchoUiMessage,
+) -> Element<'a, EchoUiMessage> {
+    let chevron = if is_open {
+        Icon::ChevronUp.view(12.0, accent)
+    } else {
+        Icon::ChevronDown.view(12.0, TEXT_MUTED)
+    };
+
+    button(
+        row![
+            icon.view(13.0, accent),
+            column![
+                text(caption.to_owned()).size(9).color(TEXT_ZINC_500),
+                text(value.to_owned())
+                    .size(11)
+                    .color(TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(1),
+            Space::with_width(4),
+            chevron,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .style(call_dropdown_trigger_style(is_open, accent))
+    .on_press(on_press)
+    .into()
+}
+
+fn quick_circle_control<'a>(
+    icon: Icon,
+    icon_color: Color,
+    tone: CallActionTone,
+    msg: EchoUiMessage,
+) -> Element<'a, EchoUiMessage> {
+    button(
+        container(icon.view(16.0, icon_color))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(38.0))
+    .height(Length::Fixed(38.0))
+    .padding(0)
+    .style(call_quick_action_button_style(tone))
+    .on_press(msg)
+    .into()
+}
+
+// =============================================================================
+// 5. ANIMATED STYLED FLOATING DROPDOWN POPOVER OVERLAY
+// =============================================================================
+
+#[allow(clippy::too_many_lines)]
+fn render_active_call_dropdown_overlay(
+    state: &EchoUiState,
+) -> Option<Element<'_, EchoUiMessage>> {
+    let dd = state.active_call_dropdown;
+    if dd == ActiveCallDropdown::None {
+        return None;
+    }
+
+    let t = state.call_dropdown_spring.value().clamp(0.05, 1.0);
+    let cfg = &state.device_config;
+    let mon = state.selected_monitor();
+
+    let (title, accent, content_col): (&str, Color, iced::widget::Column<'_, EchoUiMessage>) =
+        match dd {
+            ActiveCallDropdown::None => return None,
+            ActiveCallDropdown::Codec => {
+                let mut col = column![].spacing(4);
+                for codec in &state.available_codecs {
+                    let is_sel = cfg.codec_preferido.eq_ignore_ascii_case(codec);
+                    let subtitle = if codec.contains("AV1") {
+                        "Máxima compresión · GPU"
+                    } else if codec.contains("265") || codec.contains("HEVC") {
+                        "Alta eficiencia · GPU"
+                    } else if codec.contains("264") {
+                        "Compatibilidad universal · GPU"
+                    } else {
+                        "Sin codificador GPU compatible"
+                    };
+                    col = col.push(dropdown_option_row(
+                        codec,
+                        Some(subtitle),
+                        is_sel,
+                        ACCENT_RESONANCE_CYAN,
+                        EchoUiMessage::SelectPreferredCodec(codec.clone()),
+                    ));
+                }
+                ("Códec de retransmisión", ACCENT_RESONANCE_CYAN, col)
+            }
+            ActiveCallDropdown::Resolution => {
+                let mut col = column![].spacing(4);
+                for (pw, ph, plabel) in cfg.aspect_ratio_presets() {
+                    let is_sel = !state.custom_resolution_enabled
+                        && cfg.res_captura_ancho == pw
+                        && cfg.res_captura_alto == ph;
+                    let sub = if pw == mon.width && ph == mon.height {
+                        Some("Nativa del monitor")
+                    } else {
+                        None
+                    };
+                    col = col.push(dropdown_option_row(
+                        &plabel,
+                        sub,
+                        is_sel,
+                        INDIGO_400,
+                        EchoUiMessage::SelectResolutionPreset(pw, ph),
+                    ));
+                }
+
+                col = col.push(horizontal_rule(1).style(subtle_rule_style));
+                col = col.push(dropdown_option_row(
+                    "Personalizada",
+                    Some("Mín. 720p · Máx. nativa"),
+                    state.custom_resolution_enabled,
+                    INDIGO_400,
+                    EchoUiMessage::ToggleCustomResolutionMode,
+                ));
+
+                if state.custom_resolution_enabled {
+                    let editing_h =
+                        state.editable_res_axis == EditableResolutionAxis::VerticalHeight;
+                    let parsed = state.custom_res_input.trim().parse::<u32>().unwrap_or(720);
+                    let (calc_w, calc_h, _) = if editing_h {
+                        cfg.compute_from_height(parsed)
+                    } else {
+                        cfg.compute_from_width(parsed)
+                    };
+
+                    col = col.push(
+                        container(
+                            column![
+                                row![
+                                    button(text("Alto").size(11))
+                                        .padding([4, 10])
+                                        .style(subtle_pill_button_style(editing_h))
+                                        .on_press(EchoUiMessage::SelectEditableResolutionAxis(
+                                            EditableResolutionAxis::VerticalHeight
+                                        )),
+                                    button(text("Ancho").size(11))
+                                        .padding([4, 10])
+                                        .style(subtle_pill_button_style(!editing_h))
+                                        .on_press(EchoUiMessage::SelectEditableResolutionAxis(
+                                            EditableResolutionAxis::HorizontalWidth
+                                        )),
+                                    Space::with_width(Length::Fill),
+                                    text(format!("{calc_w}×{calc_h}"))
+                                        .size(11)
+                                        .color(ACCENT_RESONANCE_CYAN),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                                row![
+                                    text_input(
+                                        if editing_h { "Alto (px)" } else { "Ancho (px)" },
+                                        &state.custom_res_input,
+                                    )
+                                    .on_input(EchoUiMessage::CustomResolutionInputChanged)
+                                    .on_submit(EchoUiMessage::ApplyCustomResolution)
+                                    .padding([6, 10])
+                                    .size(12)
+                                    .width(Length::Fill)
+                                    .style(floating_input_style),
+                                    button(text("Aplicar").size(11))
+                                        .padding([6, 12])
+                                        .style(primary_pill_button_style)
+                                        .on_press(EchoUiMessage::ApplyCustomResolution),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                                if let Some(ref warn_msg) = state.resolution_warning {
+                                    Element::from(
+                                        text(warn_msg).size(10).color(ACCENT_HARMONIC_AMBER),
+                                    )
+                                } else {
+                                    Element::from(Space::with_height(0))
+                                },
+                            ]
+                            .spacing(7),
+                        )
+                        .padding([8, 8])
+                        .style(call_dock_group_style),
+                    );
+                }
+                ("Resolución", INDIGO_400, col)
+            }
+            ActiveCallDropdown::Fps => {
+                let allowed = ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(
+                    mon.refresh_rate_hz,
+                );
+                let mut col = column![].spacing(4);
+                for fps_val in allowed {
+                    let is_sel = cfg.fps == fps_val;
+                    let sub = match fps_val {
+                        24 => Some("Cinematográfico"),
+                        30 => Some("Estándar"),
+                        60 => Some("Fluido"),
+                        90 => Some("Alta fluidez"),
+                        _ => Some("Ultra fluido"),
+                    };
+                    col = col.push(dropdown_option_row(
+                        &format!("{fps_val} FPS"),
+                        sub,
+                        is_sel,
+                        ACCENT_EMERALD_SYNC,
+                        EchoUiMessage::SelectCaptureFps(fps_val),
+                    ));
+                }
+                col = col.push(
+                    text(format!("{} · {} Hz", mon.name, mon.refresh_rate_hz))
+                        .size(10)
+                        .color(TEXT_ZINC_500),
+                );
+                ("Fotogramas por segundo", ACCENT_EMERALD_SYNC, col)
+            }
+            ActiveCallDropdown::Bitrate => {
+                let mut col = column![].spacing(4);
+                for (br, desc) in [
+                    (6_u32, "Ligero · bajo consumo"),
+                    (8, "Equilibrado"),
+                    (12, "Nítido"),
+                    (18, "Alta fidelidad"),
+                    (25, "Ultra nitidez"),
+                    (32, "Máxima calidad · 32 Mbps"),
+                ] {
+                    col = col.push(dropdown_option_row(
+                        &format!("{br} Mbps"),
+                        Some(desc),
+                        cfg.bitrate_mbps == br,
+                        ACCENT_HARMONIC_AMBER,
+                        EchoUiMessage::SelectCaptureBitrateMbps(br),
+                    ));
+                }
+                ("Bitrate de vídeo", ACCENT_HARMONIC_AMBER, col)
+            }
+            ActiveCallDropdown::Microphone => {
+                let (in_sr, in_bits) = state.active_input_audio_fmt;
+                let in_kbps = (u64::from(in_sr) * u64::from(in_bits)) / 1024;
+                let mut col = column![].spacing(4);
+                col = col.push(dropdown_option_row(
+                    "Predeterminado del sistema",
+                    Some("Sigue automáticamente a Windows"),
+                    state.selected_microphone.is_none(),
+                    ACCENT_EMERALD_SYNC,
+                    EchoUiMessage::SelectMicrophone(None),
+                ));
+                for mic in &state.available_microphones {
+                    let is_sel = state.selected_microphone.as_deref() == Some(mic.name.as_str());
+                    col = col.push(dropdown_option_row(
+                        &mic.name,
+                        if mic.is_default {
+                            Some("Predeterminado en Windows")
+                        } else {
+                            None
+                        },
+                        is_sel,
+                        ACCENT_EMERALD_SYNC,
+                        EchoUiMessage::SelectMicrophone(Some(mic.name.clone())),
+                    ));
+                }
+                col = col.push(horizontal_rule(1).style(subtle_rule_style));
+                col = col.push(
+                    text(format!(
+                        "Audio sin compresión · {} · {} bits ({in_kbps} kbps)",
+                        format_khz(in_sr),
+                        in_bits
+                    ))
+                    .size(10)
+                    .color(TEXT_ZINC_500),
+                );
+                ("Micrófono", ACCENT_EMERALD_SYNC, col)
+            }
+            ActiveCallDropdown::OutputDevice => {
+                let (out_sr, out_bits) = state.active_output_audio_fmt;
+                let mut col = column![].spacing(4);
+                col = col.push(dropdown_option_row(
+                    "Predeterminado del sistema",
+                    Some("Sigue automáticamente a Windows"),
+                    state.selected_audio_output.is_none(),
+                    INDIGO_400,
+                    EchoUiMessage::SelectAudioOutput(None),
+                ));
+                for dev in &state.available_audio_outputs {
+                    let is_sel =
+                        state.selected_audio_output.as_deref() == Some(dev.name.as_str());
+                    col = col.push(dropdown_option_row(
+                        &dev.name,
+                        if dev.is_default {
+                            Some("Predeterminado en Windows")
+                        } else {
+                            None
+                        },
+                        is_sel,
+                        INDIGO_400,
+                        EchoUiMessage::SelectAudioOutput(Some(dev.name.clone())),
+                    ));
+                }
+                col = col.push(horizontal_rule(1).style(subtle_rule_style));
+                col = col.push(
+                    text(format!(
+                        "Formato nativo de Windows · {} · {} bits",
+                        format_khz(out_sr),
+                        out_bits
+                    ))
+                    .size(10)
+                    .color(TEXT_ZINC_500),
+                );
+                ("Dispositivo de salida", INDIGO_400, col)
+            }
+            ActiveCallDropdown::Camera => {
+                let mut col = column![].spacing(4);
+                col = col.push(dropdown_option_row(
+                    "Sin cámara",
+                    Some("Desactivada"),
+                    state.selected_webcam.is_none(),
+                    ACCENT_RESONANCE_CYAN,
+                    EchoUiMessage::SelectWebcam(None),
+                ));
+                for cam in &state.available_webcams {
+                    col = col.push(dropdown_option_row(
+                        &cam.name,
+                        None,
+                        state.selected_webcam == Some(cam.index),
+                        ACCENT_RESONANCE_CYAN,
+                        EchoUiMessage::SelectWebcam(Some(cam.index)),
+                    ));
+                }
+                ("Cámara", ACCENT_RESONANCE_CYAN, col)
+            }
+        };
+
+    let popover_w = match dd {
+        ActiveCallDropdown::Microphone | ActiveCallDropdown::OutputDevice => 340.0,
+        ActiveCallDropdown::Resolution => 300.0,
+        _ => 270.0,
+    };
+
+    let popover_card = mouse_area(
+        container(
+            column![
+                row![
+                    text(title).size(12).color(accent),
+                    Space::with_width(Length::Fill),
+                    button(Icon::Close.view(12.0, TEXT_MUTED))
+                        .padding(4)
+                        .style(call_pill_segment_button_style(false))
+                        .on_press(EchoUiMessage::CloseCallDropdown),
+                ]
+                .align_y(Alignment::Center),
+                horizontal_rule(1).style(subtle_rule_style),
+                scrollable(content_col)
+                    .height(Length::Shrink)
+                    .style(dark_scrollable_style),
+            ]
+            .spacing(8),
+        )
+        .padding([12, 14])
+        .width(Length::Fixed(popover_w))
+        .max_height(340.0)
+        .clip(true)
+        .style(call_dropdown_popover_style(t)),
+    )
+    .on_press(EchoUiMessage::ModalSurfaceClicked);
+
+    // Position smoothly above the bottom dock, aligned toward the corresponding dock group
+    let align_x = match dd {
+        ActiveCallDropdown::Codec
+        | ActiveCallDropdown::Resolution
+        | ActiveCallDropdown::Fps
+        | ActiveCallDropdown::Bitrate => Alignment::Start,
+        ActiveCallDropdown::Microphone | ActiveCallDropdown::OutputDevice => Alignment::Center,
+        ActiveCallDropdown::Camera => Alignment::End,
+        ActiveCallDropdown::None => Alignment::Center,
+    };
+
+    let bottom_lift = 104.0 + (1.0 - t) * 14.0;
+    let dismiss_scrim = mouse_area(
+        container(Space::new(Length::Fill, Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(EchoUiMessage::CloseCallDropdown);
+
+    let positioned = container(
+        column![
+            Space::with_height(Length::Fill),
+            popover_card,
+            Space::with_height(bottom_lift),
+        ]
+        .padding([0, 22])
+        .width(Length::Fill)
+        .align_x(align_x),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    Some(stack![dismiss_scrim, positioned].into())
+}
+
+fn dropdown_option_row<'a>(
+    label: &str,
+    subtitle: Option<&str>,
+    is_selected: bool,
+    accent: Color,
+    msg: EchoUiMessage,
+) -> Element<'a, EchoUiMessage> {
+    let mut text_col = column![text(label.to_owned()).size(12).color(if is_selected {
+        Color::WHITE
+    } else {
+        TEXT_PRIMARY
+    })]
+    .spacing(1);
+    if let Some(sub) = subtitle {
+        text_col = text_col.push(text(sub.to_owned()).size(10).color(TEXT_ZINC_500));
+    }
+
+    let mut content = row![text_col, Space::with_width(Length::Fill)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if is_selected {
+        content = content.push(Icon::Check.view(13.0, accent));
+    }
+
+    button(content)
+        .padding([7, 10])
+        .width(Length::Fill)
+        .style(call_dropdown_option_style(is_selected, accent))
+        .on_press(msg)
+        .into()
+}
+
+// =============================================================================
+// 6. GPU CANVASES: SLIDING PILL SWITCH, VOICE TILE + ECHO RING, ROUNDED VIDEO TILE, 3D RADAR
+// =============================================================================
+
+struct SlidingPillSwitchCanvas {
+    indicator_pos: f32,
+    seg_w: f32,
+    seg_h: f32,
+    gap: f32,
+    accent: Color,
+}
+
+impl canvas::Program<EchoUiMessage> for SlidingPillSwitchCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        // Inset by 2.0px on all 4 sides so the full rounded stroke is 100% visible even under fractional DPI scaling
+        let inset = 2.0_f32;
+        let x = self.indicator_pos.mul_add(self.seg_w + self.gap, inset);
+        let w = inset.mul_add(-2.0, self.seg_w).max(2.0);
+        let h = inset.mul_add(-2.0, self.seg_h).max(2.0);
+        let radius = h * 0.5;
+        let pill = rounded_rect_path(
+            Rectangle {
+                x,
+                y: inset,
+                width: w,
+                height: h,
+            },
+            radius,
+        );
+        let fill = composite_over(TOP_NAV_SURFACE, self.accent, 0.24);
+        let border = composite_over(fill, self.accent, 0.48);
+        frame.fill(&pill, fill);
+        frame.stroke(&pill, Stroke::default().with_width(1.1).with_color(border));
+        vec![frame.into_geometry()]
+    }
+}
+
+struct VoiceParticipantTileCanvas {
+    base_color: Color,
+    fallback_circle_color: Color,
+    avatar_handle: Option<iced::widget::image::Handle>,
+    initials: String,
+    display_name: String,
+    speaking_t: f32,
+    echo_phase: f32,
+    is_muted: bool,
+    is_deafened: bool,
+    compact_density: bool,
+}
+
+impl canvas::Program<EchoUiMessage> for VoiceParticipantTileCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let radius = 20.0_f32.min(bounds.width * 0.16).min(bounds.height * 0.16);
+        let tile_rect = Rectangle {
+            x: 0.5,
+            y: 0.5,
+            width: (bounds.width - 1.0).max(2.0),
+            height: (bounds.height - 1.0).max(2.0),
+        };
+        let tile_path = rounded_rect_path(tile_rect, radius);
+
+        // Smooth transition from user's dominant photo color -> Echo's signature bluish speaking surface
+        let bg = lerp_color(self.base_color, CALL_SPEAKING_TILE_BLUE, self.speaking_t);
+        frame.fill(&tile_path, bg);
+
+        let idle_border = composite_over(bg, Color::WHITE, 0.10);
+        let speak_border = composite_over(CALL_SPEAKING_TILE_BLUE, AURA_INDIGO, 0.55);
+        let border_col = lerp_color(idle_border, speak_border, self.speaking_t);
+        frame.stroke(
+            &tile_path,
+            Stroke::default()
+                .with_width(1.0 + 0.6 * self.speaking_t)
+                .with_color(border_col),
+        );
+
+        // Responsive circular avatar centered gracefully slightly above vertical midpoint
+        let min_dim = bounds.width.min(bounds.height);
+        let avatar_r = if self.compact_density {
+            (min_dim * 0.21).clamp(24.0, 44.0)
+        } else {
+            (min_dim * 0.20).clamp(30.0, 62.0)
+        };
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5 - 12.0;
+        let center = Point::new(cx, cy);
+
+        // Ultra-subtle expanding "echo" wave ring (~2mm..~8px beyond photo edge, nearly invisible!)
+        if self.speaking_t > 0.03 {
+            let wave_r = avatar_r + 2.0 + self.echo_phase * 7.5;
+            let wave_alpha =
+                (1.0 - self.echo_phase).powf(1.65) * 0.24 * self.speaking_t;
+            if wave_alpha > 0.005 {
+                let echo_ring = Path::circle(center, wave_r);
+                frame.stroke(
+                    &echo_ring,
+                    Stroke::default()
+                        .with_width(1.25)
+                        .with_color(Color::from_rgba(0.56, 0.62, 1.0, wave_alpha)),
+                );
+            }
+            // Delicate resting halo hugging the avatar rim while speaking
+            let rim = Path::circle(center, avatar_r + 2.0);
+            frame.stroke(
+                &rim,
+                Stroke::default()
+                    .with_width(1.2)
+                    .with_color(Color::from_rgba(0.506, 0.549, 0.973, 0.32 * self.speaking_t)),
+            );
         }
+
+        // Draw circular profile photo or crisp initials circle
+        if let Some(ref handle) = self.avatar_handle {
+            let img_rect = Rectangle {
+                x: cx - avatar_r,
+                y: cy - avatar_r,
+                width: avatar_r * 2.0,
+                height: avatar_r * 2.0,
+            };
+            frame.draw_image(img_rect, handle);
+        } else {
+            let avatar_circle = Path::circle(center, avatar_r);
+            frame.fill(&avatar_circle, self.fallback_circle_color);
+            let font_sz = (avatar_r * 0.62).clamp(13.0, 28.0);
+            frame.fill_text(CanvasText {
+                content: self.initials.clone(),
+                position: center,
+                color: Color::WHITE,
+                size: font_sz.into(),
+                horizontal_alignment: iced::alignment::Horizontal::Center,
+                vertical_alignment: iced::alignment::Vertical::Center,
+                ..CanvasText::default()
+            });
+        }
+
+        // Subtle avatar rim stroke
+        let rim_circle = Path::circle(center, avatar_r);
+        frame.stroke(
+            &rim_circle,
+            Stroke::default()
+                .with_width(1.0)
+                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
+        );
+
+        // User name centered cleanly right below the circular profile photo
+        let name_size = if self.compact_density { 12.0 } else { 14.0 };
+        let name_color = if self.is_deafened || self.is_muted {
+            Color::from_rgba(0.92, 0.92, 0.96, 0.78)
+        } else {
+            Color::WHITE
+        };
+        frame.fill_text(CanvasText {
+            content: self.display_name.clone(),
+            position: Point::new(cx, cy + avatar_r + 18.0),
+            color: name_color,
+            size: name_size.into(),
+            horizontal_alignment: iced::alignment::Horizontal::Center,
+            vertical_alignment: iced::alignment::Vertical::Center,
+            ..CanvasText::default()
+        });
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Zero-CPU-copy GPU video tile with crisp rounded-corner masking and speaking border glow.
+struct RoundedVideoTileCanvas<'a> {
+    frame: &'a LiveVideoFrame,
+    cover_fit: bool,
+    speaking_t: f32,
+    corner_radius: f32,
+}
+
+impl canvas::Program<EchoUiMessage> for RoundedVideoTileCanvas<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let r = self
+            .corner_radius
+            .min(bounds.width * 0.2)
+            .min(bounds.height * 0.2);
+
+        // Dark matte backdrop for screen shares with letterboxing
+        let bg_path = rounded_rect_path(
+            Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: bounds.width,
+                height: bounds.height,
+            },
+            r,
+        );
+        frame.fill(&bg_path, Color::from_rgb(0.055, 0.058, 0.082));
+
+        #[allow(clippy::cast_precision_loss)]
+        let nat_w = self.frame.width.max(1) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let nat_h = self.frame.height.max(1) as f32;
+
+        let scale = if self.cover_fit {
+            (bounds.width / nat_w).max(bounds.height / nat_h)
+        } else {
+            (bounds.width / nat_w).min(bounds.height / nat_h)
+        };
+        let draw_w = nat_w * scale;
+        let draw_h = nat_h * scale;
+        let img_rect = Rectangle {
+            x: (bounds.width - draw_w) * 0.5,
+            y: (bounds.height - draw_h) * 0.5,
+            width: draw_w,
+            height: draw_h,
+        };
+        frame.draw_image(img_rect, &self.frame.handle);
+
+        // Carve crisp anti-aliased rounded corners on GPU by filling the 4 tiny outer spandrels with ISLAND_SURFACE
+        fill_rounded_corner_spandrels(&mut frame, bounds.width, bounds.height, r, ISLAND_SURFACE);
+
+        let idle_border = Color::from_rgba(1.0, 1.0, 1.0, 0.14);
+        let speak_border = composite_over(CALL_SPEAKING_TILE_BLUE, AURA_INDIGO, 0.72);
+        let border_col = lerp_color(idle_border, speak_border, self.speaking_t);
+        let border_path = rounded_rect_path(
+            Rectangle {
+                x: 0.75,
+                y: 0.75,
+                width: (bounds.width - 1.5).max(2.0),
+                height: (bounds.height - 1.5).max(2.0),
+            },
+            r,
+        );
+        frame.stroke(
+            &border_path,
+            Stroke::default()
+                .with_width(1.2 + 1.0 * self.speaking_t)
+                .with_color(border_col),
+        );
+
+        vec![frame.into_geometry()]
     }
 }
 
@@ -1077,7 +2092,7 @@ struct AcousticRadarProgram<'a> {
 }
 
 impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
-    type State = bool; // true while dragging own POV node
+    type State = bool;
 
     fn update(
         &self,
@@ -1097,10 +2112,14 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if *is_dragging => {
-                if let Some(pos) = cursor.position_in(bounds) {
+                if let Some(abs_pos) = cursor.position() {
+                    let local_pos = Point::new(
+                        (abs_pos.x - bounds.x).clamp(0.0, bounds.width),
+                        (abs_pos.y - bounds.y).clamp(0.0, bounds.height),
+                    );
                     return (
                         canvas::event::Status::Captured,
-                        Some(screen_to_world_msg(pos, bounds)),
+                        Some(screen_to_world_msg(local_pos, bounds)),
                     );
                 }
             }
@@ -1122,8 +2141,11 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
+        // Independent horizontal & vertical scales so [-7.5, +7.5] reaches ALL 4 edges cleanly (zero dead side margins!)
+        let pad = 14.0_f32;
+        let scale_x = (bounds.width * 0.5 - pad).max(1.0) / 7.5;
+        let scale_z = (bounds.height * 0.5 - pad).max(1.0) / 7.5;
         let max_r = bounds.width.min(bounds.height) * 0.42;
-        let scale = max_r / 6.0;
 
         let local_world = self
             .avatars
@@ -1132,11 +2154,10 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
             .map_or(echo_domain::spatial::Position3D::ORIGIN, |a| a.position);
 
         let local_pt = Point::new(
-            local_world.x.mul_add(scale, center.x),
-            local_world.z.mul_add(scale, center.y),
+            local_world.x.mul_add(scale_x, center.x),
+            local_world.z.mul_add(scale_z, center.y),
         );
 
-        // Draw POV distance rings centered directly on YOUR OWN position (local_pt)!
         for ring in 1..=3 {
             #[allow(clippy::cast_precision_loss)]
             let r = max_r * (ring as f32 / 3.0);
@@ -1149,8 +2170,7 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
             );
         }
 
-        // Draw directional POV ring + Left (L) and Right (R) ear indicators around your own node
-        let pov_ring = Path::circle(local_pt, 28.0);
+        let pov_ring = Path::circle(local_pt, 26.0);
         frame.stroke(
             &pov_ring,
             Stroke::default()
@@ -1159,14 +2179,14 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
         );
         frame.fill_text(CanvasText {
             content: "L".to_owned(),
-            position: Point::new(local_pt.x - 36.0, local_pt.y - 6.0),
+            position: Point::new(local_pt.x - 35.0, local_pt.y - 6.0),
             color: ACCENT_RESONANCE_CYAN,
             size: 11.0.into(),
             ..CanvasText::default()
         });
         frame.fill_text(CanvasText {
             content: "R".to_owned(),
-            position: Point::new(local_pt.x + 29.0, local_pt.y - 6.0),
+            position: Point::new(local_pt.x + 28.0, local_pt.y - 6.0),
             color: ACCENT_RESONANCE_CYAN,
             size: 11.0.into(),
             ..CanvasText::default()
@@ -1174,8 +2194,8 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
 
         for avatar in self.avatars {
             let pt = Point::new(
-                avatar.position.x.mul_add(scale, center.x),
-                avatar.position.z.mul_add(scale, center.y),
+                avatar.position.x.mul_add(scale_x, center.x),
+                avatar.position.z.mul_add(scale_z, center.y),
             );
             let is_local = avatar.user_id == self.local_user_id;
             if !is_local {
@@ -1192,22 +2212,23 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
                 let dist = dx.hypot(dz);
                 frame.fill_text(CanvasText {
                     content: format!("{} ({dist:.1}m)", avatar.nombre),
-                    position: Point::new(pt.x - 34.0, pt.y + 16.0),
+                    position: Point::new(pt.x - 32.0, pt.y + 15.0),
                     color: TEXT_PRIMARY,
                     size: 11.0.into(),
                     ..CanvasText::default()
                 });
             } else {
                 frame.fill_text(CanvasText {
-                    content: "TÚ (Centro POV)".to_owned(),
-                    position: Point::new(pt.x - 38.0, pt.y - 42.0),
+                    content: "TÚ".to_owned(),
+                    position: Point::new(pt.x, pt.y - 36.0),
                     color: INDIGO_400,
                     size: 11.0.into(),
+                    horizontal_alignment: iced::alignment::Horizontal::Center,
                     ..CanvasText::default()
                 });
             }
 
-            let wave = Path::circle(pt, if is_local { 20.0 } else { 15.0 });
+            let wave = Path::circle(pt, if is_local { 19.0 } else { 14.0 });
             frame.fill(
                 &wave,
                 if is_local {
@@ -1217,7 +2238,7 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
                 },
             );
 
-            let dot = Path::circle(pt, if is_local { 10.0 } else { 8.0 });
+            let dot = Path::circle(pt, if is_local { 9.0 } else { 7.5 });
             frame.fill(
                 &dot,
                 if is_local {
@@ -1232,14 +2253,172 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
     }
 }
 
+// =============================================================================
+// GEOMETRY & FORMATTING HELPERS
+// =============================================================================
+
+fn rounded_rect_path(rect: Rectangle, radius: f32) -> Path {
+    let r = radius
+        .max(0.0)
+        .min(rect.width * 0.499)
+        .min(rect.height * 0.499);
+    let x0 = rect.x;
+    let y0 = rect.y;
+    let x1 = rect.x + rect.width;
+    let y1 = rect.y + rect.height;
+    let k = 0.552_284_8 * r;
+
+    Path::new(|b| {
+        b.move_to(Point::new(x0 + r, y0));
+        b.line_to(Point::new(x1 - r, y0));
+        b.bezier_curve_to(
+            Point::new(x1 - r + k, y0),
+            Point::new(x1, y0 + r - k),
+            Point::new(x1, y0 + r),
+        );
+        b.line_to(Point::new(x1, y1 - r));
+        b.bezier_curve_to(
+            Point::new(x1, y1 - r + k),
+            Point::new(x1 - r + k, y1),
+            Point::new(x1 - r, y1),
+        );
+        b.line_to(Point::new(x0 + r, y1));
+        b.bezier_curve_to(
+            Point::new(x0 + r - k, y1),
+            Point::new(x0, y1 - r + k),
+            Point::new(x0, y1 - r),
+        );
+        b.line_to(Point::new(x0, y0 + r));
+        b.bezier_curve_to(
+            Point::new(x0, y0 + r - k),
+            Point::new(x0 + r - k, y0),
+            Point::new(x0 + r, y0),
+        );
+        b.close();
+    })
+}
+
+fn fill_rounded_corner_spandrels(frame: &mut Frame, w: f32, h: f32, radius: f32, bg: Color) {
+    let r = radius.max(1.0).min(w * 0.45).min(h * 0.45);
+    let k = 0.552_284_8 * r;
+
+    // Top-left spandrel
+    let tl = Path::new(|b| {
+        b.move_to(Point::new(0.0, 0.0));
+        b.line_to(Point::new(r, 0.0));
+        b.bezier_curve_to(
+            Point::new(r - k, 0.0),
+            Point::new(0.0, r - k),
+            Point::new(0.0, r),
+        );
+        b.close();
+    });
+    frame.fill(&tl, bg);
+
+    // Top-right spandrel
+    let tr = Path::new(|b| {
+        b.move_to(Point::new(w, 0.0));
+        b.line_to(Point::new(w, r));
+        b.bezier_curve_to(
+            Point::new(w, r - k),
+            Point::new(w - r + k, 0.0),
+            Point::new(w - r, 0.0),
+        );
+        b.close();
+    });
+    frame.fill(&tr, bg);
+
+    // Bottom-right spandrel
+    let br = Path::new(|b| {
+        b.move_to(Point::new(w, h));
+        b.line_to(Point::new(w - r, h));
+        b.bezier_curve_to(
+            Point::new(w - r + k, h),
+            Point::new(w, h - r + k),
+            Point::new(w, h - r),
+        );
+        b.close();
+    });
+    frame.fill(&br, bg);
+
+    // Bottom-left spandrel
+    let bl = Path::new(|b| {
+        b.move_to(Point::new(0.0, h));
+        b.line_to(Point::new(0.0, h - r));
+        b.bezier_curve_to(
+            Point::new(0.0, h - r + k),
+            Point::new(r - k, h),
+            Point::new(r, h),
+        );
+        b.close();
+    });
+    frame.fill(&bl, bg);
+}
+
 fn screen_to_world_msg(pos: Point, bounds: Rectangle) -> EchoUiMessage {
-    let center_x = bounds.width * 0.5;
-    let center_y = bounds.height * 0.5;
-    let scale = (bounds.width.min(bounds.height) * 0.42) / 6.0;
-    let world_x = ((pos.x - center_x) / scale).clamp(-7.5, 7.5);
-    let world_z = ((pos.y - center_y) / scale).clamp(-7.5, 7.5);
+    let pad = 14.0_f32;
+    let cx = bounds.width * 0.5;
+    let cy = bounds.height * 0.5;
+    let half_w = (cx - pad).max(1.0);
+    let half_h = (cy - pad).max(1.0);
+    let world_x = (((pos.x - cx) / half_w) * 7.5).clamp(-7.5, 7.5);
+    let world_z = (((pos.y - cy) / half_h) * 7.5).clamp(-7.5, 7.5);
     EchoUiMessage::MoveSpatialAvatarTo {
         x: world_x,
         z: world_z,
     }
+}
+
+fn call_quick_action_button_style_badge() -> impl Fn(&Theme) -> container::Style {
+    |_theme: &Theme| container::Style {
+        background: Some(iced::Background::Color(composite_over(
+            ISLAND_SURFACE,
+            ACCENT_CRIMSON,
+            0.16,
+        ))),
+        border: iced::Border {
+            color: composite_over(ISLAND_SURFACE, ACCENT_CRIMSON, 0.42),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+fn format_khz(sr: u32) -> String {
+    if sr % 1000 == 0 {
+        format!("{} kHz", sr / 1000)
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let khz = sr as f32 / 1000.0;
+        format!("{khz:.1} kHz")
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn parse_hex_accent(hex: &str) -> Color {
+    let trimmed = hex.trim().trim_start_matches('#');
+    if trimmed.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&trimmed[0..2], 16),
+            u8::from_str_radix(&trimmed[2..4], 16),
+            u8::from_str_radix(&trimmed[4..6], 16),
+        ) {
+            return Color::from_rgb(
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+            );
+        }
+    }
+    AURA_INDIGO
 }
