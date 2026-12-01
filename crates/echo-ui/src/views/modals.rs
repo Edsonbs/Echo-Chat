@@ -16,7 +16,7 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
 use crate::state::{
-    format_file_size, ActiveModal, EchoUiState, ModalSourceKind, TIMEOUT_LEVELS,
+    format_file_size, ActiveModal, CallSessionPhase, EchoUiState, ModalSourceKind, TIMEOUT_LEVELS,
 };
 use crate::theme::{
     active_resonance_badge_style, avatar_circle_style, composite_over, danger_pill_button_style,
@@ -308,6 +308,10 @@ fn render_morph_origin_pill(
             let conv_title = conv_opt.map_or("Sala de Llamada", |c| c.titulo.as_str());
             let conv_photo = conv_opt.and_then(|c| c.url_foto.as_deref());
             let duration_label = state.call_duration_label();
+            let is_call_live = matches!(
+                state.call_phase,
+                CallSessionPhase::Active { .. } | CallSessionPhase::OutgoingRinging { .. }
+            );
             let initials: String = conv_title
                 .split_whitespace()
                 .filter(|w| w.chars().any(char::is_alphanumeric))
@@ -340,10 +344,26 @@ fn render_morph_origin_pill(
                             .size(13)
                             .color(TEXT_PRIMARY)
                             .wrapping(text::Wrapping::None),
-                        text(duration_label)
-                            .size(10)
-                            .color(ACCENT_EMERALD_SYNC)
-                            .wrapping(text::Wrapping::None),
+                        row![
+                            Icon::Clock.view(
+                                10.0,
+                                if is_call_live {
+                                    ACCENT_EMERALD_SYNC
+                                } else {
+                                    TEXT_ZINC_500
+                                },
+                            ),
+                            Space::with_width(4),
+                            text(duration_label)
+                                .size(10)
+                                .color(if is_call_live {
+                                    ACCENT_EMERALD_SYNC
+                                } else {
+                                    TEXT_MUTED
+                                })
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .align_y(Alignment::Center),
                     ]
                     .spacing(1),
                 ]

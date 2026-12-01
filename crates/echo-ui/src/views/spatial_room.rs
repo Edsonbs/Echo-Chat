@@ -1725,6 +1725,8 @@ fn render_active_call_dropdown_overlay(
         _ => 270.0,
     };
 
+    let max_popover_h = (state.window_height - 160.0).clamp(260.0, 480.0);
+
     let popover_card = mouse_area(
         container(
             column![
@@ -1740,13 +1742,20 @@ fn render_active_call_dropdown_overlay(
                 horizontal_rule(1).style(subtle_rule_style),
                 scrollable(content_col)
                     .height(Length::Shrink)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(5)
+                            .margin(1)
+                            .scroller_width(4)
+                            .spacing(6),
+                    ))
                     .style(dark_scrollable_style),
             ]
             .spacing(8),
         )
         .padding([12, 14])
         .width(Length::Fixed(popover_w))
-        .max_height(340.0)
+        .max_height(max_popover_h)
         .clip(true)
         .style(call_dropdown_popover_style(t)),
     )

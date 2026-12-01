@@ -316,12 +316,17 @@ fn render_module2_monthly_calendar_and_busy_form(
     let sliding_grid = container(SlideTransition::new(
         grid_col,
         state.calendar_slide_snapshot.clone(),
-        state.calendar_slide_dir,
-        SlideAxis::Horizontal,
         state.calendar_slide_spring.value(),
+        SlideAxis::Horizontal,
+        state.calendar_slide_dir,
     ))
     .id(state.calendar_grid_container_id.clone())
     .width(Length::Fill)
+    .height(if stacked {
+        Length::Fixed(310.0)
+    } else {
+        Length::Fill
+    })
     .clip(true);
 
     // Specific Busy Date / Range Form
