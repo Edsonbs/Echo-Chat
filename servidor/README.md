@@ -58,9 +58,12 @@ docker compose up -d --build
 
 ### 3. Verificar salud del servidor y PostgreSQL
 
+`echo-server` no publica ningún puerto en el host (evitando conflictos con otros servicios como qBittorrent en el puerto `8080`) y se conecta directamente a la red Docker de tu túnel (`ECHO_TUNNEL_NETWORK=servidor_web_default`).
+
 ```bash
 docker compose ps
-curl http://127.0.0.1:8080/health
+docker compose logs --tail=30 echo-server
+curl https://echo.codeddy.xyz/health
 ```
 
 Respuesta esperada:
@@ -73,24 +76,11 @@ Respuesta esperada:
 
 ## Conexión a tu Cloudflare Tunnel compartido
 
-`echo-server` publica `127.0.0.1:8080` en el host y **nunca** expone PostgreSQL fuera de su red interna privada `echo_internal`.
+`echo-server` se une automáticamente a la red externa indicada en `ECHO_TUNNEL_NETWORK` (por defecto `servidor_web_default`, donde corre `cloudflare_tunnel`), mientras que `echo-postgres` permanece 100% aislado dentro de `echo_internal` sin ningún puerto expuesto al host ni a otras redes.
 
-- **Si tu contenedor global `cloudflared` corre en `network_mode: host`**: apunta el *Public Hostname* en Cloudflare a `http://127.0.0.1:8080` (funciona sin cambios adicionales).
-- **Si tu contenedor global `cloudflared` corre en una red Docker compartida** (por ejemplo `cloudflare_net`) y apunta a `http://echo-server:8080`, crea un archivo `servidor/docker-compose.override.yml` (que no toca el repositorio Git):
-
-```yaml
-services:
-  echo-server:
-    networks:
-      - echo_internal
-      - NOMBRE_DE_LA_RED_DE_TU_TUNEL
-
-networks:
-  NOMBRE_DE_LA_RED_DE_TU_TUNEL:
-    external: true
-```
-
-Y aplica con `docker compose up -d`. Así `echo-server` se conecta automáticamente a tu túnel tras cada reinicio mientras `echo-postgres` permanece 100% aislado.
+En Cloudflare Zero Trust, tu *Public Hostname* simplemente debe apuntar a:
+- **Type**: `HTTP`
+- **URL**: `echo-server:8080`
 
 ---
 

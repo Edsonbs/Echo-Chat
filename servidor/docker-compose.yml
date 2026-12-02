@@ -41,7 +41,7 @@ services:
     volumes:
       - echo_pg_data:/var/lib/postgresql/data
     networks:
-      # Red estrictamente privada: PostgreSQL jamás queda expuesto al host ni a Internet
+      # Red estrictamente privada: PostgreSQL jamás queda expuesto al host ni al túnel
       - echo_internal
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-echo} -d ${POSTGRES_DB:-echo_chat}"]
@@ -57,6 +57,8 @@ services:
 
   # ============================================================================
   # 2. ECHO SERVER (Rust + Axum + SQLx PgPool + Argon2id asíncrono + WebSockets)
+  #    0 puertos publicados en el host (evita conflictos p. ej. con qBittorrent:8080)
+  #    Accesible internamente por tu contenedor cloudflare_tunnel vía http://echo-server:8080
   # ============================================================================
   echo-server:
     build: .
@@ -65,11 +67,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    # Solo accesible en localhost del servidor (0 puertos expuestos a Internet ni a la LAN).
-    # Tu contenedor general de Cloudflare Tunnel se conecta a http://127.0.0.1:8080
-    # (si corre en red host) o a http://echo-server:8080 (si comparte red Docker).
-    ports:
-      - "127.0.0.1:8080:8080"
     volumes:
       # Volumen gestionado por Docker para avatares y adjuntos deduplicados (SHA-256)
       - echo_media_data:/data
@@ -88,9 +85,7 @@ services:
       - ECHO_SMTP_DEV_CONSOLE=${ECHO_SMTP_DEV_CONSOLE:-0}
     networks:
       - echo_internal
-      # Si tu contenedor global de cloudflared usa una red Docker compartida y apunta a
-      # http://echo-server:8080, descomenta la red externa en docker-compose.override.yml
-      # (o aquí mismo sustituyendo el nombre real de la red de tu túnel).
+      - cloudflare_net
     mem_limit: 512m
     cpus: 1.5
     # Endurecimiento máximo del contenedor (anti-escalada de privilegios)
@@ -109,3 +104,7 @@ volumes:
 networks:
   echo_internal:
     driver: bridge
+  cloudflare_net:
+    # Red Docker existente donde corre tu contenedor global cloudflare_tunnel
+    name: ${ECHO_TUNNEL_NETWORK:-servidor_web_default}
+    external: true
