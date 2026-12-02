@@ -13,11 +13,18 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
     && cargo build --release \
-    && rm -rf src target/release/echo-server target/release/deps/echo_server*
+    && rm -rf src \
+       target/release/echo-server \
+       target/release/deps/echo_server* \
+       target/release/deps/echo-server* \
+       target/release/.fingerprint/echo-server* \
+       target/release/.fingerprint/echo_server*
 
-# 2) Copiamos el código real y compilamos el binario final (LTO + strip definidos en Cargo.toml)
+# 2) Copiamos el código real, forzamos recompilación (mtime + sin fingerprint dummy) y verificamos el binario real (>2 MB)
 COPY src ./src
-RUN cargo build --release
+RUN touch src/main.rs \
+    && cargo build --release \
+    && test "$(stat -c%s target/release/echo-server)" -gt 2000000
 
 # --- Etapa 2: Imagen final mínima y endurecida (~30 MB, 100% Rust puro sin libpq ni OpenSSL) ---
 FROM debian:bookworm-slim

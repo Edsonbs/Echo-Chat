@@ -106,7 +106,7 @@ async fn main() {
         .and_then(|()| std::fs::create_dir_all(&uploads_dir))
     {
         tracing::error!(error = %err, "No se pudieron crear las carpetas de datos");
-        return;
+        std::process::exit(1);
     }
 
     let database_url = std::env::var("ECHO_DATABASE_URL")
@@ -132,7 +132,7 @@ async fn main() {
             Err(err) => {
                 if attempt == 20 {
                     tracing::error!(error = %err, "Error fatal conectando a PostgreSQL tras 20 intentos");
-                    return;
+                    std::process::exit(1);
                 }
                 warn!(
                     attempt,
@@ -174,7 +174,7 @@ async fn main() {
         Ok(l) => l,
         Err(err) => {
             tracing::error!(error = %err, addr = %bind_addr, "No se pudo abrir el socket local");
-            return;
+            std::process::exit(1);
         }
     };
 
