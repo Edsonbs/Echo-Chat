@@ -4,7 +4,7 @@
 
 # e c h o - m e d i a
 
-*Audio en llamadas, notas de voz, cámara y compartición de pantalla.*
+*Audio en llamadas 2D/3D, tonos personalizados, notas de voz, cámara y compartición de pantalla.*
 
 <br/>
 
@@ -16,9 +16,9 @@
 
 ---
 
-Agrupa la captura y reproducción multimedia del cliente.
+Agrupa la captura, codificación y reproducción multimedia del cliente.
 
 ## Qué contiene
 
-- **Motor de audio** (`audio.rs`): captura de micrófono, tonos de llamada, mezcla estándar y espacial 3D, silenciado, ensordecido, grabación de notas de voz y reproducción con control de velocidad y salto en la línea de tiempo.
-- **Captura de vídeo** (`capture.rs`): detección de dispositivos, selección de cámara web y compartición de pantalla.
+- **Motor de audio y tonos** (`audio.rs`, `spatial_codec.rs`, `assets/`): captura de micrófono de alta fidelidad (48 kHz / 24-bit), mezcla 2D y espacial 3D, tono de llamada embebido en bucle (`call_ringtone.wav`), sonido de notificación sensible al foco (`notification.wav`), silenciado/ensordecido y notas de voz con cambio de velocidad sin microcortes (NCC-WSOLA).
+- **Captura de vídeo y pantalla** (`capture.rs`): detección de monitores y cámaras web, captura de pantalla de alto rendimiento y perfiles de calidad configurables (resolución, FPS y bitrate).

@@ -27,8 +27,8 @@ El cliente de **Echo Chat** está dividido en módulos pequeños con responsabil
 | [`echo-application`](./echo-application/README.md) | Coordinación de casos de uso entre el dominio y los adaptadores. |
 | [`echo-storage`](./echo-storage/README.md) | Persistencia local en SQLite y modelos de datos del cliente. |
 | [`echo-net`](./echo-net/README.md) | Comunicación con el servidor, tiempo real y conexiones directas en llamadas. |
-| [`echo-media`](./echo-media/README.md) | Audio de llamadas, notas de voz, cámara y captura de pantalla. |
-| [`echo-hwcodec`](./echo-hwcodec/README.md) | Integración nativa de plataforma para vídeo y soporte de escritura/emojis. |
+| [`echo-media`](./echo-media/README.md) | Audio de llamadas (2D/3D), tonos personalizados, notas de voz, cámara y pantalla. |
+| [`echo-hwcodec`](./echo-hwcodec/README.md) | Integración nativa de Windows: vídeo GPU, notificaciones, tasa de refresco (Hz) y emojis. |
 | [`echo-unfurl`](./echo-unfurl/README.md) | Tarjetas de vista previa para enlaces compartidos en el chat. |
 
 ---

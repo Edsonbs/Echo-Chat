@@ -4,7 +4,7 @@
 
 # E C H O &nbsp; C H A T
 
-*Un espacio tranquilo, cuidado y privado para conversar, hablar en llamada y organizar planes con los tuyos.*
+*Un espacio tranquilo, fluido y privado para conversar, hablar en llamada, compartir pantalla y organizar planes con los tuyos.*
 
 <br/>
 
@@ -16,36 +16,38 @@
 
 ---
 
-**Echo Chat** es una aplicación de escritorio pensada para el día a día con amigos y grupos pequeños. Reúne mensajería, notas de voz, llamadas, videollamadas, compartición de pantalla y un calendario de disponibilidad compartida dentro de una interfaz oscura, limpia y con transiciones suaves.
+**Echo Chat** es una aplicación de escritorio nativa escrita en Rust, pensada para el día a día con amigos y grupos. Reúne mensajería en tiempo real, notas de voz, llamadas con audio espacial 3D, compartición de pantalla acelerada por GPU y un calendario de disponibilidad compartida dentro de una interfaz oscura (*Echo Glass*) que se adapta automáticamente a los hercios nativos de tu monitor.
 
-Todo está diseñado para que abrir una conversación, saltar a una llamada o cuadrar una quedada resulte natural y sin distracciones.
+Todo está diseñado para que abrir la aplicación, cambiar de conversación, saltar a una llamada o cuadrar una quedada sea instantáneo y natural.
 
 ---
 
 ## Características
 
-### Mensajería y grupos
-- **Chats privados y grupos** con gestión de roles (*Propietario*, *Admin* y *Miembro*), información editable e historial organizado por días.
+### Mensajería, emojis y grupos
+- **Chats privados y grupos** con jerarquía de roles (*Propietario*, *Admin* y *Miembro*), timeouts temporales, menú contextual animado con clic derecho sobre cada chat e historial organizado por días.
+- **Catálogo completo de emojis integrado** con búsqueda y categorías (además del soporte nativo para `Win` + `.`).
 - **Respuestas con contexto**: al pulsar sobre un mensaje citado te lleva directamente al mensaje original y lo resalta brevemente.
-- **Menciones y etiquetas**: autocompletado con `@usuario` y filtrado rápido por `#etiquetas` dentro de cada conversación.
-- **Notas de voz completas**: grabación directa desde la barra de escritura con forma de onda en vivo, selector de velocidad (`×1` hasta `×2,5`) y barra interactiva para adelantar o retroceder al punto exacto.
-- **Imágenes, GIFs y archivos**: pega capturas desde el portapapeles, envía archivos adjuntos, visualiza GIFs en bucle y abre imágenes a pantalla completa con zoom y desplazamiento suave.
-- **Detalles pensados para escritorio**: selección automática de la barra de escritura al abrir un chat, soporte para el selector de emojis de Windows (`Win` + `.`) y desplazamiento tipo navegador al pulsar la rueda del ratón.
+- **Menciones y etiquetas**: autocompletado con `@usuario`, filtrado rápido por `#etiquetas` y búsqueda de texto completo en español.
+- **Notas de voz de alta fidelidad**: grabación directa desde la barra de escritura con forma de onda en vivo, selector de velocidad sin microcortes (`×1` hasta `×2,5`) y barra interactiva para saltar al segundo exacto.
+- **Imágenes, GIFs y archivos**: pega capturas con `Ctrl+V`, envía adjuntos deduplicados por SHA-256 (máx. 15 MB), visualiza GIFs en bucle y abre imágenes en visor a pantalla completa con zoom y desplazamiento suave.
+- **Notificaciones inteligentes**: sonido de notificación personalizado únicamente cuando llega un mensaje en un chat distinto al que estás mirando, y tono de llamada en bucle para llamadas entrantes.
 
-### Llamadas y compartición de pantalla
-- **Voz y vídeo** con control individual del volumen de cada participante, selección de micrófono y cámara, y opción para silenciarse o ensordecerse.
-- **Dos formas de escuchar**: modo clásico estándar o **sala espacial 3D**, donde puedes moverte y situar a tus amigos a tu alrededor.
-- **Compartir pantalla** con vista previa ampliable a pantalla completa.
-- **Controles siempre a mano**: mientras estás en una llamada, una píldora dedicada en la barra superior te permite volver a la sala, silenciarte, ensordecerte o colgar desde cualquier pestaña.
+### Llamadas y compartición de pantalla (100% P2P)
+- **Voz de alta fidelidad (48 kHz / 24-bit) y vídeo** con control individual de volumen por participante, selección de micrófono/salida/cámara y controles rápidos de silenciar o ensordecer.
+- **Dos modos de escucha**: modo clásico **2D** o **sala espacial 3D**, donde puedes moverte y situar a tus amigos a tu alrededor.
+- **Compartir pantalla acelerada por GPU** (AV1, H.265/HEVC y H.264) con visor a pantalla completa negro sin bordes y zoom bloqueado desde el 100%, viajando **directamente P2P cifrado** sin pasar por el servidor.
+- **Píldora de llamada animada**: al entrar en llamada aparece una píldora flotante en la barra superior con acceso directo a la sala, duración en vivo y controles rápidos desde cualquier pestaña.
 
-### Vínculos y calendario compartido
-- **Directorio de amigos** por identificador público (`@usuario`), con gestión de solicitudes entrantes y enviadas.
-- **Tu calendario personal**: define tus horarios semanales habituales y marca días u horas ocupadas.
-- **Disponibilidad en común**: desde el perfil de cualquier amigo o grupo puedes consultar los días y franjas horarias en los que todos estáis libres, sin exponer detalles innecesarios.
+### Rendimiento, privacidad y calendario compartido
+- **Fluidez nativa en cualquier monitor**: las animaciones y físicas de resortes se adaptan automáticamente a la tasa de refresco real de tu pantalla (60 Hz, 144 Hz, 240 Hz, 360 Hz, 500 Hz+).
+- **Arranque instantáneo**: apertura directa a tus chats sin parpadeo de la pantalla de inicio de sesión cuando ya estás autenticado, con icono nativo en Windows.
+- **Cuentas seguras y backend escalable**: verificación **2FA por correo**, contraseñas Argon2id no bloqueantes, 1 cuenta por correo con unicidad estricta insensible a mayúsculas y servidor sobre **PostgreSQL 16** autoalojable con **0 puertos abiertos** (Cloudflare Tunnel) y borrado físico real de archivos eliminados.
+- **Vínculos y calendario compartido**: directorio de amigos por `@usuario`, horarios personales, días ocupados y cálculo automático de huecos libres en común con amigos o grupos.
 
 ### Actualizaciones sin esfuerzo
 - Cuando se publica una nueva versión en GitHub, Echo te avisa dentro de la propia aplicación.
-- Con un clic descarga la nueva versión, comprueba su integridad, sustituye el ejecutable de forma segura y reinicia la aplicación automáticamente manteniendo tu sesión y tus ajustes.
+- Con un clic descarga la nueva versión, verifica su huella `SHA-256`, sustituye el ejecutable de forma segura y reinicia la aplicación automáticamente manteniendo tu sesión y tus ajustes.
 
 ---
 
@@ -54,7 +56,7 @@ Todo está diseñado para que abrir una conversación, saltar a una llamada o cu
 ### Descargar la aplicación (Windows)
 1. Accede a la sección **[Releases](../../releases/latest)** de este repositorio.
 2. Descarga `echo-chat.exe` y ejecútalo en la carpeta que prefieras.
-3. Crea tu cuenta o inicia sesión. A partir de ahí, las nuevas versiones se actualizarán directamente desde la aplicación.
+3. Crea tu cuenta con verificación por correo o inicia sesión. A partir de ahí, las nuevas versiones se actualizarán directamente desde la aplicación.
 
 ### Compilar desde el código fuente
 Si prefieres compilar el cliente tú mismo, solo necesitas tener instalado [Rust](https://www.rust-lang.org/):
@@ -73,8 +75,8 @@ El ejecutable compilado se genera en `target/release/echo-chat.exe`.
 
 | Carpeta | Contenido |
 | :--- | :--- |
-| [`crates/`](./crates/README.md) | Aplicación de escritorio y módulos internos del cliente. |
-| [`servidor/`](./servidor/README.md) | Servidor autoalojable listo para desplegar con Docker o en Linux. |
+| [`crates/`](./crates/README.md) | Aplicación de escritorio en Rust y módulos internos del cliente. |
+| [`servidor/`](./servidor/README.md) | Backend autoalojable de alta concurrencia en Rust + PostgreSQL 16 listo para Docker con 0 puertos abiertos. |
 
 ---
 

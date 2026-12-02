@@ -38,7 +38,7 @@ Todo viene listo en [`Dockerfile`](./Dockerfile) y [`docker-compose.yml`](./dock
 ### 1. Configurar `.env`
 
 ```bash
-cd /home/eddy/aplicaciones/Echo-Chat/servidor
+cd servidor
 cp .env.example .env
 chmod 600 .env
 ```
@@ -58,18 +58,18 @@ docker compose up -d --build
 
 ### 3. Verificar salud del servidor y PostgreSQL
 
-`echo-server` no publica ningún puerto en el host (evitando conflictos con otros servicios como qBittorrent en el puerto `8080`) y se conecta directamente a la red Docker de tu túnel (`ECHO_TUNNEL_NETWORK=servidor_web_default`).
+`echo-server` no publica ningún puerto en el host (evitando conflictos con otros servicios locales en el puerto `8080`) y se conecta directamente a la red Docker de tu túnel (`ECHO_TUNNEL_NETWORK`).
 
 ```bash
 docker compose ps
 docker compose logs --tail=30 echo-server
-curl https://echo.codeddy.xyz/health
+curl https://echo.tudominio.com/health
 ```
 
 Respuesta esperada:
 
 ```json
-{"db":"postgresql","service":"echo-server","status":"ok","version":"1.3.0"}
+{"db":"postgresql","service":"echo-server","status":"ok","version":"1.4.0"}
 ```
 
 ---
