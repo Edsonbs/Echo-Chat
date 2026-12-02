@@ -16,6 +16,12 @@ services:
       - ECHO_BIND=0.0.0.0:8080
       - ECHO_DATA_DIR=/data
       - RUST_LOG=${RUST_LOG:-echo_server=info,tower_http=warn}
+      - ECHO_SMTP_HOST=${ECHO_SMTP_HOST:-}
+      - ECHO_SMTP_PORT=${ECHO_SMTP_PORT:-465}
+      - ECHO_SMTP_USER=${ECHO_SMTP_USER:-}
+      - ECHO_SMTP_PASS=${ECHO_SMTP_PASS:-}
+      - ECHO_SMTP_FROM=${ECHO_SMTP_FROM:-}
+      - ECHO_SMTP_DEV_CONSOLE=${ECHO_SMTP_DEV_CONSOLE:-}
     networks:
       - echo_internal
     # Límites pensados para servidores ligeros — consumo muy bajo en reposo
