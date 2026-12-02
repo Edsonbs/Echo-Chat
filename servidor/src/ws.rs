@@ -247,7 +247,7 @@ pub async fn handle_ws_socket(
                         return None;
                     }
                     if let Ok(WsPacket::Auth { token }) = serde_json::from_str::<WsPacket>(&txt) {
-                        if let Ok(user) = db.validate_session(&token) {
+                        if let Ok(user) = db.validate_session(&token).await {
                             return Some(user.id);
                         }
                     }
@@ -267,8 +267,8 @@ pub async fn handle_ws_socket(
 
     let (tx, mut rx) = mpsc::channel::<String>(WS_OUTBOUND_CHANNEL_CAP);
     let conn_id = hub.register(&user_id, tx).await;
-    let _ = db.set_user_online_presence(&user_id, true);
-    let related_on = db.list_related_user_ids(&user_id);
+    let _ = db.set_user_online_presence(&user_id, true).await;
+    let related_on = db.list_related_user_ids(&user_id).await;
     hub.broadcast_to_users(
         &related_on,
         Some(&user_id),
@@ -327,8 +327,8 @@ pub async fn handle_ws_socket(
             finalize_and_broadcast_call_log(&db, &hub, &conv_id, &author_id, duration_secs, peak_users)
                 .await;
         }
-        let _ = db.set_user_online_presence(&user_id, false);
-        let related_off = db.list_related_user_ids(&user_id);
+        let _ = db.set_user_online_presence(&user_id, false).await;
+        let related_off = db.list_related_user_ids(&user_id).await;
         hub.broadcast_to_users(
             &related_off,
             Some(&user_id),
@@ -349,10 +349,11 @@ async fn finalize_and_broadcast_call_log(
     duration_secs: u64,
     peak_participants: usize,
 ) {
-    if let Ok(mensaje) =
-        db.insert_call_log_message(author_id, conversacion_id, duration_secs, peak_participants)
+    if let Ok(mensaje) = db
+        .insert_call_log_message(author_id, conversacion_id, duration_secs, peak_participants)
+        .await
     {
-        let members = db.list_participant_ids(conversacion_id);
+        let members = db.list_participant_ids(conversacion_id).await;
         hub.broadcast_to_users(&members, None, &WsPacket::NewMessage { mensaje })
             .await;
     }
@@ -381,20 +382,21 @@ async fn process_client_ws_packet(
             }
             let safe_mode = if audio_mode == "3D" { "3D" } else { "2D" };
             // Zero-Trust: verify actor is actually a participant of `conversacion_id` and not timed out
-            if !db.is_participant(&conversacion_id, actor_id) {
+            if !db.is_participant(&conversacion_id, actor_id).await {
                 return;
             }
             if db
                 .active_timeout_remaining_secs(&conversacion_id, actor_id)
+                .await
                 .is_some()
             {
                 return;
             }
-            let Ok(caller) = db.get_usuario(actor_id) else {
+            let Ok(caller) = db.get_usuario(actor_id).await else {
                 return;
             };
             hub.record_call_join(&conversacion_id, actor_id).await;
-            let members = db.list_participant_ids(&conversacion_id);
+            let members = db.list_participant_ids(&conversacion_id).await;
             let verified_invite = WsPacket::CallInvite {
                 call_id,
                 conversacion_id,
@@ -415,20 +417,21 @@ async fn process_client_ws_packet(
             if call_id.is_empty() || call_id.len() > 80 {
                 return;
             }
-            if !db.is_participant(&conversacion_id, actor_id) {
+            if !db.is_participant(&conversacion_id, actor_id).await {
                 return;
             }
             if db
                 .active_timeout_remaining_secs(&conversacion_id, actor_id)
+                .await
                 .is_some()
             {
                 return;
             }
-            let Ok(user) = db.get_usuario(actor_id) else {
+            let Ok(user) = db.get_usuario(actor_id).await else {
                 return;
             };
             hub.record_call_join(&conversacion_id, actor_id).await;
-            let members = db.list_participant_ids(&conversacion_id);
+            let members = db.list_participant_ids(&conversacion_id).await;
             let verified = WsPacket::CallAccept {
                 call_id,
                 conversacion_id,
@@ -445,10 +448,10 @@ async fn process_client_ws_packet(
             conversacion_id,
             ..
         } => {
-            if call_id.len() > 80 || !db.is_participant(&conversacion_id, actor_id) {
+            if call_id.len() > 80 || !db.is_participant(&conversacion_id, actor_id).await {
                 return;
             }
-            let members = db.list_participant_ids(&conversacion_id);
+            let members = db.list_participant_ids(&conversacion_id).await;
             let verified = WsPacket::CallReject {
                 call_id,
                 conversacion_id,
@@ -462,10 +465,10 @@ async fn process_client_ws_packet(
             conversacion_id,
             ..
         } => {
-            if call_id.len() > 80 || !db.is_participant(&conversacion_id, actor_id) {
+            if call_id.len() > 80 || !db.is_participant(&conversacion_id, actor_id).await {
                 return;
             }
-            let members = db.list_participant_ids(&conversacion_id);
+            let members = db.list_participant_ids(&conversacion_id).await;
             let verified = WsPacket::CallHangup {
                 call_id,
                 conversacion_id: conversacion_id.clone(),
@@ -501,10 +504,11 @@ async fn process_client_ws_packet(
                 || public_addr.as_deref().is_some_and(|s| s.len() > 64)
                 || local_addr.as_deref().is_some_and(|s| s.len() > 64)
                 || !is_valid_hex_64(&x25519_pubkey_hex)
-                || !db.is_participant(&conversacion_id, actor_id)
-                || !db.is_participant(&conversacion_id, &to_user_id)
+                || !db.is_participant(&conversacion_id, actor_id).await
+                || !db.is_participant(&conversacion_id, &to_user_id).await
                 || db
                     .active_timeout_remaining_secs(&conversacion_id, actor_id)
+                    .await
                     .is_some()
             {
                 return;
@@ -534,15 +538,16 @@ async fn process_client_ws_packet(
             if call_id.len() > 80
                 || !x.is_finite()
                 || !z.is_finite()
-                || !db.is_participant(&conversacion_id, actor_id)
+                || !db.is_participant(&conversacion_id, actor_id).await
                 || db
                     .active_timeout_remaining_secs(&conversacion_id, actor_id)
+                    .await
                     .is_some()
             {
                 return;
             }
             hub.record_call_join(&conversacion_id, actor_id).await;
-            let members = db.list_participant_ids(&conversacion_id);
+            let members = db.list_participant_ids(&conversacion_id).await;
             let verified = WsPacket::CallStateUpdate {
                 call_id,
                 conversacion_id,
@@ -567,10 +572,11 @@ async fn process_client_ws_packet(
             if !rate_guard.allow_sensitive()
                 || call_id.len() > 80
                 || actor_id == target_user_id
-                || !db.is_participant(&conversacion_id, actor_id)
-                || !db.is_participant(&conversacion_id, &target_user_id)
+                || !db.is_participant(&conversacion_id, actor_id).await
+                || !db.is_participant(&conversacion_id, &target_user_id).await
                 || db
                     .active_timeout_remaining_secs(&conversacion_id, actor_id)
+                    .await
                     .is_some()
             {
                 return;
@@ -581,7 +587,7 @@ async fn process_client_ws_packet(
                 // Admins and owners may mutually mute/unmute/deafen/undeafen participants in call.
                 "mute" | "unmute" | "deafen" | "undeafen" => {
                     matches!(
-                        db.get_group_role(&conversacion_id, actor_id).as_deref(),
+                        db.get_group_role(&conversacion_id, actor_id).await.as_deref(),
                         Some("rol_owner" | "rol_admin")
                     )
                 }
@@ -592,7 +598,7 @@ async fn process_client_ws_packet(
                 return;
             }
             let is_kick = action == "kick";
-            let members = db.list_participant_ids(&conversacion_id);
+            let members = db.list_participant_ids(&conversacion_id).await;
             let verified = WsPacket::CallModeration {
                 call_id,
                 conversacion_id: conversacion_id.clone(),

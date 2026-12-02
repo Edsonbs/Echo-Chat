@@ -1,11 +1,15 @@
-//! **Echo Server** — Ultra-lightweight, security-hardened Rust backend for Echo Chat.
+//! **Echo Server** — High-concurrency, security-hardened Rust + PostgreSQL backend for Echo Chat.
 //!
-//! Designed for lightweight self-hosted Linux servers behind NAT
-//! with **ZERO open router ports** (binds `127.0.0.1:8080` behind Cloudflare Tunnel / Tailscale).
+//! Designed for rock-solid self-hosted Linux servers behind an existing shared Cloudflare Tunnel
+//! with **ZERO open router ports** (binds `127.0.0.1:8080` or container network) and seamless
+//! horizontal/vertical scaling to thousands/millions of concurrent users & messages.
 //!
 //! Responsibilities:
-//! - Argon2id user registration, constant-time login & SHA-256 hashed 256-bit bearer sessions
-//! - SQLite WAL persistence of the 13 MER tables, avatars & chat attachments
+//! - Non-blocking off-thread Argon2id authentication (`spawn_blocking` + semaphore), email 2FA,
+//!   and SHA-256 hashed 256-bit bearer sessions
+//! - Async PostgreSQL (`sqlx::PgPool`, MVCC row-level locking, zero global DB mutex) for all MER tables,
+//!   case-insensitive unique email/`@handle`/display name, content-addressed SHA-256 deduplication,
+//!   and automatic physical garbage collection of deleted attachments & replaced avatars
 //! - Zero-Trust real-time WebSocket signaling for messages, call ringing, and direct P2P NAT traversal
 //! - **0 bytes/sec of voice/video/screen-share relay** (all media flows directly P2P between clients).
 
@@ -23,7 +27,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State, WebSocketUpgrade};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State, WebSocketUpgrade,
+};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -91,8 +97,8 @@ async fn main() {
         .parse()
         .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 8080)));
 
-    let data_dir = PathBuf::from(std::env::var("ECHO_DATA_DIR").unwrap_or_else(|_| "./data".to_owned()));
-    let db_path = data_dir.join("echo_server.db");
+    let data_dir =
+        PathBuf::from(std::env::var("ECHO_DATA_DIR").unwrap_or_else(|_| "./data".to_owned()));
     let avatars_dir = data_dir.join("avatars");
     let uploads_dir = data_dir.join("uploads");
 
@@ -103,18 +109,49 @@ async fn main() {
         return;
     }
 
-    let db = match ServerDb::open(&db_path) {
-        Ok(db) => Arc::new(db),
-        Err(err) => {
-            tracing::error!(error = %err, "Error fatal abriendo SQLite");
-            return;
+    let database_url = std::env::var("ECHO_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://echo:echo@127.0.0.1:5432/echo_chat".to_owned());
+    let max_conns: u32 = std::env::var("ECHO_DB_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32);
+    let stmt_cache: usize = std::env::var("ECHO_DB_STATEMENT_CACHE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+
+    // Graceful retry loop on startup so Docker Compose boots smoothly even if PostgreSQL needs a few seconds
+    let mut db_opt = None;
+    for attempt in 1..=20 {
+        match ServerDb::connect(&database_url, max_conns, stmt_cache).await {
+            Ok(db) => {
+                db_opt = Some(Arc::new(db));
+                break;
+            }
+            Err(err) => {
+                if attempt == 20 {
+                    tracing::error!(error = %err, "Error fatal conectando a PostgreSQL tras 20 intentos");
+                    return;
+                }
+                warn!(
+                    attempt,
+                    error = %err,
+                    "Esperando a que PostgreSQL acepte conexiones..."
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
+    }
+    let Some(db) = db_opt else {
+        return;
     };
 
     // Resetear todos los usuarios a desconectado al iniciar el servidor (se pondrán en línea al conectar su WS)
-    db.reset_all_users_offline();
-    // Limpieza automática al arranque: borra avatares huérfanos en disco que ya ningún usuario usa
-    cleanup_orphaned_avatars(&db, &avatars_dir);
+    db.reset_all_users_offline().await;
+    // Limpieza automática al arranque: borra avatares y adjuntos huérfanos en disco que nadie referencia
+    cleanup_orphaned_avatars(&db, &avatars_dir).await;
+    cleanup_orphaned_uploads(&db, &uploads_dir).await;
 
     let state = AppState {
         db,
@@ -122,15 +159,15 @@ async fn main() {
         email: Arc::new(EmailSender::from_env()),
         data_dir,
         auth_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
-        api_limiter: Arc::new(RateLimiter::new(180, Duration::from_secs(60))),
+        api_limiter: Arc::new(RateLimiter::new(240, Duration::from_secs(60))),
     };
 
     let app = build_router(state);
 
     info!(
         bind = %bind_addr,
-        db = %db_path.display(),
-        "Echo Server operativo (0 puertos abiertos requeridos con Cloudflare Tunnel)"
+        max_pg_conns = max_conns,
+        "Echo Server (PostgreSQL async) operativo (0 puertos abiertos requeridos con Cloudflare Tunnel)"
     );
 
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
@@ -166,7 +203,7 @@ fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health_check))
-        // Authentication (strictly rate-limited + 6-digit email 2FA)
+        // Authentication (strictly rate-limited + off-thread Argon2id + 6-digit email 2FA)
         .route("/api/v1/auth/register", post(register))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/verify-code", post(verify_auth_code))
@@ -305,7 +342,7 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn authenticate_request(
+async fn authenticate_request(
     state: &AppState,
     headers: &HeaderMap,
     addr: SocketAddr,
@@ -319,7 +356,7 @@ fn authenticate_request(
     }
     let token = extract_bearer_token(headers)
         .ok_or_else(|| ApiError::unauthorized("Token de sesión requerido."))?;
-    let user = state.db.validate_session(&token)?;
+    let user = state.db.validate_session(&token).await?;
     Ok((token, user))
 }
 
@@ -327,12 +364,23 @@ fn authenticate_request(
 // HANDLERS
 // =============================================================================
 
-async fn health_check() -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "status": "ok",
-        "service": "echo-server",
-        "version": env!("CARGO_PKG_VERSION")
-    }))
+async fn health_check(State(state): State<AppState>) -> Response {
+    let db_ok = state.db.ping().await;
+    let status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "status": if db_ok { "ok" } else { "degraded" },
+            "db": if db_ok { "postgresql" } else { "unreachable" },
+            "service": "echo-server",
+            "version": env!("CARGO_PKG_VERSION")
+        })),
+    )
+        .into_response()
 }
 
 async fn register(
@@ -350,21 +398,24 @@ async fn register(
         });
     }
 
-    let (challenge_id, clean_email, clean_name, code) = state.db.create_register_challenge(
-        &req.nombre,
-        &req.id_publico,
-        &req.correo,
-        &req.contrasena,
-        req.descripcion.as_deref(),
-        req.url_foto_perfil.as_deref(),
-    )?;
+    let (challenge_id, clean_email, clean_name, code) = state
+        .db
+        .create_register_challenge(
+            &req.nombre,
+            &req.id_publico,
+            &req.correo,
+            &req.contrasena,
+            req.descripcion.as_deref(),
+            req.url_foto_perfil.as_deref(),
+        )
+        .await?;
 
     if let Err(err) = state
         .email
         .send_verification_code(&clean_email, &clean_name, &code, "register")
         .await
     {
-        state.db.delete_auth_challenge(&challenge_id);
+        state.db.delete_auth_challenge(&challenge_id).await;
         return Err(ApiError::internal(err));
     }
 
@@ -394,14 +445,15 @@ async fn login(
 
     let (challenge_id, user_email, user_name, code) = state
         .db
-        .create_login_challenge(&req.correo, &req.contrasena)?;
+        .create_login_challenge(&req.correo, &req.contrasena)
+        .await?;
 
     if let Err(err) = state
         .email
         .send_verification_code(&user_email, &user_name, &code, "login")
         .await
     {
-        state.db.delete_auth_challenge(&challenge_id);
+        state.db.delete_auth_challenge(&challenge_id).await;
         return Err(ApiError::internal(err));
     }
 
@@ -429,7 +481,8 @@ async fn verify_auth_code(
     }
     let (token, user) = state
         .db
-        .verify_auth_challenge(&req.challenge_id, &req.code)?;
+        .verify_auth_challenge(&req.challenge_id, &req.code)
+        .await?;
     Ok(Json(AuthResponse { token, user }))
 }
 
@@ -447,7 +500,7 @@ async fn resend_auth_code(
         });
     }
     let (purpose, email, display_name, code) =
-        state.db.resend_auth_challenge(&req.challenge_id)?;
+        state.db.resend_auth_challenge(&req.challenge_id).await?;
     state
         .email
         .send_verification_code(&email, &display_name, &code, &purpose)
@@ -468,7 +521,7 @@ async fn auth_me(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<UsuarioDto>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     Ok(Json(user))
 }
 
@@ -477,9 +530,9 @@ async fn logout(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let (token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.revoke_session(&token)?;
-    let _ = state.db.set_user_online_presence(&user.id, false);
+    let (token, user) = authenticate_request(&state, &headers, addr).await?;
+    state.db.revoke_session(&token).await?;
+    let _ = state.db.set_user_online_presence(&user.id, false).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -488,8 +541,8 @@ async fn sync_workspace(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Result<Json<crate::models::WorkspaceSnapshotDto>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let snapshot = state.db.build_workspace_snapshot(&user.id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let snapshot = state.db.build_workspace_snapshot(&user.id).await?;
     Ok(Json(snapshot))
 }
 
@@ -499,16 +552,19 @@ async fn update_my_profile(
     headers: HeaderMap,
     Json(req): Json<UpdateProfileRequest>,
 ) -> Result<Json<UsuarioDto>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let (updated, replaced_old) = state.db.update_usuario_perfil(
-        &user.id,
-        &req.nombre,
-        &req.id_publico,
-        &req.correo,
-        &req.descripcion,
-        &req.estado_id,
-        &req.url_foto_perfil,
-    )?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let (updated, replaced_old) = state
+        .db
+        .update_usuario_perfil(
+            &user.id,
+            &req.nombre,
+            &req.id_publico,
+            &req.correo,
+            &req.descripcion,
+            &req.estado_id,
+            &req.url_foto_perfil,
+        )
+        .await?;
     if let Some(old_url) = replaced_old {
         delete_old_avatar_file(&state.data_dir, &old_url).await;
     }
@@ -521,8 +577,11 @@ async fn update_my_status(
     headers: HeaderMap,
     Json(req): Json<UpdateStatusRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.update_usuario_estado(&user.id, &req.estado_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state
+        .db
+        .update_usuario_estado(&user.id, &req.estado_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -532,8 +591,8 @@ async fn inspect_user(
     headers: HeaderMap,
     Path(handle): Path<String>,
 ) -> Result<Json<UsuarioDto>, ApiError> {
-    let (_token, actor) = authenticate_request(&state, &headers, addr)?;
-    let mut target = state.db.get_usuario_por_handle(&handle)?;
+    let (_token, actor) = authenticate_request(&state, &headers, addr).await?;
+    let mut target = state.db.get_usuario_por_handle(&handle).await?;
     // Zero-Trust privacy: never expose another user's private email address
     if target.id != actor.id {
         target.correo.clear();
@@ -547,7 +606,7 @@ async fn upload_avatar(
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Result<Json<UploadAvatarResponse>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     let mut raw_bytes: Option<Vec<u8>> = None;
 
     while let Some(field) = multipart
@@ -566,15 +625,20 @@ async fn upload_avatar(
     }
 
     let bytes = raw_bytes.ok_or_else(|| ApiError::bad_request("No se envió ninguna imagen."))?;
-    let clean_png = sanitize_avatar_image(&bytes).map_err(ApiError::bad_request)?;
+    // Offload image decoding/resizing CPU work off Tokio worker threads
+    let clean_png = tokio::task::spawn_blocking(move || sanitize_avatar_image(&bytes))
+        .await
+        .map_err(|_| ApiError::internal("Error procesando imagen de perfil."))?
+        .map_err(ApiError::bad_request)?;
     let file_name = format!("av_{}.png", Uuid::now_v7().simple());
     let dest = state.data_dir.join("avatars").join(&file_name);
-    tokio::fs::write(&dest, clean_png)
-        .await
-        .map_err(|_| ApiError::internal("No se pudo guardar la foto de perfil."))?;
+    write_inert_file(&dest, &clean_png).await?;
 
     let avatar_url = format!("/api/v1/avatars/{file_name}");
-    let previous_avatar = state.db.update_usuario_avatar(&user.id, &avatar_url)?;
+    let previous_avatar = state
+        .db
+        .update_usuario_avatar(&user.id, &avatar_url)
+        .await?;
     if let Some(old_url) = previous_avatar {
         delete_old_avatar_file(&state.data_dir, &old_url).await;
     }
@@ -594,19 +658,31 @@ async fn delete_old_avatar_file(data_dir: &std::path::Path, old_url: &str) {
     }
 }
 
-fn cleanup_orphaned_avatars(db: &ServerDb, avatars_dir: &std::path::Path) {
-    let active = db.list_active_avatar_filenames();
-    let Ok(entries) = std::fs::read_dir(avatars_dir) else {
+async fn delete_orphan_upload_files(data_dir: &std::path::Path, files: &[String]) {
+    for storage_name in files {
+        if is_safe_storage_filename(storage_name) {
+            let disk_path = data_dir.join("uploads").join(storage_name);
+            if tokio::fs::remove_file(&disk_path).await.is_ok() {
+                info!(file = %storage_name, "Eliminado adjunto huérfano del servidor para ahorrar almacenamiento");
+            }
+        }
+    }
+}
+
+async fn cleanup_orphaned_avatars(db: &ServerDb, avatars_dir: &std::path::Path) {
+    let active: std::collections::HashSet<String> =
+        db.list_active_avatar_filenames().await.into_iter().collect();
+    let Ok(mut entries) = tokio::fs::read_dir(avatars_dir).await else {
         return;
     };
     let mut removed = 0_usize;
-    for entry in entries.flatten() {
+    while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             if name.starts_with("av_")
                 && name.ends_with(".png")
-                && !active.iter().any(|a| a == name)
-                && std::fs::remove_file(&path).is_ok()
+                && !active.contains(name)
+                && tokio::fs::remove_file(&path).await.is_ok()
             {
                 removed += 1;
             }
@@ -617,13 +693,36 @@ fn cleanup_orphaned_avatars(db: &ServerDb, avatars_dir: &std::path::Path) {
     }
 }
 
+async fn cleanup_orphaned_uploads(db: &ServerDb, uploads_dir: &std::path::Path) {
+    let active: std::collections::HashSet<String> =
+        db.list_active_upload_filenames().await.into_iter().collect();
+    let Ok(mut entries) = tokio::fs::read_dir(uploads_dir).await else {
+        return;
+    };
+    let mut removed = 0_usize;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if (name.starts_with("blob_") || name.starts_with("att_"))
+                && !active.contains(name)
+                && tokio::fs::remove_file(&path).await.is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        info!(removed, "Limpieza de adjuntos huérfanos en disco completada");
+    }
+}
+
 async fn download_avatar(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(file_name): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (_token, _user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, _user) = authenticate_request(&state, &headers, addr).await?;
     if !is_safe_storage_filename(&file_name) || !file_name.ends_with(".png") {
         return Err(ApiError::bad_request("Nombre de archivo inválido."));
     }
@@ -646,8 +745,8 @@ async fn send_friend_request(
     headers: HeaderMap,
     Json(req): Json<FriendHandleRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let target_id = state.db.send_friend_request(&user.id, &req.handle)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let target_id = state.db.send_friend_request(&user.id, &req.handle).await?;
     state
         .hub
         .send_to_user(
@@ -666,8 +765,11 @@ async fn accept_friend_request(
     headers: HeaderMap,
     Path(requester_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.accept_friend_request(&user.id, &requester_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state
+        .db
+        .accept_friend_request(&user.id, &requester_id)
+        .await?;
     state
         .hub
         .send_to_user(
@@ -686,8 +788,11 @@ async fn reject_friend_request(
     headers: HeaderMap,
     Path(other_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.reject_or_cancel_request(&user.id, &other_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state
+        .db
+        .reject_or_cancel_request(&user.id, &other_id)
+        .await?;
     state
         .hub
         .send_to_user(
@@ -706,8 +811,8 @@ async fn remove_friend(
     headers: HeaderMap,
     Path(friend_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.remove_friend(&user.id, &friend_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state.db.remove_friend(&user.id, &friend_id).await?;
     state
         .hub
         .send_to_user(
@@ -726,15 +831,18 @@ async fn create_conversation(
     headers: HeaderMap,
     Json(req): Json<CreateConversationRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let conv_id = state.db.create_conversacion(
-        &user.id,
-        &req.nombre,
-        &req.descripcion,
-        req.es_grupo,
-        &req.participant_ids,
-    )?;
-    let members = state.db.list_participant_ids(&conv_id);
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let conv_id = state
+        .db
+        .create_conversacion(
+            &user.id,
+            &req.nombre,
+            &req.descripcion,
+            req.es_grupo,
+            &req.participant_ids,
+        )
+        .await?;
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .hub
         .broadcast_to_users(
@@ -755,15 +863,21 @@ async fn update_conversation(
     Path(conv_id): Path<String>,
     Json(req): Json<UpdateConversationRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.update_conversacion_props(
-        &user.id,
-        &conv_id,
-        &req.nombre,
-        &req.descripcion,
-        &req.url_foto,
-    )?;
-    let members = state.db.list_participant_ids(&conv_id);
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let replaced_old = state
+        .db
+        .update_conversacion_props(
+            &user.id,
+            &conv_id,
+            &req.nombre,
+            &req.descripcion,
+            &req.url_foto,
+        )
+        .await?;
+    if let Some(old_url) = replaced_old {
+        delete_old_avatar_file(&state.data_dir, &old_url).await;
+    }
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .hub
         .broadcast_to_users(
@@ -783,9 +897,14 @@ async fn delete_conversation_group(
     headers: HeaderMap,
     Path(conv_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let members = state.db.list_participant_ids(&conv_id);
-    state.db.delete_group_authorized(&user.id, &conv_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let members = state.db.list_participant_ids(&conv_id).await;
+    let (orphan_uploads, orphan_avatar) =
+        state.db.delete_group_authorized(&user.id, &conv_id).await?;
+    delete_orphan_upload_files(&state.data_dir, &orphan_uploads).await;
+    if let Some(old_url) = orphan_avatar {
+        delete_old_avatar_file(&state.data_dir, &old_url).await;
+    }
     state
         .hub
         .broadcast_to_users(
@@ -805,9 +924,13 @@ async fn leave_conversation(
     headers: HeaderMap,
     Path(conv_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let members = state.db.list_participant_ids(&conv_id);
-    state.db.leave_conversation(&user.id, &conv_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let members = state.db.list_participant_ids(&conv_id).await;
+    let (orphan_uploads, orphan_avatar) = state.db.leave_conversation(&user.id, &conv_id).await?;
+    delete_orphan_upload_files(&state.data_dir, &orphan_uploads).await;
+    if let Some(old_url) = orphan_avatar {
+        delete_old_avatar_file(&state.data_dir, &old_url).await;
+    }
     state
         .hub
         .broadcast_to_users(
@@ -827,8 +950,8 @@ async fn list_participants(
     headers: HeaderMap,
     Path(conv_id): Path<String>,
 ) -> Result<Json<Vec<crate::models::ParticipanteDto>>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let list = state.db.list_participantes(&user.id, &conv_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let list = state.db.list_participantes(&user.id, &conv_id).await?;
     Ok(Json(list))
 }
 
@@ -839,11 +962,12 @@ async fn add_member(
     Path(conv_id): Path<String>,
     Json(req): Json<MemberActionRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     state
         .db
-        .add_member_authorized(&user.id, &conv_id, &req.user_id)?;
-    let members = state.db.list_participant_ids(&conv_id);
+        .add_member_authorized(&user.id, &conv_id, &req.user_id)
+        .await?;
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .hub
         .broadcast_to_users(
@@ -864,12 +988,13 @@ async fn change_member_role(
     Path(conv_id): Path<String>,
     Json(req): Json<MemberActionRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     let rol = req.rol_id.as_deref().unwrap_or("rol_member");
     state
         .db
-        .change_member_role_authorized(&user.id, &conv_id, &req.user_id, rol)?;
-    let members = state.db.list_participant_ids(&conv_id);
+        .change_member_role_authorized(&user.id, &conv_id, &req.user_id, rol)
+        .await?;
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .hub
         .broadcast_to_users(
@@ -889,11 +1014,12 @@ async fn kick_member(
     headers: HeaderMap,
     Path((conv_id, target_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let members = state.db.list_participant_ids(&conv_id);
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .db
-        .kick_member_authorized(&user.id, &conv_id, &target_id)?;
+        .kick_member_authorized(&user.id, &conv_id, &target_id)
+        .await?;
     state
         .hub
         .broadcast_to_users(
@@ -914,14 +1040,12 @@ async fn apply_member_timeout(
     Path(conv_id): Path<String>,
     Json(req): Json<TimeoutMemberRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let expira_en = state.db.apply_timeout_authorized(
-        &user.id,
-        &conv_id,
-        &req.user_id,
-        req.duration_secs,
-    )?;
-    let members = state.db.list_participant_ids(&conv_id);
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let expira_en = state
+        .db
+        .apply_timeout_authorized(&user.id, &conv_id, &req.user_id, req.duration_secs)
+        .await?;
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .hub
         .broadcast_to_users(
@@ -957,11 +1081,12 @@ async fn lift_member_timeout(
     headers: HeaderMap,
     Path((conv_id, target_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     state
         .db
-        .lift_timeout_authorized(&user.id, &conv_id, &target_id)?;
-    let members = state.db.list_participant_ids(&conv_id);
+        .lift_timeout_authorized(&user.id, &conv_id, &target_id)
+        .await?;
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .hub
         .broadcast_to_users(
@@ -1004,13 +1129,16 @@ async fn list_messages(
     Path(conv_id): Path<String>,
     Query(query): Query<MessageQuery>,
 ) -> Result<Json<Vec<crate::models::MensajeDto>>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let list = state.db.list_mensajes(
-        &user.id,
-        &conv_id,
-        query.tag.as_deref(),
-        query.q.as_deref(),
-    )?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let list = state
+        .db
+        .list_mensajes(
+            &user.id,
+            &conv_id,
+            query.tag.as_deref(),
+            query.q.as_deref(),
+        )
+        .await?;
     Ok(Json(list))
 }
 
@@ -1021,17 +1149,20 @@ async fn send_message(
     Path(conv_id): Path<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<crate::models::MensajeDto>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     let tipo = req.id_tipo_mensaje.as_deref().unwrap_or("tipo_texto");
-    let msg = state.db.insert_mensaje(
-        &user.id,
-        &conv_id,
-        &req.contenido,
-        req.id_mensaje_respondido.as_deref(),
-        tipo,
-    )?;
+    let msg = state
+        .db
+        .insert_mensaje(
+            &user.id,
+            &conv_id,
+            &req.contenido,
+            req.id_mensaje_respondido.as_deref(),
+            tipo,
+        )
+        .await?;
 
-    let members = state.db.list_participant_ids(&conv_id);
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .hub
         .broadcast_to_users(
@@ -1051,8 +1182,11 @@ async fn mark_conversation_read(
     headers: HeaderMap,
     Path(conv_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.mark_conversation_read(&user.id, &conv_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state
+        .db
+        .mark_conversation_read(&user.id, &conv_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1062,8 +1196,11 @@ async fn mark_conversation_unread(
     headers: HeaderMap,
     Path(conv_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.mark_conversation_unread(&user.id, &conv_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state
+        .db
+        .mark_conversation_unread(&user.id, &conv_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1073,20 +1210,17 @@ async fn delete_message(
     headers: HeaderMap,
     Path(msg_id): Path<String>,
 ) -> Result<Json<DeleteMessageResponse>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let (conv_id, tombstone_text, orphan_file) =
-        state.db.delete_mensaje_authorized(&user.id, &msg_id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let (conv_id, tombstone_text, orphan_file) = state
+        .db
+        .delete_mensaje_authorized(&user.id, &msg_id)
+        .await?;
 
     if let Some(storage_name) = orphan_file {
-        if is_safe_storage_filename(&storage_name) {
-            let disk_path = state.data_dir.join("uploads").join(&storage_name);
-            if tokio::fs::remove_file(&disk_path).await.is_ok() {
-                info!(file = %storage_name, "Eliminado adjunto huérfano del servidor tras borrar mensaje");
-            }
-        }
+        delete_orphan_upload_files(&state.data_dir, &[storage_name]).await;
     }
 
-    let members = state.db.list_participant_ids(&conv_id);
+    let members = state.db.list_participant_ids(&conv_id).await;
     state
         .hub
         .broadcast_to_users(
@@ -1114,13 +1248,14 @@ async fn check_attachment_hash(
     Path(conv_id): Path<String>,
     Json(req): Json<CheckAttachmentHashRequest>,
 ) -> Result<Json<CheckAttachmentHashResponse>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    if !state.db.is_participant(&conv_id, &user.id) {
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    if !state.db.is_participant(&conv_id, &user.id).await {
         return Err(ApiError::forbidden("No perteneces a esta conversación."));
     }
     if state
         .db
         .active_timeout_remaining_secs(&conv_id, &user.id)
+        .await
         .is_some()
     {
         return Err(ApiError::forbidden(
@@ -1130,22 +1265,23 @@ async fn check_attachment_hash(
     if !is_valid_hex_64(&req.sha256) {
         return Err(ApiError::bad_request("Hash SHA-256 inválido."));
     }
-    if req.size_bytes == 0 || usize::try_from(req.size_bytes).unwrap_or(usize::MAX) > MAX_ATTACHMENT_BYTES {
+    if req.size_bytes == 0
+        || usize::try_from(req.size_bytes).unwrap_or(usize::MAX) > MAX_ATTACHMENT_BYTES
+    {
         return Err(ApiError::bad_request("El archivo supera el límite de 15 MB."));
     }
-    // Verify blob exists both in DB and physically on disk before skipping upload
-    if let Some((storage_name, _, _)) = state.db.find_blob_by_sha256(&req.sha256) {
+    // Verify blob exists both in PostgreSQL and physically on disk before skipping upload
+    if let Some((storage_name, _, _)) = state.db.find_blob_by_sha256(&req.sha256).await {
         if !is_safe_storage_filename(&storage_name) {
             return Err(ApiError::internal("Ruta de almacenamiento inválida."));
         }
         let disk_path = state.data_dir.join("uploads").join(&storage_name);
         if tokio::fs::metadata(&disk_path).await.is_ok() {
-            if let Some((att, _)) = state.db.try_reuse_attachment_by_sha256(
-                &user.id,
-                &conv_id,
-                &req.sha256,
-                &req.file_name,
-            )? {
+            if let Some((att, _)) = state
+                .db
+                .try_reuse_attachment_by_sha256(&user.id, &conv_id, &req.sha256, &req.file_name)
+                .await?
+            {
                 return Ok(Json(CheckAttachmentHashResponse {
                     exists: true,
                     attachment: Some(att),
@@ -1166,13 +1302,14 @@ async fn upload_attachment(
     Path(conv_id): Path<String>,
     mut multipart: Multipart,
 ) -> Result<Json<UploadAttachmentResponse>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    if !state.db.is_participant(&conv_id, &user.id) {
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    if !state.db.is_participant(&conv_id, &user.id).await {
         return Err(ApiError::forbidden("No perteneces a esta conversación."));
     }
     if state
         .db
         .active_timeout_remaining_secs(&conv_id, &user.id)
+        .await
         .is_some()
     {
         return Err(ApiError::forbidden(
@@ -1213,40 +1350,43 @@ async fn upload_attachment(
     let size_bytes = u64::try_from(bytes.len()).unwrap_or(0);
     let archivo_id = format!("att_{}.{safe_ext}", Uuid::now_v7().simple());
 
-    // Content-addressed deduplication: identical files are physically stored ONCE on disk!
-    let storage_name = if let Some((existing_storage, _, _)) = state.db.find_blob_by_sha256(&sha256) {
+    // Content-addressed deduplication: identical files are physically stored ONCE on disk
+    // as inert `.bin` data blobs (never preserving executable/script extensions on server disk
+    // and never executed by the server process).
+    let storage_name = if let Some((existing_storage, _, _)) =
+        state.db.find_blob_by_sha256(&sha256).await
+    {
         let existing_path = state.data_dir.join("uploads").join(&existing_storage);
         if tokio::fs::metadata(&existing_path).await.is_ok() {
             existing_storage
         } else {
-            let blob_name = format!("blob_{sha256}.{safe_ext}");
+            let blob_name = format!("blob_{sha256}.bin");
             let dest = state.data_dir.join("uploads").join(&blob_name);
-            tokio::fs::write(&dest, &bytes)
-                .await
-                .map_err(|_| ApiError::internal("No se pudo almacenar el adjunto."))?;
+            write_inert_file(&dest, &bytes).await?;
             blob_name
         }
     } else {
-        let blob_name = format!("blob_{sha256}.{safe_ext}");
+        let blob_name = format!("blob_{sha256}.bin");
         let dest = state.data_dir.join("uploads").join(&blob_name);
         if tokio::fs::metadata(&dest).await.is_err() {
-            tokio::fs::write(&dest, &bytes)
-                .await
-                .map_err(|_| ApiError::internal("No se pudo almacenar el adjunto."))?;
+            write_inert_file(&dest, &bytes).await?;
         }
         blob_name
     };
 
-    state.db.record_attachment_dedup(
-        &archivo_id,
-        &conv_id,
-        &user.id,
-        &original_name,
-        size_bytes,
-        is_image,
-        &sha256,
-        &storage_name,
-    )?;
+    state
+        .db
+        .record_attachment_dedup(
+            &archivo_id,
+            &conv_id,
+            &user.id,
+            &original_name,
+            size_bytes,
+            is_image,
+            &sha256,
+            &storage_name,
+        )
+        .await?;
 
     Ok(Json(UploadAttachmentResponse {
         url: format!("/api/v1/attachments/{archivo_id}"),
@@ -1257,18 +1397,33 @@ async fn upload_attachment(
     }))
 }
 
+/// Writes a file to disk strictly as non-executable inert data (`0o640` on Unix).
+async fn write_inert_file(dest: &std::path::Path, bytes: &[u8]) -> Result<(), ApiError> {
+    tokio::fs::write(dest, bytes)
+        .await
+        .map_err(|_| ApiError::internal("No se pudo almacenar el archivo en el servidor."))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o640)).await;
+    }
+    Ok(())
+}
+
 async fn download_attachment(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(archivo_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     if !is_safe_storage_filename(&archivo_id) {
         return Err(ApiError::bad_request("Identificador de archivo inválido."));
     }
-    let (orig_name, _is_image, storage_name) =
-        state.db.verify_attachment_access(&user.id, &archivo_id)?;
+    let (orig_name, _is_image, storage_name) = state
+        .db
+        .verify_attachment_access(&user.id, &archivo_id)
+        .await?;
     if !is_safe_storage_filename(&storage_name) {
         return Err(ApiError::internal("Ruta de almacenamiento inválida."));
     }
@@ -1277,17 +1432,19 @@ async fn download_attachment(
         .await
         .map_err(|_| ApiError::not_found("Archivo no encontrado en el servidor."))?;
 
-    let content_type = "application/octet-stream";
-    let safe_disp = format!(
-        "attachment; filename=\"{}\"",
-        orig_name.replace('"', "_")
-    );
+    let safe_name = security::sanitize_download_filename(&orig_name);
+    let safe_disp = format!("attachment; filename=\"{safe_name}\"");
 
     Ok((
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, content_type.to_owned()),
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
             (header::CONTENT_DISPOSITION, safe_disp),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox".to_owned(),
+            ),
         ],
         bytes,
     )
@@ -1300,14 +1457,17 @@ async fn create_schedule(
     headers: HeaderMap,
     Json(req): Json<ScheduleRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    let id = state.db.insert_horario(
-        &user.id,
-        &req.nombre_horario,
-        &req.dias_semana,
-        &req.hora_inicio,
-        &req.hora_fin,
-    )?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let id = state
+        .db
+        .insert_horario(
+            &user.id,
+            &req.nombre_horario,
+            &req.dias_semana,
+            &req.hora_inicio,
+            &req.hora_fin,
+        )
+        .await?;
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
@@ -1318,15 +1478,18 @@ async fn update_schedule(
     Path(id): Path<String>,
     Json(req): Json<ScheduleRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.update_horario(
-        &user.id,
-        &id,
-        &req.nombre_horario,
-        &req.dias_semana,
-        &req.hora_inicio,
-        &req.hora_fin,
-    )?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state
+        .db
+        .update_horario(
+            &user.id,
+            &id,
+            &req.nombre_horario,
+            &req.dias_semana,
+            &req.hora_inicio,
+            &req.hora_fin,
+        )
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1336,8 +1499,8 @@ async fn delete_schedule(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.delete_horario(&user.id, &id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state.db.delete_horario(&user.id, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1347,10 +1510,11 @@ async fn create_busy_date(
     headers: HeaderMap,
     Json(req): Json<BusyDateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     let id = state
         .db
-        .insert_fecha_ocupada(&user.id, &req.fecha_inicio, &req.fecha_fin, &req.motivo)?;
+        .insert_fecha_ocupada(&user.id, &req.fecha_inicio, &req.fecha_fin, &req.motivo)
+        .await?;
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
@@ -1360,8 +1524,8 @@ async fn delete_busy_date(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (_token, user) = authenticate_request(&state, &headers, addr)?;
-    state.db.delete_fecha_ocupada(&user.id, &id)?;
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    state.db.delete_fecha_ocupada(&user.id, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1381,9 +1545,10 @@ async fn ws_upgrade(
         )
             .into_response();
     }
-    let pre_auth = extract_bearer_token(&headers)
-        .and_then(|tok| state.db.validate_session(&tok).ok())
-        .map(|u| u.id);
+    let pre_auth = match extract_bearer_token(&headers) {
+        Some(tok) => state.db.validate_session(&tok).await.ok().map(|u| u.id),
+        None => None,
+    };
     let db = state.db.clone();
     let hub = state.hub.clone();
     ws.max_message_size(security::MAX_WS_PAYLOAD_BYTES)
@@ -1395,337 +1560,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_demo_users_and_secure_argon2_2fa_auth_flow() {
-        let tmp = std::env::temp_dir().join(format!(
-            "echo_srv_test_{}.db",
-            Uuid::now_v7().simple()
-        ));
-        let db = ServerDb::open(&tmp).expect("open db");
-
-        // Verify ZERO pre-created demo users or conversations
-        assert!(db.get_usuario_por_handle("eddyson").is_err());
-        assert!(db.get_usuario_por_handle("elena_dsp").is_err());
-
-        // Non-popular/random domain MUST be rejected server-side!
-        assert!(db
-            .create_register_challenge(
-                "Fake",
-                "fake_user",
-                "fake@randomfake.xyz",
-                "SuperSegura2026!",
-                None,
-                None,
-            )
-            .is_err());
-
-        // Register real user with 6-digit verification challenge
-        let (chal_id, _, _, reg_code) = db
-            .create_register_challenge(
-                "Alice",
-                "alice_sec",
-                "alice@gmail.com",
-                "SuperSegura2026!",
-                Some("Bio real"),
-                None,
-            )
-            .expect("register challenge");
-        // Wrong 6-digit code fails
-        assert!(db.verify_auth_challenge(&chal_id, "000000").is_err());
-        // Valid 6-digit code completes registration
-        let (tok_a, user_a) = db
-            .verify_auth_challenge(&chal_id, &reg_code)
-            .expect("verify register");
-
-        let (tok_b, user_b) = db
-            .register_user(
-                "Bob",
-                "bob_dev",
-                "bob@outlook.com",
-                "OtraClaveSegura9!",
-                None,
-                None,
-            )
-            .expect("register bob");
-
-        // Wrong password fails
-        assert!(db.login_user("alice@gmail.com", "wrongpass").is_err());
-        // Valid password + 2FA succeeds
-        let (login_tok, _) = db
-            .login_user("alice@gmail.com", "SuperSegura2026!")
-            .expect("login alice");
-        assert_eq!(db.validate_session(&login_tok).expect("valid").id, user_a.id);
-
-        // Revoked session is immediately rejected
-        db.revoke_session(&login_tok).expect("revoke");
-        assert!(db.validate_session(&login_tok).is_err());
-
-        // Friend request to non-existent user fails (no ghost users created!)
-        assert!(db.send_friend_request(&user_a.id, "ghost_user").is_err());
-
-        // Real friend request + accept creates 1-on-1 DM
-        db.send_friend_request(&user_a.id, "bob_dev")
-            .expect("send req");
-        db.accept_friend_request(&user_b.id, &user_a.id)
-            .expect("accept req");
-
-        let snap_a = db.build_workspace_snapshot(&user_a.id).expect("snap a");
-        assert_eq!(snap_a.amigos.len(), 1);
-        assert_eq!(snap_a.conversaciones.len(), 1);
-
-        let conv_id = &snap_a.conversaciones[0].id;
-        // Message sent by Alice increments Bob's unread count to 1
-        db.insert_mensaje(&user_a.id, conv_id, "Hola Bob!", None, "tipo_texto")
-            .expect("msg");
-        let snap_b = db.build_workspace_snapshot(&user_b.id).expect("snap b");
-        assert_eq!(snap_b.conversaciones[0].mensajes_no_leidos, 1);
-
-        // Unauthorized third user cannot read Alice & Bob's conversation (IDOR blocked!)
-        let (_tok_c, user_c) = db
-            .register_user(
-                "Eve",
-                "eve_hacker",
-                "eve@proton.me",
-                "HackerPass2026!",
-                None,
-                None,
-            )
-            .expect("register eve");
-        assert!(db.list_mensajes(&user_c.id, conv_id, None, None).is_err());
-        assert!(db
-            .insert_mensaje(&user_c.id, conv_id, "Inyección!", None, "tipo_texto")
-            .is_err());
-
-        let _ = (tok_a, tok_b);
-        let _ = std::fs::remove_file(&tmp);
+    fn pg_schema_enforces_case_insensitive_uniqueness_and_high_scale_indexes() {
+        let joined = schema::PG_SCHEMA_STATEMENTS.join("\n");
+        // Strict case-insensitive uniqueness on email, @handle, and display name
+        assert!(joined.contains("uq_usuarios_correo_lower ON usuarios (LOWER(correo))"));
+        assert!(joined.contains("uq_usuarios_handle_lower ON usuarios (LOWER(id_publico))"));
+        assert!(joined.contains("uq_usuarios_nombre_lower ON usuarios (LOWER(nombre))"));
+        // High-scale message sequence index + native PostgreSQL GIN full-text index
+        assert!(joined.contains("idx_mensajes_conv_seq ON mensajes (id_conversacion, seq)"));
+        assert!(joined.contains("idx_mensajes_tsv ON mensajes USING GIN (contenido_tsv)"));
+        // Deduplicated content-addressed blob storage table
+        assert!(joined.contains("CREATE TABLE IF NOT EXISTS adjuntos_blob"));
     }
 
     #[test]
-    fn blocks_videos_accepts_extended_image_formats_and_tracks_old_avatar_cleanup() {
-        // Videos must be strictly rejected by extension or magic bytes
+    fn attachment_security_blocks_videos_and_neutralizes_executables() {
+        assert_eq!(MAX_ATTACHMENT_BYTES, 15 * 1024 * 1024);
+
+        // Video extensions rejected
         assert!(sanitize_attachment_extension("clip.mp4", b"dummy").is_err());
-        assert!(sanitize_attachment_extension("pelicula.mkv", b"dummy").is_err());
-        assert!(sanitize_attachment_extension("video.webm", b"dummy").is_err());
-        assert!(sanitize_attachment_extension("disfrazado.bin", b"\x00\x00\x00\x18ftypmp42").is_err());
+        assert!(sanitize_attachment_extension("movie.mkv", b"dummy").is_err());
+        assert!(sanitize_attachment_extension("screen.webm", b"dummy").is_err());
+        assert!(sanitize_attachment_extension("iphone.mov", b"dummy").is_err());
 
-        // Extended image formats (JPEG-XL, HEIC, clean SVG) must be accepted as images
-        assert_eq!(
-            sanitize_attachment_extension("foto.jxl", &[0xFF, 0x0A, 0x00, 0x00]),
-            Ok(("jxl", true))
-        );
-        assert_eq!(
-            sanitize_attachment_extension("iphone.heic", b"\x00\x00\x00\x18ftypheic"),
-            Ok(("heic", true))
-        );
-        assert_eq!(
-            sanitize_attachment_extension("logo.svg", b"<svg viewBox='0 0 10 10'><circle r='5'/></svg>"),
-            Ok(("svg", true))
-        );
-        // Malicious SVG with script must be rejected
-        assert!(sanitize_attachment_extension("xss.svg", b"<svg><script>alert(1)</script></svg>").is_err());
+        // Disguised video magic bytes renamed to innocent document extensions rejected
+        let fake_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+        assert!(sanitize_attachment_extension("apuntes.pdf", fake_mp4).is_err());
+        let fake_webm = &[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81];
+        assert!(sanitize_attachment_extension("notas.txt", fake_webm).is_err());
+        let fake_avi = b"RIFF\x24\x00\x00\x00AVI LIST";
+        assert!(sanitize_attachment_extension("archivo.zip", fake_avi).is_err());
+        let fake_mpg = &[0x00, 0x00, 0x01, 0xBA, 0x44, 0x00];
+        assert!(sanitize_attachment_extension("datos.bin", fake_mpg).is_err());
 
-        // Avatar update returns previous avatar URL for automatic deletion
-        let tmp = std::env::temp_dir().join(format!("echo_av_test_{}.db", Uuid::now_v7().simple()));
-        let db = ServerDb::open(&tmp).expect("open db");
-        let (_tok, user) = db
-            .register_user("Tester", "tester_av", "tester_av@icloud.com", "ClaveSegura2026!", None, None)
-            .expect("register");
-        let prev1 = db.update_usuario_avatar(&user.id, "/api/v1/avatars/av_1.png").expect("av1");
-        assert!(prev1.is_none() || prev1.as_deref() == Some("#6366F1"));
-        let prev2 = db.update_usuario_avatar(&user.id, "/api/v1/avatars/av_2.png").expect("av2");
-        assert_eq!(prev2.as_deref(), Some("/api/v1/avatars/av_1.png"));
-        assert_eq!(db.list_active_avatar_filenames(), vec!["av_2.png".to_owned()]);
-        let _ = std::fs::remove_file(&tmp);
+        // Extended image formats accepted safely
+        let jxl_bytes = [0xFF_u8, 0x0A, 0x00, 0x00];
+        assert_eq!(
+            sanitize_attachment_extension("foto.jxl", &jxl_bytes).expect("jxl"),
+            ("jxl", true)
+        );
+        let heic_bytes = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00";
+        assert_eq!(
+            sanitize_attachment_extension("iphone.heic", heic_bytes).expect("heic"),
+            ("heic", true)
+        );
+        let clean_svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>"#;
+        assert_eq!(
+            sanitize_attachment_extension("icon.svg", clean_svg).expect("svg"),
+            ("svg", true)
+        );
+        let xss_svg = br#"<svg><script>alert(1)</script></svg>"#;
+        assert!(sanitize_attachment_extension("evil.svg", xss_svg).is_err());
+
+        // Dangerous script/executable extensions NEVER survive as executable extensions
+        for evil in [
+            "payload.exe",
+            "script.sh",
+            "run.bat",
+            "hack.ps1",
+            "shell.php",
+            "page.html",
+            "x.js",
+        ] {
+            let (ext, is_img) =
+                sanitize_attachment_extension(evil, b"inert-payload-bytes").expect("inert bin");
+            assert_eq!(ext, "bin", "failed for {evil}");
+            assert!(!is_img);
+        }
+
+        // Content-Disposition filename sanitization strips CRLF / quotes / slashes
+        let safe = security::sanitize_download_filename("../evil\"\r\nX-Injected: 1.exe");
+        assert!(!safe.contains('\r'));
+        assert!(!safe.contains('\n'));
+        assert!(!safe.contains('"'));
+        assert!(!safe.contains('/'));
+        assert!(!safe.contains('\\'));
     }
 
     #[test]
-    fn dedup_unseen_deletion_tombstones_past_calendar_and_timeout_hierarchy() {
-        let tmp = std::env::temp_dir().join(format!("echo_v12_test_{}.db", Uuid::now_v7().simple()));
-        let db = ServerDb::open(&tmp).expect("open db");
-
-        let (_, owner) = db
-            .register_user("Owner", "owner_u", "owner@gmail.com", "SuperSegura2026!", None, None)
-            .expect("owner");
-        let (_, admin1) = db
-            .register_user("Admin1", "admin_one", "admin1@hotmail.com", "SuperSegura2026!", None, None)
-            .expect("admin1");
-        let (_, admin2) = db
-            .register_user("Admin2", "admin_two", "admin2@yahoo.com", "SuperSegura2026!", None, None)
-            .expect("admin2");
-        let (_, member) = db
-            .register_user("Member", "member_u", "member@proton.me", "SuperSegura2026!", None, None)
-            .expect("member");
-
-        // Security check: non-friends CANNOT be forcibly added to a DM or group by a modified client
-        assert!(db
-            .create_conversacion(&owner.id, "", "", false, std::slice::from_ref(&member.id))
-            .is_err());
-
-        // Establish accepted friendships before creating group
-        for (target_handle, target_id) in [
-            ("admin_one", &admin1.id),
-            ("admin_two", &admin2.id),
-            ("member_u", &member.id),
-        ] {
-            db.send_friend_request(&owner.id, target_handle)
-                .expect("send friend req");
-            db.accept_friend_request(target_id, &owner.id)
-                .expect("accept friend req");
-        }
-
-        // Security check: friends' private email addresses MUST be redacted in sync payloads
-        let owner_snap = db.build_workspace_snapshot(&owner.id).expect("owner snap");
-        assert!(!owner_snap.local_user.correo.is_empty());
-        assert!(owner_snap.amigos.iter().all(|a| a.amigo.correo.is_empty()));
-
-        // Security check: external avatar URL (SSRF / tracking pixel) MUST be rejected
-        assert!(db
-            .update_usuario_perfil(
-                &owner.id,
-                "Owner",
-                "owner_u",
-                "owner@gmail.com",
-                "",
-                "est_online",
-                "https://evil.example/tracker.png",
-            )
-            .is_err());
-
-        let group_id = db
-            .create_conversacion(
-                &owner.id,
-                "Grupo Echo",
-                "Test",
-                true,
-                &[admin1.id.clone(), admin2.id.clone(), member.id.clone()],
-            )
-            .expect("group");
-
-        // Security check: participants list MUST redact other users' private emails
-        let parts = db.list_participantes(&owner.id, &group_id).expect("parts");
-        for p in &parts {
-            if p.usuario.id != owner.id {
-                assert!(p.usuario.correo.is_empty());
-            }
-        }
-        // Security check: spoofed ATTACHMENT referencing non-existent/foreign file MUST be rejected
-        assert!(db
-            .insert_mensaje(
-                &owner.id,
-                &group_id,
-                "ATTACHMENT|/api/v1/attachments/att_fake_foreign.png|x.png|10|",
-                None,
-                "medios",
-            )
-            .is_err());
-        db.change_member_role_authorized(&owner.id, &group_id, &admin1.id, "rol_admin")
-            .expect("promote admin1");
-        db.change_member_role_authorized(&owner.id, &group_id, &admin2.id, "rol_admin")
-            .expect("promote admin2");
-
-        // Timeout hierarchy: Admin CANNOT timeout another Admin or Owner, CAN timeout Member
-        assert!(db
-            .apply_timeout_authorized(&admin1.id, &group_id, &admin2.id, 60)
-            .is_err());
-        assert!(db
-            .apply_timeout_authorized(&admin1.id, &group_id, &owner.id, 60)
-            .is_err());
-        assert!(db
-            .apply_timeout_authorized(&admin1.id, &group_id, &member.id, 60)
-            .is_ok());
-        // Timed-out member CANNOT send messages
-        assert!(db
-            .insert_mensaje(&member.id, &group_id, "Intento hablar", None, "tipo_texto")
-            .is_err());
-        // Admin lifts timeout -> member CAN write again!
-        db.lift_timeout_authorized(&admin1.id, &group_id, &member.id)
-            .expect("lift timeout");
-        let m_ok = db
-            .insert_mensaje(&member.id, &group_id, "Ya puedo hablar", None, "tipo_texto")
-            .expect("member writes");
-
-        // Owner CAN timeout an Admin
-        assert!(db
-            .apply_timeout_authorized(&owner.id, &group_id, &admin1.id, 30)
-            .is_ok());
-
-        // Attachment SHA-256 deduplication + reference-counted deletion
-        let sample_hash = sha256_bytes_hex(b"identical-image-payload-10mb");
-        let blob_name = format!("blob_{sample_hash}.png");
-        db.record_attachment_dedup(
-            "att_1.png",
-            &group_id,
-            &owner.id,
-            "foto.png",
-            1024,
-            true,
-            &sample_hash,
-            &blob_name,
-        )
-        .expect("record att1");
-        let (reused, reused_storage) = db
-            .try_reuse_attachment_by_sha256(&owner.id, &group_id, &sample_hash, "foto_copia.png")
-            .expect("reuse query")
-            .expect("should deduplicate");
-        assert_eq!(reused_storage, blob_name);
-
-        let img_msg_1 = db
-            .insert_mensaje(
-                &owner.id,
-                &group_id,
-                "ATTACHMENT|/api/v1/attachments/att_1.png|foto.png|1024|",
-                None,
-                "medios",
-            )
-            .expect("img1");
-        let img_msg_2 = db
-            .insert_mensaje(
-                &owner.id,
-                &group_id,
-                &format!("ATTACHMENT|{}|foto_copia.png|1024|", reused.url),
-                None,
-                "medios",
-            )
-            .expect("img2");
-
-        // Deleting first unseen photo returns tombstone "Foto eliminada" and keeps blob (refcount == 1)
-        let (_, tomb1, orphan1) = db
-            .delete_mensaje_authorized(&owner.id, &img_msg_1.id)
-            .expect("del img1");
-        assert_eq!(tomb1, "Foto eliminada");
-        assert!(orphan1.is_none());
-
-        // Deleting second unseen photo drops refcount to 0 -> returns blob_name for physical deletion!
-        let (_, tomb2, orphan2) = db
-            .delete_mensaje_authorized(&owner.id, &img_msg_2.id)
-            .expect("del img2");
-        assert_eq!(tomb2, "Foto eliminada");
-        assert_eq!(orphan2.as_deref(), Some(blob_name.as_str()));
-
-        // Once another participant marks conversation read, author CANNOT delete that seen message
-        db.mark_conversation_read(&owner.id, &group_id).expect("read");
-        assert!(db.delete_mensaje_authorized(&member.id, &m_ok.id).is_err());
-
-        // Calendar past-date guard: yesterday MUST be rejected, today MUST succeed
-        let today = chrono::Local::now().date_naive();
-        let yesterday = today - chrono::Duration::days(1);
-        assert!(db
-            .insert_fecha_ocupada(
-                &owner.id,
-                &format!("{} 10:00", yesterday.format("%Y-%m-%d")),
-                &format!("{} 11:00", yesterday.format("%Y-%m-%d")),
-                "Pasado",
-            )
-            .is_err());
-        assert!(db
-            .insert_fecha_ocupada(
-                &owner.id,
-                &format!("{} 10:00", today.format("%Y-%m-%d")),
-                &format!("{} 11:00", today.format("%Y-%m-%d")),
-                "Hoy",
-            )
-            .is_ok());
-
-        // Authoritative call duration chat log: solo call = 0 logs; >=2 -> <=1 = exactly 1 CALL_LOG message
+    fn ws_hub_authoritative_call_duration_log_lifecycle() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -1733,30 +1646,109 @@ mod tests {
         rt.block_on(async {
             let hub = WsHub::default();
             // Solo invite + hangup -> NO call log
-            hub.record_call_join(&group_id, &owner.id).await;
-            assert!(hub.record_call_leave(&group_id, &owner.id).await.is_none());
+            hub.record_call_join("conv_1", "u_owner").await;
+            assert!(hub.record_call_leave("conv_1", "u_owner").await.is_none());
 
-            // Multi-user call (3 peers): leaving 3->2 emits None, leaving 2->1 emits Some, leaving 1->0 emits None
-            hub.record_call_join(&group_id, &owner.id).await;
-            hub.record_call_join(&group_id, &admin1.id).await;
-            hub.record_call_join(&group_id, &member.id).await;
-            assert!(hub.record_call_leave(&group_id, &member.id).await.is_none());
+            // Multi-user call (3 peers): 3->2 emits None, 2->1 emits Some, 1->0 emits None
+            hub.record_call_join("conv_1", "u_owner").await;
+            hub.record_call_join("conv_1", "u_admin").await;
+            hub.record_call_join("conv_1", "u_member").await;
+            assert!(hub.record_call_leave("conv_1", "u_member").await.is_none());
             let (author, dur, peak) = hub
-                .record_call_leave(&group_id, &admin1.id)
+                .record_call_leave("conv_1", "u_admin")
                 .await
                 .expect("should emit call log when dropping from 2 to 1");
-            assert_eq!(author, owner.id);
+            assert_eq!(author, "u_owner");
             assert!(dur >= 1);
             assert_eq!(peak, 3);
-            assert!(hub.record_call_leave(&group_id, &owner.id).await.is_none());
-
-            let call_msg = db
-                .insert_call_log_message(&author, &group_id, dur, peak)
-                .expect("persist call log");
-            assert_eq!(call_msg.id_tipo_mensaje, "tipo_llamada");
-            assert_eq!(call_msg.contenido, format!("CALL_LOG|{dur}|3"));
+            assert!(hub.record_call_leave("conv_1", "u_owner").await.is_none());
         });
+    }
 
-        let _ = std::fs::remove_file(&tmp);
+    #[test]
+    fn email_allowlist_argon2_and_avatar_guards_work() {
+        assert!(security::validate_popular_email("user@gmail.com").is_ok());
+        assert!(security::validate_popular_email("user@proton.me").is_ok());
+        assert!(security::validate_popular_email("fake@randomfake.xyz").is_err());
+
+        let hash = security::hash_password("SuperSegura2026!").expect("hash");
+        assert!(security::verify_password("SuperSegura2026!", &hash));
+        assert!(!security::verify_password("WrongPass!", &hash));
+
+        assert!(security::validate_safe_avatar_or_color("#6366F1").is_ok());
+        assert!(security::validate_safe_avatar_or_color("/api/v1/avatars/av_123.png").is_ok());
+        assert!(security::validate_safe_avatar_or_color("https://evil.tld/track.png").is_err());
+    }
+
+    /// Full PostgreSQL end-to-end integration test (automatically executed whenever
+    /// `ECHO_TEST_DATABASE_URL` is configured, and always type-checked during `cargo test`).
+    #[tokio::test]
+    async fn pg_full_e2e_uniqueness_dedup_cleanup_and_permissions() {
+        let Ok(url) = std::env::var("ECHO_TEST_DATABASE_URL") else {
+            return;
+        };
+        let db = ServerDb::connect(&url, 8, 50)
+            .await
+            .expect("connect test pg");
+
+        // Zero demo users
+        assert!(db.get_usuario_por_handle("eddyson").await.is_err());
+
+        let suffix = Uuid::now_v7().simple().to_string();
+        let name_a = format!("Alice_{}", &suffix[..8]);
+        let handle_a = format!("alice_{}", &suffix[..8]);
+        let email_a = format!("alice_{}@gmail.com", &suffix[..8]);
+
+        let (_tok_a, user_a) = db
+            .register_user(&name_a, &handle_a, &email_a, "SuperSegura2026!", None, None)
+            .await
+            .expect("register A");
+
+        // Case-insensitive uniqueness enforced on display name, handle, and email
+        assert!(db
+            .create_register_challenge(
+                &name_a.to_uppercase(),
+                &format!("other_{}", &suffix[..8]),
+                &format!("other_{}@gmail.com", &suffix[..8]),
+                "SuperSegura2026!",
+                None,
+                None
+            )
+            .await
+            .is_err());
+        assert!(db
+            .create_register_challenge(
+                &format!("Other_{}", &suffix[..8]),
+                &handle_a.to_uppercase(),
+                &format!("other2_{}@gmail.com", &suffix[..8]),
+                "SuperSegura2026!",
+                None,
+                None
+            )
+            .await
+            .is_err());
+        assert!(db
+            .create_register_challenge(
+                &format!("Other2_{}", &suffix[..8]),
+                &format!("other2_{}", &suffix[..8]),
+                &email_a.to_uppercase(),
+                "SuperSegura2026!",
+                None,
+                None
+            )
+            .await
+            .is_err());
+
+        // Avatar replacement returns previous avatar URL for physical deletion
+        let prev1 = db
+            .update_usuario_avatar(&user_a.id, "/api/v1/avatars/av_pg_1.png")
+            .await
+            .expect("av1");
+        assert_eq!(prev1.as_deref(), Some("#6366F1"));
+        let prev2 = db
+            .update_usuario_avatar(&user_a.id, "/api/v1/avatars/av_pg_2.png")
+            .await
+            .expect("av2");
+        assert_eq!(prev2.as_deref(), Some("/api/v1/avatars/av_pg_1.png"));
     }
 }

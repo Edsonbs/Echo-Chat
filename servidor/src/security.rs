@@ -348,7 +348,8 @@ pub fn is_video_payload(ext: &str, raw_bytes: &[u8]) -> bool {
     if matches!(
         ext,
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp" | "3g2" | "mpg"
-            | "mpeg" | "ogv" | "ts" | "mts" | "m2ts" | "vob" | "rmvb"
+            | "mpeg" | "ogv" | "ts" | "mts" | "m2ts" | "vob" | "rmvb" | "rm" | "asf" | "divx"
+            | "f4v" | "h264" | "h265" | "hevc" | "m2v" | "mxf" | "nut" | "qt" | "svi" | "y4m"
     ) {
         return true;
     }
@@ -362,6 +363,37 @@ pub fn is_video_payload(ext: &str, raw_bytes: &[u8]) -> bool {
     }
     // FLV header
     if raw_bytes.len() >= 4 && &raw_bytes[0..3] == b"FLV" && raw_bytes[3] == 0x01 {
+        return true;
+    }
+    // ASF / WMV GUID header
+    if raw_bytes.len() >= 16
+        && raw_bytes[0..16]
+            == [
+                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00,
+                0x62, 0xCE, 0x6C,
+            ]
+    {
+        return true;
+    }
+    // MPEG-PS / MPEG-1/2 pack & sequence start codes
+    if raw_bytes.len() >= 4
+        && (raw_bytes[0..4] == [0x00, 0x00, 0x01, 0xBA]
+            || raw_bytes[0..4] == [0x00, 0x00, 0x01, 0xB3])
+    {
+        return true;
+    }
+    // Ogg container carrying Theora / Dirac / Ogg Skeleton video stream
+    let head = &raw_bytes[..raw_bytes.len().min(64)];
+    if head.len() >= 36
+        && &head[0..4] == b"OggS"
+        && (head.windows(7).any(|w| w == b"\x80theora")
+            || head.windows(5).any(|w| w == b"BBCD\0")
+            || head.windows(8).any(|w| w == b"fishead\0"))
+    {
+        return true;
+    }
+    // YUV4MPEG2 raw video header
+    if raw_bytes.len() >= 9 && &raw_bytes[0..9] == b"YUV4MPEG2" {
         return true;
     }
     // ISOBMFF ftyp box: distinguish HEIC/JXL images from MP4/MOV/3GP videos!
@@ -385,12 +417,31 @@ pub fn is_video_payload(ext: &str, raw_bytes: &[u8]) -> bool {
                 | b"3gp6"
                 | b"3g2a"
                 | b"dash"
+                | b"MSNV"
+                | b"NDXC"
+                | b"f4v "
         );
         if is_video_brand {
             return true;
         }
     }
     false
+}
+
+/// Sanitizes an attachment filename for safe inclusion inside HTTP `Content-Disposition` headers
+/// (strips control chars, CRLF injection, quotes, and path separators).
+#[must_use]
+pub fn sanitize_download_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\\' | '/' | '\0'))
+        .take(120)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "archivo.bin".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 /// Validates SVG bytes against active scripting / XSS vectors (`<script`, `javascript:`, inline `on*=` handlers).

@@ -60,6 +60,7 @@ where
     height: Length,
     padding: Padding,
     clip: bool,
+    hover_scale_enabled: bool,
     class: Theme::Class<'a>,
 }
 
@@ -80,8 +81,17 @@ where
             height: size.height.fluid(),
             padding: DEFAULT_PADDING,
             clip: false,
+            hover_scale_enabled: true,
             class: Theme::default(),
         }
+    }
+
+    /// Disables outward hover scale expansion (retaining smooth hover styling and tactile press
+    /// feedback) for buttons nested tightly inside clipped scrollables or pill switch tracks.
+    #[must_use]
+    pub const fn no_hover_scale(mut self) -> Self {
+        self.hover_scale_enabled = false;
+        self
     }
 
     /// Sets the width of the button.
@@ -182,12 +192,16 @@ impl Default for TactileState {
 }
 
 impl TactileState {
-    fn target_params(&self, bounds: Rectangle, enabled: bool) -> (f32, f32) {
+    fn target_params(&self, bounds: Rectangle, enabled: bool, hover_scale: bool) -> (f32, f32) {
         if !enabled {
             return (1.0, 0.0);
         }
         let max_dim = bounds.width.max(bounds.height).max(24.0);
-        let hover_boost = (3.4 / max_dim).clamp(0.011, 0.044);
+        let hover_boost = if hover_scale {
+            (3.4 / max_dim).clamp(0.011, 0.044)
+        } else {
+            0.0
+        };
         let press_shrink = (4.8 / max_dim).clamp(0.022, 0.064);
 
         let visually_pressed = self.is_pressed || self.release_flash_secs > 0.0;
@@ -200,15 +214,15 @@ impl TactileState {
         }
     }
 
-    fn needs_animation(&self, bounds: Rectangle, enabled: bool) -> bool {
-        let (target_scale, target_press) = self.target_params(bounds, enabled);
+    fn needs_animation(&self, bounds: Rectangle, enabled: bool, hover_scale: bool) -> bool {
+        let (target_scale, target_press) = self.target_params(bounds, enabled, hover_scale);
         self.release_flash_secs > 0.0
             || (self.scale - target_scale).abs() > 0.000_5
             || self.scale_vel.abs() > 0.003
             || (self.press_t - target_press).abs() > 0.004
     }
 
-    fn step(&mut self, now: Instant, bounds: Rectangle, enabled: bool) -> bool {
+    fn step(&mut self, now: Instant, bounds: Rectangle, enabled: bool, hover_scale: bool) -> bool {
         let dt = self.last_tick.map_or(1.0 / 360.0, |prev| {
             now.saturating_duration_since(prev)
                 .as_secs_f32()
@@ -220,7 +234,7 @@ impl TactileState {
             self.release_flash_secs = (self.release_flash_secs - dt).max(0.0);
         }
 
-        let (target_scale, target_press) = self.target_params(bounds, enabled);
+        let (target_scale, target_press) = self.target_params(bounds, enabled, hover_scale);
 
         // Smooth asymmetric spring for scale: snappy feel without feeling abrupt (~110–160 ms)
         let omega = if target_press > 0.5 { 30.0_f32 } else { 25.0_f32 };
@@ -232,7 +246,7 @@ impl TactileState {
             self.scale_vel += accel * sub_dt;
             self.scale += self.scale_vel * sub_dt;
         }
-        self.scale = self.scale.clamp(0.90, 1.08);
+        self.scale = self.scale.clamp(0.90, if hover_scale { 1.08 } else { 1.0 });
 
         // Smooth exponential ease for press dimming (fast darken on press, gentle brighten on release)
         let press_speed = if target_press > self.press_t {
@@ -243,7 +257,7 @@ impl TactileState {
         let alpha = 1.0 - (-press_speed * dt).exp();
         self.press_t = (self.press_t + (target_press - self.press_t) * alpha).clamp(0.0, 1.0);
 
-        if self.needs_animation(bounds, enabled) {
+        if self.needs_animation(bounds, enabled, hover_scale) {
             true
         } else {
             self.scale = target_scale;
@@ -348,19 +362,22 @@ where
 
         let bounds = layout.bounds();
         let enabled = self.on_press.is_some();
+        let hover_scale = self.hover_scale_enabled;
         let over = enabled && cursor.is_over(bounds);
         let state = tree.state.downcast_mut::<TactileState>();
 
         if state.is_hovered != over {
             state.is_hovered = over;
-            if state.needs_animation(bounds, enabled) {
+            if state.needs_animation(bounds, enabled, hover_scale) {
                 shell.request_redraw(window::RedrawRequest::NextFrame);
             }
         }
 
         match event {
             Event::Window(window::Event::RedrawRequested(now)) => {
-                if state.needs_animation(bounds, enabled) && state.step(now, bounds, enabled) {
+                if state.needs_animation(bounds, enabled, hover_scale)
+                    && state.step(now, bounds, enabled, hover_scale)
+                {
                     shell.request_redraw(window::RedrawRequest::NextFrame);
                 }
             }

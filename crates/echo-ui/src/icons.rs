@@ -208,8 +208,9 @@ impl Icon {
 
     /// Renders this icon at `size_px` tinted with `color`.
     ///
-    /// Uses true 4× MSAA GPU vector [`Canvas`] rendering for [`Icon::Smile`] and [`Icon::Video`]
-    /// so thin circles and sharp camera geometry stay 100% undistorted at any DPI scale or hover zoom.
+    /// Uses true 4× MSAA GPU vector [`Canvas`] rendering for [`Icon::Smile`], [`Icon::Video`],
+    /// and [`Icon::Paperclip`] so thin curves, diagonal rails, and sharp geometry stay 100%
+    /// undistorted at any DPI scale, both at rest and on hover.
     #[must_use]
     pub fn view<'a, Message: 'a>(self, size_px: f32, color: Color) -> Element<'a, Message> {
         match self {
@@ -222,6 +223,13 @@ impl Icon {
             .into(),
             Self::Video => Canvas::new(VectorIconCanvas {
                 kind: VectorIconKind::Video,
+                color,
+            })
+            .width(Length::Fixed(size_px))
+            .height(Length::Fixed(size_px))
+            .into(),
+            Self::Paperclip => Canvas::new(VectorIconCanvas {
+                kind: VectorIconKind::Paperclip,
                 color,
             })
             .width(Length::Fixed(size_px))
@@ -243,6 +251,7 @@ impl Icon {
 enum VectorIconKind {
     Smile,
     Video,
+    Paperclip,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -320,6 +329,57 @@ impl<Message> canvas::Program<Message> for VectorIconCanvas {
                     b.close();
                 });
                 frame.stroke(&lens, stroke);
+            }
+            VectorIconKind::Paperclip => {
+                // Crisp 45°-rotated Lucide-style paperclip rendered with 4x MSAA vector curves
+                // so diagonal parallel rails stay razor-sharp both at rest and on hover.
+                let cos45 = std::f32::consts::FRAC_1_SQRT_2;
+                let sin45 = -std::f32::consts::FRAC_1_SQRT_2;
+                let rot = |u: f32, v: f32| {
+                    let nx = 0.50 + u * cos45 - v * sin45;
+                    let ny = 0.50 + u * sin45 + v * cos45;
+                    pt(nx, ny)
+                };
+
+                let clip = Path::new(|b| {
+                    // Start near top-left of outer upper rail
+                    b.move_to(rot(-0.18, -0.17));
+                    b.line_to(rot(0.20, -0.17));
+
+                    // Right outer semicircular bend (center (0.20, 0.0), r = 0.17, -90° -> +90°)
+                    for step in 1..=12 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let ang = -std::f32::consts::FRAC_PI_2
+                            + std::f32::consts::PI * (step as f32 / 12.0);
+                        b.line_to(rot(0.20 + 0.17 * ang.cos(), 0.17 * ang.sin()));
+                    }
+
+                    // Bottom outer straight rail
+                    b.line_to(rot(-0.22, 0.17));
+
+                    // Left semicircular bend (center (-0.22, 0.04), r = 0.13, +90° -> +270°)
+                    for step in 1..=12 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let ang = std::f32::consts::FRAC_PI_2
+                            + std::f32::consts::PI * (step as f32 / 12.0);
+                        b.line_to(rot(-0.22 + 0.13 * ang.cos(), 0.04 + 0.13 * ang.sin()));
+                    }
+
+                    // Inner upper straight rail
+                    b.line_to(rot(0.16, -0.09));
+
+                    // Inner right semicircular bend (center (0.16, -0.015), r = 0.075, -90° -> +90°)
+                    for step in 1..=10 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let ang = -std::f32::consts::FRAC_PI_2
+                            + std::f32::consts::PI * (step as f32 / 10.0);
+                        b.line_to(rot(0.16 + 0.075 * ang.cos(), -0.015 + 0.075 * ang.sin()));
+                    }
+
+                    // Innermost return bar
+                    b.line_to(rot(-0.12, 0.06));
+                });
+                frame.stroke(&clip, stroke);
             }
         }
 

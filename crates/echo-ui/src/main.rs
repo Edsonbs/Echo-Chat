@@ -49,6 +49,14 @@ fn main() -> iced::Result {
     // asynchronously in the background without blocking startup.
     echo_ui::updater::spawn_startup_cleanup();
 
+    let app_window_icon = image::load_from_memory(echo_ui::APP_ICON_PNG)
+        .ok()
+        .and_then(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            window::icon::from_rgba(rgba.into_raw(), w, h).ok()
+        });
+
     iced::application(EchoApp::title, EchoApp::update, EchoApp::view)
         .subscription(EchoApp::subscription)
         .theme(EchoApp::theme)
@@ -56,6 +64,7 @@ fn main() -> iced::Result {
             size: Size::new(1440.0, 900.0),
             min_size: Some(Size::new(360.0, 540.0)),
             resizable: true,
+            icon: app_window_icon,
             ..window::Settings::default()
         })
         .antialiasing(true)

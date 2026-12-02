@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# --- Etapa 1: Compilación nativa optimizada en Rust (no queda en la imagen final) ---
+# --- Etapa 1: Compilación nativa optimizada en Rust (con caché de dependencias) ---
 FROM rust:slim-bookworm AS builder
 WORKDIR /app
 
@@ -8,14 +8,18 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# Copiamos manifiesto, lockfile (si existe) y código fuente
-COPY Cargo.toml Cargo.lock* ./
-COPY src ./src
+# 1) Precompilamos solo dependencias (sqlx, tokio, axum, argon2, rustls) para reutilizar la caché de Docker
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && cargo build --release \
+    && rm -rf src target/release/echo-server target/release/deps/echo_server*
 
-# Compilación release (LTO + strip definidos en Cargo.toml)
+# 2) Copiamos el código real y compilamos el binario final (LTO + strip definidos en Cargo.toml)
+COPY src ./src
 RUN cargo build --release
 
-# --- Etapa 2: Imagen final mínima y endurecida (~25 MB, usuario sin privilegios) ---
+# --- Etapa 2: Imagen final mínima y endurecida (~30 MB, 100% Rust puro sin libpq ni OpenSSL) ---
 FROM debian:bookworm-slim
 
 RUN apt-get update \

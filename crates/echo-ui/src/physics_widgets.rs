@@ -1050,3 +1050,817 @@ where
         Self::new(pop)
     }
 }
+
+/// Anchoring position inside a viewport for [`EdgeSlideOverlay`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EdgeSlideAnchor {
+    /// Compact banner anchored in the top-left corner, sliding smoothly from/to the top edge.
+    TopLeft {
+        /// Horizontal margin from left edge.
+        pad_x: f32,
+        /// Vertical margin from top edge.
+        pad_y: f32,
+    },
+    /// Minimalist reveal chevron centered along the top edge, sliding smoothly from/to the top edge.
+    TopCenter {
+        /// Vertical margin from top edge.
+        pad_y: f32,
+    },
+    /// Minimalist reveal chevron centered along the bottom edge, sliding smoothly from/to the bottom edge.
+    BottomCenter {
+        /// Vertical margin from bottom edge.
+        pad_y: f32,
+    },
+}
+
+/// Edge hover trigger band with enter/leave hysteresis (zero per-pixel message spam!).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EdgeHoverZone {
+    /// Triggers when cursor enters the top `enter_px` band and leaves past `leave_px`.
+    Top {
+        /// Distance from top edge to reveal.
+        enter_px: f32,
+        /// Distance from top edge to stay revealed (hysteresis).
+        leave_px: f32,
+    },
+    /// Triggers when cursor enters the bottom `enter_px` band and leaves past `leave_px`.
+    Bottom {
+        /// Distance from bottom edge to reveal.
+        enter_px: f32,
+        /// Distance from bottom edge to stay revealed (hysteresis).
+        leave_px: f32,
+    },
+}
+
+/// Floating GPU-animated edge slide overlay (supporting bouncy overshoot `progress > 1.0`,
+/// dedicated top-layer rendering above any underlying `Canvas` video, click-through outside the
+/// compact child rect, and optional hysteresis edge-hover detection).
+#[allow(missing_debug_implementations)]
+pub struct EdgeSlideOverlay<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+    anchor: EdgeSlideAnchor,
+    progress: f32,
+    hover_trigger: Option<(EdgeHoverZone, bool, fn(bool) -> Message)>,
+}
+
+impl<'a, Message, Theme, Renderer> EdgeSlideOverlay<'a, Message, Theme, Renderer> {
+    /// Creates a new floating edge-sliding overlay for `content`.
+    #[must_use]
+    pub fn new(
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+        anchor: EdgeSlideAnchor,
+        progress: f32,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            anchor,
+            progress,
+            hover_trigger: None,
+        }
+    }
+
+    /// Attaches a zero-spam edge hover detector that publishes `on_change(bool)` ONLY when the
+    /// cursor crosses into or out of `zone`.
+    #[must_use]
+    pub fn with_hover_trigger(
+        mut self,
+        zone: EdgeHoverZone,
+        currently_revealed: bool,
+        on_change: fn(bool) -> Message,
+    ) -> Self {
+        self.hover_trigger = Some((zone, currently_revealed, on_change));
+        self
+    }
+
+    #[inline]
+    fn visual_offset_y(&self, child_h: f32) -> f32 {
+        match self.anchor {
+            EdgeSlideAnchor::TopLeft { pad_y, .. } | EdgeSlideAnchor::TopCenter { pad_y } => {
+                let travel = child_h + pad_y + 20.0;
+                -(1.0 - self.progress) * travel
+            }
+            EdgeSlideAnchor::BottomCenter { pad_y } => {
+                let travel = child_h + pad_y + 20.0;
+                (1.0 - self.progress) * travel
+            }
+        }
+    }
+
+    #[inline]
+    fn shifted_cursor(cursor: mouse::Cursor, offset_y: f32) -> mouse::Cursor {
+        match cursor {
+            mouse::Cursor::Available(p) => {
+                mouse::Cursor::Available(Point::new(p.x, p.y - offset_y))
+            }
+            mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
+        }
+    }
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for EdgeSlideOverlay<'_, Message, Theme, Renderer>
+where
+    Renderer: CoreRenderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let max_sz = limits.max();
+        let loose = layout::Limits::new(Size::ZERO, max_sz);
+        let mut child_node = self
+            .content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, &loose);
+        let c_sz = child_node.size();
+
+        let (x, y) = match self.anchor {
+            EdgeSlideAnchor::TopLeft { pad_x, pad_y } => (pad_x, pad_y),
+            EdgeSlideAnchor::TopCenter { pad_y } => {
+                (((max_sz.width - c_sz.width) * 0.5).max(0.0), pad_y)
+            }
+            EdgeSlideAnchor::BottomCenter { pad_y } => (
+                ((max_sz.width - c_sz.width) * 0.5).max(0.0),
+                (max_sz.height - c_sz.height - pad_y).max(0.0),
+            ),
+        };
+        child_node = child_node.move_to(Point::new(x, y));
+        layout::Node::with_children(max_sz, vec![child_node])
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if self.progress > 0.04 {
+            if let Some(child_layout) = layout.children().next() {
+                self.content
+                    .as_widget()
+                    .operate(&mut tree.children[0], child_layout, renderer, operation);
+            }
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        let bounds = layout.bounds();
+
+        // 1. Edge hover zone detection (publishes ONLY on false <-> true transitions!)
+        if let Some((zone, currently_revealed, make_msg)) = self.hover_trigger {
+            match event {
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    let inside = if let Some(p) = cursor.position() {
+                        let in_x = p.x >= bounds.x && p.x <= bounds.x + bounds.width;
+                        match zone {
+                            EdgeHoverZone::Top { enter_px, leave_px } => {
+                                let thresh = if currently_revealed {
+                                    leave_px
+                                } else {
+                                    enter_px
+                                };
+                                in_x && p.y >= bounds.y && p.y <= bounds.y + thresh
+                            }
+                            EdgeHoverZone::Bottom { enter_px, leave_px } => {
+                                let thresh = if currently_revealed {
+                                    leave_px
+                                } else {
+                                    enter_px
+                                };
+                                in_x
+                                    && p.y <= bounds.y + bounds.height
+                                    && p.y >= bounds.y + bounds.height - thresh
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if inside != currently_revealed {
+                        shell.publish(make_msg(inside));
+                    }
+                }
+                Event::Mouse(mouse::Event::CursorLeft) => {
+                    if currently_revealed {
+                        shell.publish(make_msg(false));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if self.progress <= 0.04 {
+            return event::Status::Ignored;
+        }
+
+        let Some(child_layout) = layout.children().next() else {
+            return event::Status::Ignored;
+        };
+        let c_bounds = child_layout.bounds();
+        let offset_y = self.visual_offset_y(c_bounds.height);
+        let shifted = Self::shifted_cursor(cursor, offset_y);
+        let over_child = shifted.is_over(c_bounds);
+
+        let child_status = self.content.as_widget_mut().on_event(
+            &mut tree.children[0],
+            event.clone(),
+            child_layout,
+            shifted,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if child_status == event::Status::Captured {
+            return event::Status::Captured;
+        }
+
+        // Prevent clicks / scroll on the floating banner's body from leaking to video pan/zoom underneath
+        if over_child
+            && matches!(
+                event,
+                Event::Mouse(
+                    mouse::Event::ButtonPressed(_)
+                        | mouse::Event::ButtonReleased(_)
+                        | mouse::Event::WheelScrolled { .. }
+                )
+            )
+        {
+            return event::Status::Captured;
+        }
+
+        event::Status::Ignored
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if self.progress <= 0.04 {
+            return mouse::Interaction::None;
+        }
+        let Some(child_layout) = layout.children().next() else {
+            return mouse::Interaction::None;
+        };
+        let c_bounds = child_layout.bounds();
+        let offset_y = self.visual_offset_y(c_bounds.height);
+        let shifted = Self::shifted_cursor(cursor, offset_y);
+        if !shifted.is_over(c_bounds) {
+            return mouse::Interaction::None;
+        }
+        self.content
+            .as_widget()
+            .mouse_interaction(&tree.children[0], child_layout, shifted, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        if self.progress <= 0.01 {
+            return;
+        }
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
+        let bounds = layout.bounds();
+        let c_bounds = child_layout.bounds();
+        let offset_y = self.visual_offset_y(c_bounds.height);
+        let shifted = Self::shifted_cursor(cursor, offset_y);
+
+        // Render in its own dedicated layer clipped to `bounds` so card backgrounds ALWAYS paint
+        // strictly above any underlying zoomed video Canvas!
+        renderer.with_layer(bounds, |renderer| {
+            renderer.with_transformation(Transformation::translate(0.0, offset_y), |renderer| {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    shifted,
+                    &bounds,
+                );
+            });
+        });
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        if self.progress <= 0.04 {
+            return None;
+        }
+        let child_layout = layout.children().next()?;
+        let offset_y = self.visual_offset_y(child_layout.bounds().height);
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            translation + Vector::new(0.0, offset_y),
+        )
+    }
+}
+
+impl<'a, Message, Theme, Renderer> From<EdgeSlideOverlay<'a, Message, Theme, Renderer>>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: CoreRenderer + 'a,
+{
+    fn from(w: EdgeSlideOverlay<'a, Message, Theme, Renderer>) -> Self {
+        Self::new(w)
+    }
+}
+
+/// Smoothly collapsible bottom dock container that animates its own layout height (`0 -> full`)
+/// while sliding its content down/up from the bottom edge with a silky mini-bounce (`progress > 1.0`),
+/// letting the Call Room mosaic above simultaneously expand and reclaim 100% of the vertical space!
+#[allow(missing_debug_implementations)]
+pub struct CollapsibleBottomSlide<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+    progress: f32,
+    top_gap: f32,
+}
+
+impl<'a, Message, Theme, Renderer> CollapsibleBottomSlide<'a, Message, Theme, Renderer> {
+    /// Creates a smoothly collapsible bottom dock wrapper.
+    #[must_use]
+    pub fn new(
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+        progress: f32,
+        top_gap: f32,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            progress,
+            top_gap,
+        }
+    }
+
+    #[inline]
+    fn visual_offset_y(&self, child_h: f32) -> f32 {
+        (1.0 - self.progress) * (child_h + self.top_gap + 14.0)
+    }
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for CollapsibleBottomSlide<'_, Message, Theme, Renderer>
+where
+    Renderer: CoreRenderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let max_sz = limits.max();
+        let child_limits = layout::Limits::new(Size::ZERO, Size::new(max_sz.width, max_sz.height));
+        let mut child_node = self
+            .content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, &child_limits);
+        let c_sz = child_node.size();
+
+        let clamped_t = self.progress.clamp(0.0, 1.0);
+        let total_natural_h = c_sz.height + self.top_gap;
+        let allocated_h = if clamped_t <= 0.005 {
+            0.0
+        } else {
+            total_natural_h * clamped_t
+        };
+
+        child_node = child_node.move_to(Point::new(0.0, self.top_gap));
+        layout::Node::with_children(Size::new(max_sz.width, allocated_h), vec![child_node])
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if self.progress > 0.05 {
+            if let Some(child_layout) = layout.children().next() {
+                self.content
+                    .as_widget()
+                    .operate(&mut tree.children[0], child_layout, renderer, operation);
+            }
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        if self.progress <= 0.05 {
+            return event::Status::Ignored;
+        }
+        let Some(child_layout) = layout.children().next() else {
+            return event::Status::Ignored;
+        };
+        let offset_y = self.visual_offset_y(child_layout.bounds().height);
+        let shifted = match cursor {
+            mouse::Cursor::Available(p) => {
+                mouse::Cursor::Available(Point::new(p.x, p.y - offset_y))
+            }
+            mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
+        };
+        self.content.as_widget_mut().on_event(
+            &mut tree.children[0],
+            event,
+            child_layout,
+            shifted,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        )
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if self.progress <= 0.05 {
+            return mouse::Interaction::None;
+        }
+        let Some(child_layout) = layout.children().next() else {
+            return mouse::Interaction::None;
+        };
+        let offset_y = self.visual_offset_y(child_layout.bounds().height);
+        let shifted = match cursor {
+            mouse::Cursor::Available(p) => {
+                mouse::Cursor::Available(Point::new(p.x, p.y - offset_y))
+            }
+            mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
+        };
+        self.content
+            .as_widget()
+            .mouse_interaction(&tree.children[0], child_layout, shifted, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if self.progress <= 0.01 {
+            return;
+        }
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
+        let bounds = layout.bounds();
+        let offset_y = self.visual_offset_y(child_layout.bounds().height);
+        let shifted = match cursor {
+            mouse::Cursor::Available(p) => {
+                mouse::Cursor::Available(Point::new(p.x, p.y - offset_y))
+            }
+            mouse::Cursor::Unavailable => mouse::Cursor::Unavailable,
+        };
+
+        // Allow subtle upward mini-bounce overshoot (`progress > 1.0`) without clipping the top border,
+        // while keeping bottom edge cleanly clipped during hide/show slide.
+        let clip_rect = if self.progress >= 0.98 {
+            Rectangle {
+                x: bounds.x - 4.0,
+                y: (bounds.y - 24.0).max(viewport.y),
+                width: bounds.width + 8.0,
+                height: bounds.height + 28.0,
+            }
+        } else {
+            Rectangle {
+                x: bounds.x - 4.0,
+                y: bounds.y,
+                width: bounds.width + 8.0,
+                height: bounds.height.max(1.0),
+            }
+        };
+
+        renderer.with_layer(clip_rect, |renderer| {
+            renderer.with_transformation(Transformation::translate(0.0, offset_y), |renderer| {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    shifted,
+                    &clip_rect,
+                );
+            });
+        });
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        if self.progress <= 0.05 {
+            return None;
+        }
+        let child_layout = layout.children().next()?;
+        let offset_y = self.visual_offset_y(child_layout.bounds().height);
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child_layout,
+            renderer,
+            translation + Vector::new(0.0, offset_y),
+        )
+    }
+}
+
+impl<'a, Message, Theme, Renderer> From<CollapsibleBottomSlide<'a, Message, Theme, Renderer>>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: CoreRenderer + 'a,
+{
+    fn from(w: CollapsibleBottomSlide<'a, Message, Theme, Renderer>) -> Self {
+        Self::new(w)
+    }
+}
+
+/// Completely opaque full-viewport backdrop barrier (pure `#000000` black by default) that renders
+/// its child in an isolated top GPU layer and swallows EVERY unhandled mouse click, hover, wheel,
+/// and cursor-interaction event so ZERO underlying workspace widgets can ever be seen or triggered.
+#[allow(missing_debug_implementations)]
+pub struct OpaqueStageBarrier<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+    bg_color: Color,
+}
+
+impl<'a, Message, Theme, Renderer> OpaqueStageBarrier<'a, Message, Theme, Renderer> {
+    /// Wraps `content` in an opaque event-blocking barrier filled with `bg_color`.
+    #[must_use]
+    pub fn new(
+        content: impl Into<Element<'a, Message, Theme, Renderer>>,
+        bg_color: Color,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            bg_color,
+        }
+    }
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for OpaqueStageBarrier<'_, Message, Theme, Renderer>
+where
+    Renderer: CoreRenderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let max_sz = limits.max();
+        let child = self
+            .content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(max_sz, vec![child])
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content
+                .as_widget()
+                .operate(&mut tree.children[0], child_layout, renderer, operation);
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        let child_status = if let Some(child_layout) = layout.children().next() {
+            self.content.as_widget_mut().on_event(
+                &mut tree.children[0],
+                event.clone(),
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            )
+        } else {
+            event::Status::Ignored
+        };
+        if child_status == event::Status::Captured {
+            return event::Status::Captured;
+        }
+        // Swallow EVERY mouse event inside the opaque stage so lower Stack layers NEVER receive
+        // clicks, drags, wheel scrolls, or hover highlights!
+        if cursor.is_over(layout.bounds()) && matches!(event, Event::Mouse(_)) {
+            return event::Status::Captured;
+        }
+        event::Status::Ignored
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let child_int = layout.children().next().map_or(mouse::Interaction::None, |c| {
+            self.content
+                .as_widget()
+                .mouse_interaction(&tree.children[0], c, cursor, viewport, renderer)
+        });
+        if child_int != mouse::Interaction::None {
+            child_int
+        } else if cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Idle
+        } else {
+            mouse::Interaction::None
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        renderer.with_layer(bounds, |renderer| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                },
+                Background::Color(self.bg_color),
+            );
+            if let Some(child_layout) = layout.children().next() {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    cursor,
+                    &bounds,
+                );
+            }
+        });
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let child_layout = layout.children().next()?;
+        self.content
+            .as_widget_mut()
+            .overlay(&mut tree.children[0], child_layout, renderer, translation)
+    }
+}
+
+impl<'a, Message, Theme, Renderer> From<OpaqueStageBarrier<'a, Message, Theme, Renderer>>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: CoreRenderer + 'a,
+{
+    fn from(w: OpaqueStageBarrier<'a, Message, Theme, Renderer>) -> Self {
+        Self::new(w)
+    }
+}

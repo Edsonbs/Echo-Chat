@@ -12,6 +12,8 @@
 .env
 .env.*
 !.env.example
+docker-compose.override.yml
+*.dump
 *.pem
 *.key
 *.crt

@@ -6,7 +6,10 @@ use std::time::Instant;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{
-    column, container, image as iced_image, row, svg, text, Space,
+    column, container, image as iced_image, row, stack, svg, text, Space,
+};
+use crate::physics_widgets::{
+    EdgeHoverZone, EdgeSlideAnchor, EdgeSlideOverlay, OpaqueStageBarrier,
 };
 use crate::tactile_button::button;
 use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
@@ -464,39 +467,53 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         .iter()
         .find(|p| p.user_id == state.local_user.id)
         .is_some_and(|p| p.is_muted);
-    let zoom_pct = (state.call_fullscreen_zoom * 100.0).round();
+    let zoom_pct = (state.call_fullscreen_zoom.max(1.0) * 100.0).round();
 
-    let mut top_row = row![
-        Icon::ScreenShare.view(16.0, ACCENT_RESONANCE_CYAN),
-        Space::with_width(8),
+    // Compact top-left banner header: stream title + minimalist hide-up chevron (`⌃`)
+    let hide_banner_btn = button(
+        container(Icon::ChevronUp.view(14.0, TEXT_PRIMARY))
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(subtle_pill_button_style(false))
+    .on_press(EchoUiMessage::SetCallFullscreenBannerVisible(false));
+
+    let header_line = row![
+        Icon::ScreenShare.view(15.0, ACCENT_RESONANCE_CYAN),
+        Space::with_width(6),
         column![
-            text(title).size(13).color(TEXT_PRIMARY),
+            text(title).size(12).color(TEXT_PRIMARY),
             text(if has_paired_stream {
                 format!("{subtitle} | Arrastra o redimensiona la ventana PiP")
             } else {
                 subtitle
             })
-            .size(11)
+            .size(10)
             .color(TEXT_MUTED),
         ]
         .spacing(1),
-        Space::with_width(Length::Fill),
+        Space::with_width(12),
+        hide_banner_btn,
     ]
-    .spacing(6)
     .align_y(Alignment::Center);
 
+    let mut controls_row = row![].spacing(5).align_y(Alignment::Center);
+
     if has_paired_stream {
-        top_row = top_row
+        controls_row = controls_row
             .push(
                 button(
                     row![
-                        Icon::Swap.view(13.0, ACCENT_RESONANCE_CYAN),
-                        Space::with_width(5),
+                        Icon::Swap.view(12.0, ACCENT_RESONANCE_CYAN),
+                        Space::with_width(4),
                         text("Intercambiar").size(11),
                     ]
                     .align_y(Alignment::Center),
                 )
-                .padding([6, 11])
+                .padding([5, 10])
                 .style(subtle_pill_button_style(state.call_pip.swapped))
                 .on_press(EchoUiMessage::SwapFullscreenAndPip),
             )
@@ -504,11 +521,11 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 button(
                     row![
                         if state.call_pip.hidden {
-                            Icon::Eye.view(13.0, INDIGO_400)
+                            Icon::Eye.view(12.0, INDIGO_400)
                         } else {
-                            Icon::EyeOff.view(13.0, TEXT_MUTED)
+                            Icon::EyeOff.view(12.0, TEXT_MUTED)
                         },
-                        Space::with_width(5),
+                        Space::with_width(4),
                         text(if state.call_pip.hidden {
                             "Mostrar PiP"
                         } else {
@@ -518,23 +535,22 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                     ]
                     .align_y(Alignment::Center),
                 )
-                .padding([6, 11])
+                .padding([5, 10])
                 .style(subtle_pill_button_style(!state.call_pip.hidden))
                 .on_press(EchoUiMessage::TogglePipHidden),
             )
             .push(
                 button(text("PiP −").size(11))
-                    .padding([6, 9])
+                    .padding([5, 8])
                     .style(subtle_pill_button_style(false))
                     .on_press(EchoUiMessage::PipResizeTo(state.call_pip.width_px - 44.0)),
             )
             .push(
                 button(text("PiP +").size(11))
-                    .padding([6, 9])
+                    .padding([5, 8])
                     .style(subtle_pill_button_style(false))
                     .on_press(EchoUiMessage::PipResizeTo(state.call_pip.width_px + 44.0)),
-            )
-            .push(Space::with_width(4));
+            );
     }
 
     if let CallFullscreenTarget::RemoteScreen(uid) = target {
@@ -542,16 +558,16 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             .remote_screen_tiles
             .get(uid)
             .is_some_and(|t| t.audio_muted);
-        top_row = top_row
+        controls_row = controls_row
             .push(
                 button(
                     row![
                         if stream_muted {
-                            Icon::VolumeOff.view(13.0, ACCENT_CRIMSON)
+                            Icon::VolumeOff.view(12.0, ACCENT_CRIMSON)
                         } else {
-                            Icon::Volume.view(13.0, ACCENT_EMERALD_SYNC)
+                            Icon::Volume.view(12.0, ACCENT_EMERALD_SYNC)
                         },
-                        Space::with_width(5),
+                        Space::with_width(4),
                         text(if stream_muted {
                             "Stream silenciado"
                         } else {
@@ -561,60 +577,65 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                     ]
                     .align_y(Alignment::Center),
                 )
-                .padding([6, 11])
+                .padding([5, 10])
                 .style(subtle_pill_button_style(!stream_muted))
                 .on_press(EchoUiMessage::ToggleRemoteScreenAudioMute(uid.clone())),
             )
             .push(
                 button(
                     row![
-                        Icon::EyeOff.view(13.0, ACCENT_HARMONIC_AMBER),
-                        Space::with_width(5),
+                        Icon::EyeOff.view(12.0, ACCENT_HARMONIC_AMBER),
+                        Space::with_width(4),
                         text("Dejar de ver").size(11),
                     ]
                     .align_y(Alignment::Center),
                 )
-                .padding([6, 11])
+                .padding([5, 10])
                 .style(danger_pill_button_style)
                 .on_press(EchoUiMessage::UnwatchRemoteScreen(uid.clone())),
-            )
-            .push(Space::with_width(4));
+            );
     }
 
-    top_row = top_row
-        .push(
-            button(text("−").size(14))
-                .padding([5, 11])
-                .style(subtle_pill_button_style(false))
-                .on_press(EchoUiMessage::ZoomCallFullscreen(-0.25)),
-        )
+    let can_zoom_out = state.call_fullscreen_zoom > 1.001;
+    let zoom_out_btn = {
+        let b = button(text("−").size(13))
+            .padding([4, 10])
+            .style(subtle_pill_button_style(false));
+        if can_zoom_out {
+            b.on_press(EchoUiMessage::ZoomCallFullscreen(-0.25))
+        } else {
+            b
+        }
+    };
+
+    controls_row = controls_row
+        .push(zoom_out_btn)
         .push(
             button(text(format!("{zoom_pct:.0}%")).size(11))
-                .padding([6, 10])
+                .padding([5, 9])
                 .style(subtle_pill_button_style(true))
                 .on_press(EchoUiMessage::ResetCallFullscreenZoom),
         )
         .push(
-            button(text("+").size(14))
-                .padding([5, 11])
+            button(text("+").size(13))
+                .padding([4, 10])
                 .style(subtle_pill_button_style(false))
                 .on_press(EchoUiMessage::ZoomCallFullscreen(0.25)),
         )
-        .push(Space::with_width(4))
         .push(
             button(
                 row![
                     if is_muted {
-                        Icon::MicOff.view(13.0, ACCENT_HARMONIC_AMBER)
+                        Icon::MicOff.view(12.0, ACCENT_HARMONIC_AMBER)
                     } else {
-                        Icon::Mic.view(13.0, ACCENT_EMERALD_SYNC)
+                        Icon::Mic.view(12.0, ACCENT_EMERALD_SYNC)
                     },
-                    Space::with_width(5),
-                    text(if is_muted { "Silenciado" } else { "Mic" }).size(12),
+                    Space::with_width(4),
+                    text(if is_muted { "Silenciado" } else { "Mic" }).size(11),
                 ]
                 .align_y(Alignment::Center),
             )
-            .padding([6, 11])
+            .padding([5, 10])
             .style(subtle_pill_button_style(!is_muted))
             .on_press(EchoUiMessage::ToggleLocalMute),
         )
@@ -622,21 +643,21 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             button(
                 row![
                     if state.is_deafened {
-                        Icon::HeadphonesOff.view(13.0, ACCENT_CRIMSON)
+                        Icon::HeadphonesOff.view(12.0, ACCENT_CRIMSON)
                     } else {
-                        Icon::Headphones.view(13.0, ACCENT_EMERALD_SYNC)
+                        Icon::Headphones.view(12.0, ACCENT_EMERALD_SYNC)
                     },
-                    Space::with_width(5),
+                    Space::with_width(4),
                     text(if state.is_deafened {
                         "Ensordecido"
                     } else {
                         "Audio"
                     })
-                    .size(12),
+                    .size(11),
                 ]
                 .align_y(Alignment::Center),
             )
-            .padding([6, 11])
+            .padding([5, 10])
             .style(if state.is_deafened {
                 danger_pill_button_style
             } else {
@@ -647,47 +668,144 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         .push(
             button(
                 row![
-                    Icon::Minimize.view(13.0, ACCENT_RESONANCE_CYAN),
-                    Space::with_width(5),
-                    text("Salir (Esc)").size(12),
+                    if state.call_os_fullscreen {
+                        Icon::Minimize.view(12.0, ACCENT_EMERALD_SYNC)
+                    } else {
+                        Icon::Maximize.view(12.0, ACCENT_RESONANCE_CYAN)
+                    },
+                    Space::with_width(4),
+                    text(if state.call_os_fullscreen {
+                        "Salir total"
+                    } else {
+                        "Pantalla total"
+                    })
+                    .size(11),
                 ]
                 .align_y(Alignment::Center),
             )
-            .padding([6, 13])
+            .padding([5, 10])
+            .style(subtle_pill_button_style(state.call_os_fullscreen))
+            .on_press(EchoUiMessage::ToggleCallOsFullscreen),
+        )
+        .push(
+            button(
+                row![
+                    Icon::Close.view(12.0, ACCENT_RESONANCE_CYAN),
+                    Space::with_width(4),
+                    text("Salir (Esc)").size(11),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 11])
             .style(subtle_pill_button_style(true))
             .on_press(EchoUiMessage::CloseCallVideoFullscreen),
         )
         .push(
             button(
                 row![
-                    Icon::PhoneOff.view(13.0, ACCENT_CRIMSON),
-                    Space::with_width(5),
-                    text("Colgar").size(12),
+                    Icon::PhoneOff.view(12.0, ACCENT_CRIMSON),
+                    Space::with_width(4),
+                    text("Colgar").size(11),
                 ]
                 .align_y(Alignment::Center),
             )
-            .padding([6, 12])
+            .padding([5, 10])
             .style(danger_pill_button_style)
             .on_press(EchoUiMessage::HangupActiveCall),
         );
 
-    let top_bar = container(top_row.wrap())
-        .padding([10, 16])
-        .width(Length::Fill)
-        .clip(true)
-        .style(modal_card_style);
+    // Compact top-left floating banner (only occupies the width needed by its buttons, NEVER full width!)
+    let compact_banner = container(column![header_line, controls_row].spacing(7))
+        .padding([9, 13])
+        .width(Length::Shrink)
+        .style(|theme| {
+            let mut s = modal_card_style(theme);
+            s.background = Some(iced::Background::Color(Color::from_rgba(
+                0.055, 0.062, 0.095, 0.96,
+            )));
+            s
+        });
+
+    let banner_overlay = EdgeSlideOverlay::new(
+        compact_banner,
+        EdgeSlideAnchor::TopLeft {
+            pad_x: 12.0,
+            pad_y: 12.0,
+        },
+        state.call_fs_banner_spring.value(),
+    );
+
+    // Top-edge reveal chevron (`⌄`): drops down with bounce when cursor approaches top edge while banner is hidden
+    let reveal_chevron_btn = button(
+        container(Icon::ChevronDown.view(16.0, Color::WHITE))
+            .width(Length::Fixed(46.0))
+            .height(Length::Fixed(28.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(|_theme, status| {
+        let hovered = matches!(status, iced::widget::button::Status::Hovered);
+        let pressed = matches!(status, iced::widget::button::Status::Pressed);
+        iced::widget::button::Style {
+            background: Some(iced::Background::Color(if pressed {
+                Color::from_rgba(0.14, 0.17, 0.28, 0.96)
+            } else if hovered {
+                Color::from_rgba(0.11, 0.14, 0.23, 0.95)
+            } else {
+                Color::from_rgba(0.06, 0.07, 0.11, 0.90)
+            })),
+            text_color: Color::WHITE,
+            border: iced::Border {
+                radius: 14.0.into(),
+                width: 1.0,
+                color: if hovered {
+                    Color::from_rgba(0.22, 0.78, 0.98, 0.72)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                },
+            },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+                offset: iced::Vector::new(0.0, 4.0),
+                blur_radius: 14.0,
+            },
+        }
+    })
+    .on_press(EchoUiMessage::SetCallFullscreenBannerVisible(true));
+
+    let mut top_chevron_overlay = EdgeSlideOverlay::new(
+        reveal_chevron_btn,
+        EdgeSlideAnchor::TopCenter { pad_y: 10.0 },
+        state.call_fs_top_chevron_spring.value(),
+    );
+    if !state.call_fs_banner_visible {
+        top_chevron_overlay = top_chevron_overlay.with_hover_trigger(
+            EdgeHoverZone::Top {
+                enter_px: 48.0,
+                leave_px: 78.0,
+            },
+            state.call_fs_top_hover,
+            EchoUiMessage::SetCallFullscreenTopEdgeHover,
+        );
+    }
 
     let video_body: Element<'_, EchoUiMessage> = if let Some(frame) = main_frame {
-        Canvas::new(CallVideoFullscreenCanvas {
-            frame,
-            pip_frame,
-            pip: state.call_pip,
-            zoom: state.call_fullscreen_zoom,
-            pan_x: state.call_fullscreen_pan_x,
-            pan_y: state.call_fullscreen_pan_y,
-        })
+        container(
+            Canvas::new(CallVideoFullscreenCanvas {
+                frame,
+                pip_frame,
+                pip: state.call_pip,
+                zoom: state.call_fullscreen_zoom.max(1.0),
+                pan_x: state.call_fullscreen_pan_x,
+                pan_y: state.call_fullscreen_pan_y,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
         .width(Length::Fill)
         .height(Length::Fill)
+        .clip(true)
         .into()
     } else {
         container(
@@ -712,21 +830,12 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
     };
 
     Some(
-        container(
-            column![top_bar, video_body]
-                .spacing(10)
-                .padding(14)
+        OpaqueStageBarrier::new(
+            stack![video_body, banner_overlay, top_chevron_overlay]
                 .width(Length::Fill)
                 .height(Length::Fill),
+            Color::BLACK,
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_t| container::Style {
-            background: Some(iced::Background::Color(Color::from_rgba(
-                0.02, 0.02, 0.03, 0.96,
-            ))),
-            ..container::Style::default()
-        })
         .into(),
     )
 }
@@ -769,19 +878,23 @@ struct CallVideoFullscreenCanvas<'a> {
 
 impl CallVideoFullscreenCanvas<'_> {
     fn compute_video_rect(&self, bounds: Rectangle) -> Rectangle {
-        let avail_w = (bounds.width - 16.0).max(120.0);
-        let avail_h = (bounds.height - 16.0).max(120.0);
+        let avail_w = bounds.width.max(1.0);
+        let avail_h = bounds.height.max(1.0);
         #[allow(clippy::cast_precision_loss)]
         let nat_w = self.frame.width.max(1) as f32;
         #[allow(clippy::cast_precision_loss)]
         let nat_h = self.frame.height.max(1) as f32;
 
+        // Edge-to-edge proportional fit along the limiting axis (100% zoom = exact full frame!)
         let fit_scale = (avail_w / nat_w).min(avail_h / nat_h);
-        let draw_w = (nat_w * fit_scale * self.zoom).max(96.0);
-        let draw_h = (nat_h * fit_scale * self.zoom).max(64.0);
+        let z = self.zoom.max(1.0);
+        let draw_w = (nat_w * fit_scale * z).max(1.0);
+        let draw_h = (nat_h * fit_scale * z).max(1.0);
 
-        let cx = bounds.width * 0.5 + self.pan_x;
-        let cy = bounds.height * 0.5 + self.pan_y;
+        let max_pan_x = ((draw_w - avail_w) * 0.5).max(0.0);
+        let max_pan_y = ((draw_h - avail_h) * 0.5).max(0.0);
+        let cx = avail_w * 0.5 + self.pan_x.clamp(-max_pan_x, max_pan_x);
+        let cy = avail_h * 0.5 + self.pan_y.clamp(-max_pan_y, max_pan_y);
 
         Rectangle {
             x: cx - draw_w * 0.5,
@@ -865,6 +978,7 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
                             Some(EchoUiMessage::ZoomCallFullscreen(step)),
                         );
                     }
+                    return (canvas::event::Status::Captured, None);
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -897,11 +1011,18 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
                         }
                     }
 
-                    let vid_rect = self.compute_video_rect(bounds);
-                    if vid_rect.contains(pos) || self.zoom > 1.01 {
+                    if self.zoom > 1.005 {
                         state.mode = CallFullscreenDragMode::PanMain { last_pos: pos };
-                        return (canvas::event::Status::Captured, None);
                     }
+                    // Always swallow clicks across the full black stage so background UI can NEVER be clicked!
+                    return (canvas::event::Status::Captured, None);
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Right | mouse::Button::Middle,
+            )) => {
+                if cursor.position_in(bounds).is_some() {
+                    return (canvas::event::Status::Captured, None);
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
@@ -1018,8 +1139,7 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
                     return mouse::Interaction::Grab;
                 }
             }
-            let vid_rect = self.compute_video_rect(bounds);
-            if vid_rect.contains(pos) || self.zoom > 1.01 {
+            if self.zoom > 1.005 {
                 return mouse::Interaction::Grab;
             }
         }
@@ -1035,25 +1155,16 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+
+        // 0. Pure solid black backdrop (edge-to-edge letterboxing / pillarboxing with zero background bleed)
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::BLACK);
+
+        // 1. Primary fullscreen video stream (zero gray border!)
         let vid_rect = self.compute_video_rect(bounds);
-
-        // 1. Primary fullscreen video stream
         frame.draw_image(vid_rect, &self.frame.handle);
-
-        let border_path = Path::rectangle(
-            Point::new(vid_rect.x, vid_rect.y),
-            Size::new(vid_rect.width, vid_rect.height),
-        );
-        frame.stroke(
-            &border_path,
-            Stroke::default()
-                .with_width(1.0)
-                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.14)),
-        );
 
         // 2. Floating interactive Picture-in-Picture (PiP) overlay with shadow, luminous glass frame & resize grip
         if let (Some(pf), Some(pip_rect)) = (self.pip_frame, self.compute_pip_rect(bounds)) {
-            // Soft layered elevation shadow behind the floating PiP
             let shadow_rect = Path::rectangle(
                 Point::new(pip_rect.x - 4.0, pip_rect.y + 4.0),
                 Size::new(pip_rect.width + 8.0, pip_rect.height + 8.0),
@@ -1073,7 +1184,6 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
                     .with_color(Color::from_rgba(0.506, 0.549, 0.973, 0.72)),
             );
 
-            // Subtle diagonal resize grip lines in the bottom-right corner of the PiP
             let gx = pip_rect.x + pip_rect.width;
             let gy = pip_rect.y + pip_rect.height;
             let grip_col = Color::from_rgba(1.0, 1.0, 1.0, 0.75);

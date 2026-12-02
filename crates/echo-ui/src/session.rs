@@ -1,22 +1,46 @@
-//! Persistent local session storage (`%LOCALAPPDATA%\EchoChat\session.json`)
-//! and local image cache directories for profile avatars and downloaded attachments.
+//! Persistent local session storage (`%LOCALAPPDATA%\EchoChat\session.json`),
+//! instant-boot workspace snapshot cache (`workspace_cache.json`),
+//! and local image cache directories for profile avatars and downloaded inline media.
 
 use std::path::PathBuf;
 
+use echo_net::protocol::{MensajeDto, ParticipanteDto, UsuarioDto, WorkspaceSnapshotDto};
 use serde::{Deserialize, Serialize};
 
 /// Default official Echo Chat production server URL (hardcoded so users never have to type a server URL).
 pub const DEFAULT_SERVER_URL: &str = "https://echo.codeddy.xyz";
 
-/// Saved client session persisted on disk so the user stays signed in across restarts.
+/// Saved client session persisted on disk so the user stays signed in across restarts
+/// with zero login-screen flash on launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSession {
     /// Configured `echo-server` base URL (`https://echo.tudominio.com` or `http://127.0.0.1:8080`).
     pub server_url: String,
-    /// Opaque 256-bit bearer token validated on startup via `/api/v1/auth/me`.
+    /// Opaque 256-bit bearer token validated asynchronously on startup via `/api/v1/auth/me`.
     pub token: String,
     /// Cached authenticated user ID.
     pub user_id: String,
+    /// Cached authenticated user profile so Frame 0 renders the real workspace immediately.
+    #[serde(default)]
+    pub cached_user: Option<UsuarioDto>,
+}
+
+/// Lightweight local cache of the last synced workspace & active chat so cold start displays
+/// real conversations on Frame 0 while live online sync completes in the background.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceCacheSnapshot {
+    /// Last synced workspace metadata snapshot (`conversations`, `friends`, `calendar`, etc.).
+    #[serde(default)]
+    pub snapshot: Option<WorkspaceSnapshotDto>,
+    /// Last active conversation ID.
+    #[serde(default)]
+    pub active_conv_id: String,
+    /// Cached messages for `active_conv_id`.
+    #[serde(default)]
+    pub active_messages: Vec<MensajeDto>,
+    /// Cached participants for `active_conv_id`.
+    #[serde(default)]
+    pub active_participants: Vec<ParticipanteDto>,
 }
 
 /// Returns the application data root directory (`%LOCALAPPDATA%\EchoChat` on Windows).
@@ -39,7 +63,7 @@ pub fn avatar_cache_dir() -> PathBuf {
     dir
 }
 
-/// Returns the local attachment download cache directory.
+/// Returns the local inline-media (images & voice notes) cache directory.
 #[must_use]
 pub fn attachment_cache_dir() -> PathBuf {
     let dir = app_data_dir().join("cache").join("attachments");
@@ -59,6 +83,10 @@ fn session_file_path() -> PathBuf {
     app_data_dir().join("session.json")
 }
 
+fn workspace_cache_file_path() -> PathBuf {
+    app_data_dir().join("workspace_cache.json")
+}
+
 /// Loads the persisted session from disk, if present and valid JSON.
 #[must_use]
 pub fn load_saved_session() -> Option<SavedSession> {
@@ -66,7 +94,7 @@ pub fn load_saved_session() -> Option<SavedSession> {
     serde_json::from_str(&raw).ok()
 }
 
-/// Persists the active session token and server URL to disk.
+/// Persists the active session token, server URL, and cached user profile to disk.
 pub fn save_session(session: &SavedSession) {
     if let Ok(json) = serde_json::to_string_pretty(session) {
         let _ = std::fs::write(session_file_path(), json);
@@ -76,4 +104,50 @@ pub fn save_session(session: &SavedSession) {
 /// Deletes the saved session file on disk (called on Logout or revoked session).
 pub fn clear_saved_session() {
     let _ = std::fs::remove_file(session_file_path());
+}
+
+/// Loads the cached workspace snapshot for instant zero-flash startup, if available.
+#[must_use]
+pub fn load_workspace_cache() -> Option<WorkspaceCacheSnapshot> {
+    let raw = std::fs::read_to_string(workspace_cache_file_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Updates the cached workspace snapshot on a detached background thread (zero UI stall).
+pub fn save_workspace_cache_snapshot_async(snapshot: WorkspaceSnapshotDto) {
+    let _ = std::thread::Builder::new()
+        .name("echo-ws-cache".to_owned())
+        .spawn(move || {
+            let mut cache = load_workspace_cache().unwrap_or_default();
+            cache.snapshot = Some(snapshot);
+            if let Ok(json) = serde_json::to_string(&cache) {
+                let _ = std::fs::write(workspace_cache_file_path(), json);
+            }
+        });
+}
+
+/// Updates the cached active conversation messages/participants on a detached background thread.
+pub fn save_workspace_cache_active_conv_async(
+    conv_id: String,
+    messages: Vec<MensajeDto>,
+    participants: Vec<ParticipanteDto>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("echo-conv-cache".to_owned())
+        .spawn(move || {
+            let mut cache = load_workspace_cache().unwrap_or_default();
+            cache.active_conv_id = conv_id;
+            // Keep the most recent 80 messages cached for fast cold-start rendering
+            let start = messages.len().saturating_sub(80);
+            cache.active_messages = messages[start..].to_vec();
+            cache.active_participants = participants;
+            if let Ok(json) = serde_json::to_string(&cache) {
+                let _ = std::fs::write(workspace_cache_file_path(), json);
+            }
+        });
+}
+
+/// Deletes the local workspace snapshot cache on disk (called on Logout or revoked session).
+pub fn clear_workspace_cache() {
+    let _ = std::fs::remove_file(workspace_cache_file_path());
 }

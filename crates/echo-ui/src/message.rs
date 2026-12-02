@@ -9,7 +9,7 @@ use echo_net::protocol::{
 };
 use echo_unfurl::UnfurledLinkCard;
 
-use crate::state::{ActiveCallDropdown, AuthTab, CallFullscreenTarget};
+use crate::state::{ActiveCallDropdown, AuthTab, CallFullscreenTarget, HardwareProbeSnapshot};
 use crate::updater::UpdateReleaseInfo;
 
 /// Primary view mode inside the main two-island container.
@@ -807,4 +807,33 @@ pub enum EchoUiMessage {
         /// 4-level progressive blur pyramid (`[light, medium, strong, 50% heavy]`).
         levels: Option<[iced::widget::image::Handle; 4]>,
     },
+    /// Shows or hides the compact top-left floating banner inside fullscreen stream view (with smooth bounce).
+    SetCallFullscreenBannerVisible(bool),
+    /// Fires on transition when cursor enters/leaves the top edge of fullscreen stream view while the banner is hidden.
+    SetCallFullscreenTopEdgeHover(bool),
+    /// Toggles True OS Monitor Fullscreen (100% monitor, zero title bar / window chrome).
+    ToggleCallOsFullscreen,
+    /// Callback reporting whether the window was maximized right before entering True OS Monitor Fullscreen.
+    EnterCallOsFullscreenChecked(bool),
+    /// Shows or hides the Call Room bottom controls dock (`Retransmisión`, `Audio`, `Cámara`, `Controles`) with smooth bounce.
+    SetCallDockVisible(bool),
+    /// Fires on transition when cursor enters/leaves the bottom edge of the Call Room while controls are hidden.
+    SetCallDockBottomEdgeHover(bool),
+    /// Asynchronous startup hardware probe result (GPU codecs, monitors, webcams, microphones, outputs)
+    /// so window launch is never blocked by synchronous OS hardware enumeration.
+    HardwareDevicesProbed(Box<HardwareProbeSnapshot>),
+    /// Toggles plaintext visibility (`Eye` / `EyeOff`) of the password input(s) on the Login & Register views.
+    ToggleAuthShowPassword,
+    /// Explicitly prompts the user (`Save As...`) to download a non-image document attachment from the server
+    /// to a chosen local path WITHOUT auto-downloading or executing it.
+    SaveAttachmentFromServer {
+        /// Server attachment path (`/api/v1/attachments/...`) or local path.
+        remote_url: String,
+        /// Original friendly filename suggested in the Save As dialog.
+        file_name: String,
+    },
+    /// Async result after saving a user-confirmed document attachment to disk.
+    AttachmentSavedResult(Result<String, String>),
+    /// Cleanly restarts the Echo application when the user presses `Ctrl+R` while the app window is focused.
+    RestartApplication,
 }

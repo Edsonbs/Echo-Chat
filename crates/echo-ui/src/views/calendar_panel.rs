@@ -370,17 +370,47 @@ fn render_module2_monthly_calendar_and_busy_form(
         .width(Length::FillPortion(3))
         .style(floating_input_style);
 
+    let selected_day_is_past = NaiveDate::from_ymd_opt(
+        state.calendar_year,
+        state.calendar_month,
+        state.selected_calendar_day,
+    )
+    .is_some_and(|d| d < state.server_today);
+    let input_day_is_past = state
+        .busy_start_input
+        .trim()
+        .get(0..10)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        .is_some_and(|d| d < state.server_today);
+    let block_add_past = selected_day_is_past || input_day_is_past;
+
     let occupy_btn = button(
         row![
-            Icon::Plus.view(12.0, Color::WHITE),
+            Icon::Plus.view(
+                12.0,
+                if block_add_past {
+                    TEXT_ZINC_500
+                } else {
+                    Color::WHITE
+                }
+            ),
             Space::with_width(4),
-            text("Ocupar").size(11),
+            text(if block_add_past {
+                "Día pasado"
+            } else {
+                "Ocupar"
+            })
+            .size(11),
         ]
         .align_y(Alignment::Center),
     )
     .padding([6, 12])
-    .style(primary_pill_button_style)
-    .on_press(EchoUiMessage::AddBusyDateSubmitted);
+    .style(if block_add_past {
+        subtle_pill_button_style_fn
+    } else {
+        primary_pill_button_style
+    })
+    .on_press_maybe((!block_add_past).then_some(EchoUiMessage::AddBusyDateSubmitted));
 
     let add_busy_bar: Element<'_, EchoUiMessage> = if stacked {
         column![
@@ -584,9 +614,11 @@ fn render_module3_hourly_group_breakdown(
     if is_past {
         events_col = events_col.push(
             container(
-                text("Fecha pasada · No se pueden añadir nuevos eventos en días anteriores a hoy.")
-                    .size(11)
-                    .color(TEXT_ZINC_500),
+                text(
+                    "Fecha pasada · No se pueden añadir nuevos eventos, pero puedes eliminar los existentes.",
+                )
+                .size(11)
+                .color(TEXT_ZINC_500),
             )
             .padding([8, 10])
             .width(Length::Fill)

@@ -130,6 +130,14 @@ impl SpringConfig {
         damping_ratio: 0.94,
         rest_epsilon: 0.25,
     };
+
+    /// Crisp edge-reveal bounce preset for floating fullscreen banners, top/bottom edge reveal
+    /// chevrons, and the collapsible bottom call controls dock arriving with a silky mini-bounce.
+    pub const EDGE_BOUNCE: Self = Self {
+        angular_frequency: 19.0,
+        damping_ratio: 0.64,
+        rest_epsilon: 0.001,
+    };
 }
 
 impl Default for SpringConfig {
@@ -157,6 +165,11 @@ impl DampedSpring {
             target: initial_value,
             config,
         }
+    }
+
+    /// Updates the spring's damping/frequency preset (e.g. bouncy on enter, critically damped on hide).
+    pub fn set_config(&mut self, config: SpringConfig) {
+        self.config = config;
     }
 
     /// Current interpolated position $x(t)$.

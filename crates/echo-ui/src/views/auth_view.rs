@@ -1,5 +1,7 @@
 //! Sleek Floating-Island Login & Registration view (with server URL configuration and profile photo picker).
 
+use std::sync::OnceLock;
+
 use iced::widget::{
     column, container, horizontal_rule, image as iced_image, row, scrollable, text, text_input,
     Space,
@@ -18,6 +20,13 @@ use crate::theme::{
     TEXT_ZINC_500,
 };
 
+fn echo_brand_icon_handle() -> iced_image::Handle {
+    static HANDLE: OnceLock<iced_image::Handle> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| iced_image::Handle::from_bytes(crate::APP_ICON_PNG))
+        .clone()
+}
+
 const AUTH_AVATAR_COLORS: [&str; 6] = [
     "#6366F1", "#38BDF8", "#10B981", "#F59E0B", "#EC4899", "#A855F7",
 ];
@@ -31,13 +40,9 @@ pub fn render_auth_screen(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
 
     let brand_header = column![
         row![
-            container(Icon::Spatial3D.view(22.0, Color::WHITE))
-                .width(Length::Fixed(44.0))
-                .height(Length::Fixed(44.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .clip(true)
-                .style(avatar_circle_style(Some("#6366F1"))),
+            iced_image(echo_brand_icon_handle())
+                .width(Length::Fixed(48.0))
+                .height(Length::Fixed(48.0)),
             Space::with_width(12),
             column![
                 text("Echo Chat").size(22).color(TEXT_PRIMARY),
@@ -190,21 +195,42 @@ pub fn render_auth_screen(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         .spacing(10)
         .into()
     } else if is_login {
+        let eye_toggle_btn = button(
+            container(if state.auth_show_password {
+                Icon::EyeOff.view(16.0, INDIGO_400)
+            } else {
+                Icon::Eye.view(16.0, TEXT_MUTED)
+            })
+            .width(Length::Fixed(42.0))
+            .height(Length::Fixed(42.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(subtle_pill_button_style(state.auth_show_password))
+        .on_press(EchoUiMessage::ToggleAuthShowPassword);
+
         column![
             text("Correo electrónico o @usuario").size(12).color(TEXT_MUTED),
             text_input("tu@gmail.com", &state.auth_email_input)
                 .on_input(EchoUiMessage::AuthEmailChanged)
-                .padding([10, 12])
-                .size(13)
+                .padding([12, 14])
+                .size(14)
                 .style(floating_input_style),
             text("Contraseña").size(12).color(TEXT_MUTED),
-            text_input("Tu contraseña...", &state.auth_password_input)
-                .on_input(EchoUiMessage::AuthPasswordChanged)
-                .on_submit(EchoUiMessage::SubmitLogin)
-                .secure(true)
-                .padding([10, 12])
-                .size(13)
-                .style(floating_input_style),
+            row![
+                text_input("Tu contraseña...", &state.auth_password_input)
+                    .on_input(EchoUiMessage::AuthPasswordChanged)
+                    .on_submit(EchoUiMessage::SubmitLogin)
+                    .secure(!state.auth_show_password)
+                    .padding([12, 14])
+                    .size(14)
+                    .width(Length::Fill)
+                    .style(floating_input_style),
+                eye_toggle_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             Space::with_height(4),
             button(
                 container(
@@ -334,49 +360,70 @@ pub fn render_auth_screen(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         .clip(true)
         .style(resonance_card_style);
 
+        let reg_eye_btn = button(
+            container(if state.auth_show_password {
+                Icon::EyeOff.view(16.0, INDIGO_400)
+            } else {
+                Icon::Eye.view(16.0, TEXT_MUTED)
+            })
+            .width(Length::Fixed(42.0))
+            .height(Length::Fixed(42.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(subtle_pill_button_style(state.auth_show_password))
+        .on_press(EchoUiMessage::ToggleAuthShowPassword);
+
         column![
             avatar_picker_card,
             text("Nombre visible").size(12).color(TEXT_MUTED),
             text_input("Ej. Eddyson", &state.auth_name_input)
                 .on_input(EchoUiMessage::AuthNameChanged)
-                .padding([9, 12])
-                .size(13)
+                .padding([11, 14])
+                .size(14)
                 .style(floating_input_style),
             text("Identificador único (@usuario)").size(12).color(TEXT_MUTED),
             text_input("Ej. eddyson_dev (minúsculas, números, _)", &state.auth_handle_input)
                 .on_input(EchoUiMessage::AuthHandleChanged)
-                .padding([9, 12])
-                .size(13)
+                .padding([11, 14])
+                .size(14)
                 .style(floating_input_style),
             text("Correo electrónico (Gmail, Outlook, Hotmail, Proton, iCloud, Yahoo...)")
                 .size(12)
                 .color(TEXT_MUTED),
             text_input("tu@gmail.com", &state.auth_email_input)
                 .on_input(EchoUiMessage::AuthEmailChanged)
-                .padding([9, 12])
-                .size(13)
+                .padding([11, 14])
+                .size(14)
                 .style(floating_input_style),
             text("Contraseña (mínimo 8 caracteres)").size(12).color(TEXT_MUTED),
-            text_input("Contraseña segura...", &state.auth_password_input)
-                .on_input(EchoUiMessage::AuthPasswordChanged)
-                .secure(true)
-                .padding([9, 12])
-                .size(13)
-                .style(floating_input_style),
+            row![
+                text_input("Contraseña segura...", &state.auth_password_input)
+                    .on_input(EchoUiMessage::AuthPasswordChanged)
+                    .secure(!state.auth_show_password)
+                    .padding([11, 14])
+                    .size(14)
+                    .width(Length::Fill)
+                    .style(floating_input_style),
+                reg_eye_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             text("Confirmar contraseña").size(12).color(TEXT_MUTED),
             text_input("Repite tu contraseña...", &state.auth_password_confirm_input)
                 .on_input(EchoUiMessage::AuthPasswordConfirmChanged)
                 .on_submit(EchoUiMessage::SubmitRegister)
-                .secure(true)
-                .padding([9, 12])
-                .size(13)
+                .secure(!state.auth_show_password)
+                .padding([11, 14])
+                .size(14)
                 .style(floating_input_style),
             text("Descripción / Biografía (opcional)").size(12).color(TEXT_MUTED),
             text_input("Algo sobre ti...", &state.auth_bio_input)
                 .on_input(EchoUiMessage::AuthBioChanged)
                 .on_submit(EchoUiMessage::SubmitRegister)
-                .padding([9, 12])
-                .size(13)
+                .padding([11, 14])
+                .size(14)
                 .style(floating_input_style),
             Space::with_height(4),
             button(

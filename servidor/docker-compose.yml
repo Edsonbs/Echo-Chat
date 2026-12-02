@@ -1,30 +1,96 @@
 services:
   # ============================================================================
-  # 1. ECHO SERVER (Base de datos SQLite WAL, Auth Argon2id, Mensajes y Señalización)
+  # 1. POSTGRESQL 16 (Motor relacional MVCC asíncrono, aislado sin puertos al host)
+  # ============================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: echo-postgres
+    restart: unless-stopped
+    # Afinado para SSD/NVMe en Mini-PC y listo para escalar a millones de mensajes
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=768MB"
+      - "-c"
+      - "work_mem=8MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=150"
+      - "-c"
+      - "random_page_cost=1.1"
+      - "-c"
+      - "effective_io_concurrency=200"
+      - "-c"
+      - "wal_buffers=16MB"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
+      - "-c"
+      - "wal_compression=on"
+      - "-c"
+      - "synchronous_commit=on"
+      - "-c"
+      - "log_min_duration_statement=500"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-echo}
+      POSTGRES_DB: ${POSTGRES_DB:-echo_chat}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Define POSTGRES_PASSWORD en servidor/.env}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --data-checksums"
+    volumes:
+      - echo_pg_data:/var/lib/postgresql/data
+    networks:
+      # Red estrictamente privada: PostgreSQL jamás queda expuesto al host ni a Internet
+      - echo_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-echo} -d ${POSTGRES_DB:-echo_chat}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    shm_size: 256m
+    mem_limit: 768m
+    cpus: 1.5
+    security_opt:
+      - no-new-privileges:true
+
+  # ============================================================================
+  # 2. ECHO SERVER (Rust + Axum + SQLx PgPool + Argon2id asíncrono + WebSockets)
   # ============================================================================
   echo-server:
     build: .
     container_name: echo-server
     restart: unless-stopped
-    # Solo accesible desde localhost del servidor (0 puertos expuestos a Internet ni a la LAN)
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Solo accesible en localhost del servidor (0 puertos expuestos a Internet ni a la LAN).
+    # Tu contenedor general de Cloudflare Tunnel se conecta a http://127.0.0.1:8080
+    # (si corre en red host) o a http://echo-server:8080 (si comparte red Docker).
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      # Volumen gestionado por Docker: persiste BD, avatares y adjuntos sin problemas de permisos
-      - echo_data:/data
+      # Volumen gestionado por Docker para avatares y adjuntos deduplicados (SHA-256)
+      - echo_media_data:/data
     environment:
       - ECHO_BIND=0.0.0.0:8080
       - ECHO_DATA_DIR=/data
+      - ECHO_DATABASE_URL=postgres://${POSTGRES_USER:-echo}:${POSTGRES_PASSWORD:?Define POSTGRES_PASSWORD en servidor/.env}@postgres:5432/${POSTGRES_DB:-echo_chat}
+      - ECHO_DB_MAX_CONNS=${ECHO_DB_MAX_CONNS:-32}
+      - ECHO_DB_STATEMENT_CACHE=${ECHO_DB_STATEMENT_CACHE:-100}
       - RUST_LOG=${RUST_LOG:-echo_server=info,tower_http=warn}
       - ECHO_SMTP_HOST=${ECHO_SMTP_HOST:-}
       - ECHO_SMTP_PORT=${ECHO_SMTP_PORT:-465}
       - ECHO_SMTP_USER=${ECHO_SMTP_USER:-}
       - ECHO_SMTP_PASS=${ECHO_SMTP_PASS:-}
       - ECHO_SMTP_FROM=${ECHO_SMTP_FROM:-}
-      - ECHO_SMTP_DEV_CONSOLE=${ECHO_SMTP_DEV_CONSOLE:-}
+      - ECHO_SMTP_DEV_CONSOLE=${ECHO_SMTP_DEV_CONSOLE:-0}
     networks:
       - echo_internal
-    # Límites pensados para servidores ligeros — consumo muy bajo en reposo
+      # Si tu contenedor global de cloudflared usa una red Docker compartida y apunta a
+      # http://echo-server:8080, descomenta la red externa en docker-compose.override.yml
+      # (o aquí mismo sustituyendo el nombre real de la red de tu túnel).
     mem_limit: 512m
     cpus: 1.5
     # Endurecimiento máximo del contenedor (anti-escalada de privilegios)
@@ -36,53 +102,9 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
 
-  # ============================================================================
-  # 2A. CLOUDFLARE TUNNEL PERMANENTE (0 puertos abiertos, HTTPS/WSS con tu dominio)
-  #     Activar con: docker compose --profile tunnel up -d --build
-  # ============================================================================
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: echo-cloudflared
-    profiles: ["tunnel"]
-    restart: unless-stopped
-    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:-}
-    depends_on:
-      - echo-server
-    networks:
-      - echo_internal
-    mem_limit: 128m
-    cpus: 0.5
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    read_only: true
-
-  # ============================================================================
-  # 2B. TÚNEL RÁPIDO GRATUITO SIN DOMINIO NI CUENTA (para probar al instante)
-  #     Activar con: docker compose --profile quick-tunnel up -d --build
-  #     Ver URL con: docker compose logs quick-tunnel
-  # ============================================================================
-  quick-tunnel:
-    image: cloudflare/cloudflared:latest
-    container_name: echo-quick-tunnel
-    profiles: ["quick-tunnel"]
-    restart: unless-stopped
-    command: tunnel --no-autoupdate --url http://echo-server:8080
-    depends_on:
-      - echo-server
-    networks:
-      - echo_internal
-    mem_limit: 128m
-    cpus: 0.5
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    read_only: true
-
 volumes:
-  echo_data:
+  echo_pg_data:
+  echo_media_data:
 
 networks:
   echo_internal:

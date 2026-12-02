@@ -1542,9 +1542,24 @@ fn render_my_profile_modal(
         column![
             header,
             horizontal_rule(1).style(subtle_rule_style),
-            scrollable(form)
-                .height(Length::Fill)
-                .style(dark_scrollable_style),
+            scrollable(
+                container(form)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 16.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .margin(2)
+                    .scroller_width(4),
+            ))
+            .style(dark_scrollable_style),
             horizontal_rule(1).style(subtle_rule_style),
             footer,
         ]
@@ -1931,9 +1946,24 @@ fn render_create_group_modal(
             horizontal_rule(1).style(subtle_rule_style),
             inputs,
             count_header,
-            scrollable(contacts_col)
-                .height(Length::Fill)
-                .style(dark_scrollable_style),
+            scrollable(
+                container(contacts_col)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 14.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .margin(2)
+                    .scroller_width(4),
+            ))
+            .style(dark_scrollable_style),
             horizontal_rule(1).style(subtle_rule_style),
             footer,
         ]
@@ -2444,9 +2474,24 @@ fn render_group_info_modal(
     } else {
         column![
             props_box,
-            scrollable(members_col)
-                .height(Length::Fill)
-                .style(dark_scrollable_style),
+            scrollable(
+                container(members_col)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 14.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .margin(2)
+                    .scroller_width(4),
+            ))
+            .style(dark_scrollable_style),
         ]
         .spacing(12)
         .height(Length::Fill)
@@ -2684,11 +2729,26 @@ fn render_shared_availability_calendar<'a>(
             ]
             .align_y(Alignment::Center),
             horizontal_rule(1).style(subtle_rule_style),
-            scrollable(slots_col)
-                .height(Length::Fixed(
-                    state.responsive().modal_scroll_height(265.0)
-                ))
-                .style(dark_scrollable_style),
+            scrollable(
+                container(slots_col)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+            )
+            .height(Length::Fixed(
+                state.responsive().modal_scroll_height(265.0)
+            ))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .margin(2)
+                    .scroller_width(4),
+            ))
+            .style(dark_scrollable_style),
         ]
         .spacing(8),
     )

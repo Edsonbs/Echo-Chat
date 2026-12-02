@@ -5,7 +5,12 @@
 
 #![forbid(unsafe_code)]
 
+/// Embedded transparent 256×256 RGBA PNG brand icon for Echo Chat
+/// (used for the OS window/taskbar icon and login brand header).
+pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/echo-icon.png");
+
 pub mod app;
+pub mod emoji_catalog;
 pub mod icons;
 pub mod message;
 pub mod mosaic_layout;
@@ -338,5 +343,42 @@ mod tests {
             600.0, 400.0, -2400.0, -1800.0, 1280.0, 720.0, 280.0, 158.0,
         );
         assert_eq!(corner_tl, PipCorner::TopLeft);
+    }
+
+    #[test]
+    fn emoji_catalog_app_icon_and_client_attachment_guards_are_valid() {
+        use crate::emoji_catalog::EMOJI_CATEGORIES;
+        use crate::state::{is_safe_inline_image_name, is_video_magic_bytes};
+
+        // 1. WhatsApp-grade emoji repertoire across 8 categories
+        assert_eq!(EMOJI_CATEGORIES.len(), 8);
+        let total: usize = EMOJI_CATEGORIES.iter().map(|(_, list)| list.len()).sum();
+        assert!(total >= 900, "expected >= 900 emojis, got {total}");
+        for (cat, list) in EMOJI_CATEGORIES {
+            assert!(!cat.is_empty());
+            for &(em, kw) in list {
+                assert!(!em.is_empty(), "empty emoji in {cat}");
+                assert!(!kw.trim().is_empty(), "empty keywords for {em} in {cat}");
+            }
+        }
+
+        // 2. Embedded Echo brand icon PNG decodes cleanly as 256x256 RGBA with transparent corners
+        let icon_img = image::load_from_memory(crate::APP_ICON_PNG)
+            .expect("embedded APP_ICON_PNG should decode")
+            .to_rgba8();
+        assert_eq!(icon_img.dimensions(), (256, 256));
+        assert_eq!(icon_img.get_pixel(0, 0).0[3], 0);
+
+        // 3. Client-side attachment security: safe raster images only + video magic-byte blocking
+        assert!(is_safe_inline_image_name("captura.png"));
+        assert!(is_safe_inline_image_name("foto.WEBP"));
+        assert!(!is_safe_inline_image_name("payload.exe"));
+        assert!(!is_safe_inline_image_name("vector.svg"));
+        assert!(!is_safe_inline_image_name("doc.pdf"));
+
+        assert!(is_video_magic_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"));
+        assert!(is_video_magic_bytes(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F]));
+        assert!(is_video_magic_bytes(b"RIFF\x24\x00\x00\x00AVI LIST"));
+        assert!(!is_video_magic_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
     }
 }

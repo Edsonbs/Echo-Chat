@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== Instalador de Echo Server para Ubuntu Server (0 puertos abiertos) ==="
+echo "=== Instalador nativo de Echo Server + PostgreSQL para Ubuntu Server ==="
 
 if [[ $EUID -ne 0 ]]; then
    echo "Ejecuta este script con sudo: sudo ./install.sh"
@@ -9,7 +9,7 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 apt-get update -y
-apt-get install -y build-essential curl pkg-config sqlite3 ca-certificates
+apt-get install -y build-essential curl pkg-config postgresql ca-certificates
 
 if ! id -u echo >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin echo
@@ -38,8 +38,9 @@ chmod 750 /opt/echo-server/data
 
 cp /opt/echo-server/echo-server.service /etc/systemd/system/echo-server.service
 systemctl daemon-reload
-systemctl enable --now echo-server
+systemctl enable echo-server
 
-echo "=== Echo Server instalado y activo en 127.0.0.1:8080 ==="
-systemctl status echo-server --no-pager
-echo "Siguiente paso: configura Cloudflare Tunnel (ver README.md) para acceso mundial con 0 puertos abiertos."
+echo "=== Echo Server compilado e instalado ==="
+echo "1) Crea el rol y BD en PostgreSQL (echo / echo_chat) y configura ECHO_DATABASE_URL en /opt/echo-server/.env"
+echo "2) Arranca el servicio con: sudo systemctl restart echo-server"
+echo "Nota: Para producción en Ubuntu recomendamos el despliegue Docker Compose (ver README.md)."

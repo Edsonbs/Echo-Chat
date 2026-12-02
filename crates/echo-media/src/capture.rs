@@ -564,7 +564,9 @@ fn run_screen_share_worker(
                     PREVIEW_MODE_FULLSCREEN => {
                         if last_preview_at.elapsed() >= Duration::from_millis(16) {
                             last_preview_at = Instant::now();
-                            PreviewRequest::Fullscreen { max_w: 1920 }
+                            PreviewRequest::Fullscreen {
+                                max_w: target_w.max(1920),
+                            }
                         } else {
                             PreviewRequest::Off
                         }

@@ -9,11 +9,152 @@ use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use tracing::{info, warn};
+
+/// Custom 4-second stereo WAV ringtone looped while receiving an incoming call.
+const CALL_RINGTONE_WAV: &[u8] = include_bytes!("../assets/call_ringtone.wav");
+/// Custom 1.1-second stereo WAV notification chime played for unread background/other-chat messages.
+const NOTIFICATION_WAV: &[u8] = include_bytes!("../assets/notification.wav");
+
+#[derive(Debug, Clone)]
+struct StereoPcmClip {
+    sample_rate: u32,
+    left: Vec<f32>,
+    right: Vec<f32>,
+}
+
+impl StereoPcmClip {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn sample_at(&self, pos: f64, looping: bool) -> (f32, f32) {
+        let len = self.left.len();
+        if len == 0 {
+            return (0.0, 0.0);
+        }
+        let idx0 = (pos.floor() as usize) % len;
+        let idx1 = if looping {
+            (idx0 + 1) % len
+        } else {
+            (idx0 + 1).min(len - 1)
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let frac = pos.fract() as f32;
+        let l = self.left[idx0] + (self.left[idx1] - self.left[idx0]) * frac;
+        let r = self.right[idx0] + (self.right[idx1] - self.right[idx0]) * frac;
+        (l, r)
+    }
+}
+
+fn decode_wav_stereo_f32(bytes: &[u8]) -> Option<StereoPcmClip> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12_usize;
+    let mut audio_format = 0_u16;
+    let mut num_channels = 0_u16;
+    let mut sample_rate = 0_u32;
+    let mut bits_per_sample = 0_u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let body_start = offset + 8;
+        let body_end = body_start.saturating_add(chunk_size).min(bytes.len());
+        let body = &bytes[body_start..body_end];
+
+        if chunk_id == b"fmt " && body.len() >= 16 {
+            audio_format = u16::from_le_bytes([body[0], body[1]]);
+            num_channels = u16::from_le_bytes([body[2], body[3]]);
+            sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
+        } else if chunk_id == b"data" {
+            data_slice = Some(body);
+        }
+
+        // RIFF chunks are word-aligned (padded to even byte boundary)
+        offset = body_start
+            .saturating_add(chunk_size)
+            .saturating_add(chunk_size & 1);
+    }
+
+    let data = data_slice?;
+    if sample_rate == 0 || num_channels == 0 || bits_per_sample == 0 {
+        return None;
+    }
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    let ch = usize::from(num_channels);
+    let frame_stride = bytes_per_sample.checked_mul(ch)?;
+    if frame_stride == 0 {
+        return None;
+    }
+    let frame_count = data.len() / frame_stride;
+    let mut left = Vec::with_capacity(frame_count);
+    let mut right = Vec::with_capacity(frame_count);
+
+    let read_sample = |raw: &[u8]| -> f32 {
+        match (audio_format, bits_per_sample) {
+            (1, 16) if raw.len() >= 2 => {
+                f32::from(i16::from_le_bytes([raw[0], raw[1]])) / 32_768.0
+            }
+            (1, 24) if raw.len() >= 3 => {
+                let sign_ext = if raw[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                let v = i32::from_le_bytes([raw[0], raw[1], raw[2], sign_ext]);
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    v as f32 / 8_388_608.0
+                }
+            }
+            (1, 32) if raw.len() >= 4 => {
+                let v = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    v as f32 / 2_147_483_648.0
+                }
+            }
+            (3, 32) if raw.len() >= 4 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            _ => 0.0,
+        }
+    };
+
+    for f in 0..frame_count {
+        let base = f * frame_stride;
+        let l = read_sample(&data[base..base + bytes_per_sample]);
+        let r = if ch >= 2 {
+            read_sample(&data[base + bytes_per_sample..base + 2 * bytes_per_sample])
+        } else {
+            l
+        };
+        left.push(l);
+        right.push(r);
+    }
+
+    Some(StereoPcmClip {
+        sample_rate,
+        left,
+        right,
+    })
+}
+
+fn incoming_ringtone_clip() -> Option<&'static StereoPcmClip> {
+    static CLIP: OnceLock<Option<StereoPcmClip>> = OnceLock::new();
+    CLIP.get_or_init(|| decode_wav_stereo_f32(CALL_RINGTONE_WAV))
+        .as_ref()
+}
+
+fn notification_sound_clip() -> Option<&'static StereoPcmClip> {
+    static CLIP: OnceLock<Option<StereoPcmClip>> = OnceLock::new();
+    CLIP.get_or_init(|| decode_wav_stereo_f32(NOTIFICATION_WAV))
+        .as_ref()
+}
 
 /// Detected hardware microphone / audio input device available on the host OS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -674,6 +815,10 @@ pub struct VoicePlaybackStatus {
 
 struct SharedAudioState {
     ringtone_mode: AtomicU8,
+    /// Monotonic counter incremented on incoming ring start so the 4s ringtone WAV always begins at 0.00s.
+    ringtone_reset_seq: AtomicU64,
+    /// Monotonic counter incremented whenever a one-shot notification WAV chime should play.
+    notif_trigger_seq: AtomicU64,
     in_call: AtomicBool,
     mic_muted: AtomicBool,
     deafened: AtomicBool,
@@ -725,6 +870,8 @@ impl AudioEngineHandle {
     pub fn start() -> Self {
         let shared = Arc::new(SharedAudioState {
             ringtone_mode: AtomicU8::new(RINGTONE_SILENT),
+            ringtone_reset_seq: AtomicU64::new(0),
+            notif_trigger_seq: AtomicU64::new(0),
             in_call: AtomicBool::new(false),
             mic_muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
@@ -913,8 +1060,22 @@ impl AudioEngineHandle {
     }
 
     /// Sets the active ringtone mode ([`RINGTONE_SILENT`], [`RINGTONE_INCOMING`], or [`RINGTONE_OUTGOING`]).
+    /// Transitioning into [`RINGTONE_INCOMING`] resets the embedded 4-second WAV loop back to `0.00s`.
     pub fn set_ringtone_mode(&self, mode: u8) {
-        self.shared.ringtone_mode.store(mode, Ordering::Relaxed);
+        let prev = self.shared.ringtone_mode.swap(mode, Ordering::Release);
+        if mode == RINGTONE_INCOMING && prev != RINGTONE_INCOMING {
+            self.shared
+                .ringtone_reset_seq
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Plays the embedded 1.1-second stereo notification WAV chime cleanly on the active OS output
+    /// without blocking the UI thread or overlapping harshly on rapid bursts.
+    pub fn play_notification_sound(&self) {
+        self.shared
+            .notif_trigger_seq
+            .fetch_add(1, Ordering::Release);
     }
 
     /// Enables or disables live call microphone capture & remote peer playback.
@@ -1349,8 +1510,16 @@ fn open_output_stream(
         .active_output_channels
         .store(channels as u32, Ordering::Relaxed);
 
+    // Pre-decode embedded ringtone & notification WAVs on the background audio thread
+    // so the real-time `cpal` callback performs zero allocation and zero I/O.
+    let _ = incoming_ringtone_clip();
+    let _ = notification_sound_clip();
+
     let shared_out = Arc::clone(shared);
-    let mut sample_clock = 0_u64;
+    let mut mix_clock = OutputMixClock::new(
+        shared.ringtone_reset_seq.load(Ordering::Acquire),
+        shared.notif_trigger_seq.load(Ordering::Acquire),
+    );
     let stream_cfg: cpal::StreamConfig = cfg.clone().into();
     let err_fn = |err| warn!(error = %err, "cpal output stream error");
 
@@ -1358,7 +1527,7 @@ fn open_output_stream(
         cpal::SampleFormat::F32 => dev.build_output_stream(
             &stream_cfg,
             move |data: &mut [f32], _| {
-                fill_output_f32(data, channels, out_rate, &shared_out, &mut sample_clock);
+                fill_output_f32(data, channels, out_rate, &shared_out, &mut mix_clock);
             },
             err_fn,
             None,
@@ -1367,7 +1536,7 @@ fn open_output_stream(
             &stream_cfg,
             move |data: &mut [i32], _| {
                 let mut tmp = vec![0.0_f32; data.len()];
-                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
+                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut mix_clock);
                 for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
                     #[allow(clippy::cast_possible_truncation)]
                     let q = (f64::from(src.clamp(-1.0, 1.0)) * 2_147_483_647.0) as i32;
@@ -1381,7 +1550,7 @@ fn open_output_stream(
             &stream_cfg,
             move |data: &mut [i16], _| {
                 let mut tmp = vec![0.0_f32; data.len()];
-                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
+                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut mix_clock);
                 for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
                     #[allow(clippy::cast_possible_truncation)]
                     let q = (src.clamp(-1.0, 1.0) * 32_767.0) as i16;
@@ -1395,7 +1564,7 @@ fn open_output_stream(
             &stream_cfg,
             move |data: &mut [u16], _| {
                 let mut tmp = vec![0.0_f32; data.len()];
-                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut sample_clock);
+                fill_output_f32(&mut tmp, channels, out_rate, &shared_out, &mut mix_clock);
                 for (dst, src) in data.iter_mut().zip(tmp.into_iter()) {
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let q = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65_535.0) as u16;
@@ -1953,14 +2122,49 @@ fn ingest_input_f32(
     }
 }
 
+struct OutputMixClock {
+    sample_clock: u64,
+    ring_pos: f64,
+    last_ring_seq: u64,
+    notif_pos: f64,
+    notif_active: bool,
+    last_notif_seq: u64,
+}
+
+impl OutputMixClock {
+    const fn new(ring_seq: u64, notif_seq: u64) -> Self {
+        Self {
+            sample_clock: 0,
+            ring_pos: 0.0,
+            last_ring_seq: ring_seq,
+            notif_pos: 0.0,
+            notif_active: false,
+            last_notif_seq: notif_seq,
+        }
+    }
+}
+
 fn fill_output_f32(
     data: &mut [f32],
     channels: usize,
     out_rate: u32,
     shared: &SharedAudioState,
-    sample_clock: &mut u64,
+    clock: &mut OutputMixClock,
 ) {
-    let ring_mode = shared.ringtone_mode.load(Ordering::Relaxed);
+    let ring_mode = shared.ringtone_mode.load(Ordering::Acquire);
+    let ring_seq = shared.ringtone_reset_seq.load(Ordering::Acquire);
+    if ring_seq != clock.last_ring_seq {
+        clock.last_ring_seq = ring_seq;
+        clock.ring_pos = 0.0;
+    }
+
+    let notif_seq = shared.notif_trigger_seq.load(Ordering::Acquire);
+    if notif_seq != clock.last_notif_seq {
+        clock.last_notif_seq = notif_seq;
+        clock.notif_pos = 0.0;
+        clock.notif_active = true;
+    }
+
     let in_call = shared.in_call.load(Ordering::Relaxed);
     let deafened = shared.deafened.load(Ordering::Relaxed);
     let call_audio_active = in_call && !deafened;
@@ -1969,7 +2173,11 @@ fn fill_output_f32(
         .lock()
         .is_ok_and(|g| g.as_ref().is_some_and(|p| p.playing));
 
-    if ring_mode == RINGTONE_SILENT && !call_audio_active && !has_voice_play {
+    if ring_mode == RINGTONE_SILENT
+        && !call_audio_active
+        && !has_voice_play
+        && !clock.notif_active
+    {
         data.fill(0.0);
         return;
     }
@@ -2002,17 +2210,50 @@ fn fill_output_f32(
         None
     };
 
+    let ring_clip = if ring_mode == RINGTONE_INCOMING {
+        incoming_ringtone_clip()
+    } else {
+        None
+    };
+    let notif_clip = if clock.notif_active {
+        notification_sound_clip()
+    } else {
+        None
+    };
+
     #[allow(clippy::cast_precision_loss)]
     let out_rate_f = out_rate as f32;
+    let out_rate_f64 = f64::from(out_rate.max(1));
     let mix_ch = channels.clamp(1, 8);
 
     for frame in data.chunks_mut(channels) {
         let mut bus = [0.0_f32; 8];
 
-        // 1. Harmonic ringtone / ringback
-        if ring_mode != RINGTONE_SILENT {
+        // 1. Incoming call custom 4s stereo WAV (looped cleanly) or outgoing dial ringback
+        if ring_mode == RINGTONE_INCOMING {
+            if let Some(clip) = ring_clip {
+                if !clip.left.is_empty() {
+                    let (l, r) = clip.sample_at(clock.ring_pos, true);
+                    bus[0] += l * 0.85;
+                    bus[1] += r * 0.85;
+                    let step = f64::from(clip.sample_rate) / out_rate_f64;
+                    #[allow(clippy::cast_precision_loss)]
+                    let len_f = clip.left.len() as f64;
+                    clock.ring_pos += step;
+                    if clock.ring_pos >= len_f {
+                        clock.ring_pos -= len_f;
+                    }
+                }
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                let t = clock.sample_clock as f32 / out_rate_f;
+                let tone = synth_ringtone_sample(ring_mode, t);
+                bus[0] += tone;
+                bus[1] += tone;
+            }
+        } else if ring_mode != RINGTONE_SILENT {
             #[allow(clippy::cast_precision_loss)]
-            let t = *sample_clock as f32 / out_rate_f;
+            let t = clock.sample_clock as f32 / out_rate_f;
             let tone = synth_ringtone_sample(ring_mode, t);
             bus[0] += tone;
             bus[1] += tone;
@@ -2049,6 +2290,24 @@ fn fill_output_f32(
             }
         }
 
+        // 5. Custom 1.1s stereo WAV message notification chime (one-shot, non-blocking)
+        if clock.notif_active {
+            if let Some(clip) = notif_clip {
+                #[allow(clippy::cast_precision_loss)]
+                let len_f = clip.left.len() as f64;
+                if clock.notif_pos < len_f && !clip.left.is_empty() {
+                    let (l, r) = clip.sample_at(clock.notif_pos, false);
+                    bus[0] += l * 0.85;
+                    bus[1] += r * 0.85;
+                    clock.notif_pos += f64::from(clip.sample_rate) / out_rate_f64;
+                } else {
+                    clock.notif_active = false;
+                }
+            } else {
+                clock.notif_active = false;
+            }
+        }
+
         // Soft transparent master limiter per channel (zero harsh digital clipping)
         if channels == 1 {
             let mut mono = (bus[0] + bus[1]) * 0.5;
@@ -2070,7 +2329,7 @@ fn fill_output_f32(
             }
         }
 
-        *sample_clock = sample_clock.wrapping_add(1);
+        clock.sample_clock = clock.sample_clock.wrapping_add(1);
     }
 }
 
@@ -2400,5 +2659,71 @@ mod tests {
                 "speed_x100={speed_x100}: audible click/discontinuity detected! max_jump={max_jump:.4}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_call_ringtone_and_notification_wavs_decode_and_play_cleanly() {
+        let ring = incoming_ringtone_clip().expect("call_ringtone.wav must decode");
+        assert_eq!(ring.sample_rate, 44_100);
+        assert!(ring.left.len() >= 170_000, "expected ~4.0s ringtone");
+        assert_eq!(ring.left.len(), ring.right.len());
+
+        let notif = notification_sound_clip().expect("notification.wav must decode");
+        assert_eq!(notif.sample_rate, 44_100);
+        assert!(notif.left.len() >= 44_000, "expected ~1.1s notification");
+        assert_eq!(notif.left.len(), notif.right.len());
+
+        // Verify looped ringtone wraps past clip end cleanly and emits non-zero stereo audio
+        let shared = SharedAudioState {
+            ringtone_mode: AtomicU8::new(RINGTONE_INCOMING),
+            ringtone_reset_seq: AtomicU64::new(1),
+            notif_trigger_seq: AtomicU64::new(0),
+            in_call: AtomicBool::new(false),
+            mic_muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            target_sample_rate_hz: AtomicU32::new(48_000),
+            target_bit_depth: AtomicU32::new(24),
+            active_output_sr: AtomicU32::new(48_000),
+            active_output_bits: AtomicU32::new(24),
+            active_output_channels: AtomicU32::new(2),
+            voice_playback_speed_x100: AtomicU32::new(100),
+            remote_streams: Mutex::new(HashMap::new()),
+            remote_screen_streams: Mutex::new(HashMap::new()),
+            remote_screen_muted: Mutex::new(HashMap::new()),
+            screen_audio_capture_enabled: AtomicBool::new(false),
+            screen_audio_tx_sink: Mutex::new(None),
+            peer_mix: Mutex::new(HashMap::new()),
+            mic_capture_queue: Mutex::new(VecDeque::new()),
+            call_tx_sink: Mutex::new(None),
+            voice_recorder: Mutex::new(VoiceNoteRecorder::default()),
+            voice_player: Mutex::new(None),
+            desired_mic_name: Mutex::new(None),
+            mic_change_seq: AtomicU64::new(0),
+            desired_out_name: Mutex::new(None),
+            out_change_seq: AtomicU64::new(0),
+            local_voice_level: AtomicU32::new(0),
+            remote_voice_levels: Mutex::new(HashMap::new()),
+        };
+
+        let mut clock = OutputMixClock::new(0, 0);
+        let mut buf = vec![0.0_f32; 48_000 * 2]; // 1 second @ 48 kHz stereo
+        let mut peak_ring = 0.0_f32;
+        for _ in 0..5 {
+            // 5 seconds (> 4s clip -> proves seamless looping!)
+            fill_output_f32(&mut buf, 2, 48_000, &shared, &mut clock);
+            peak_ring = peak_ring.max(buf.iter().fold(0.0_f32, |m, &v| m.max(v.abs())));
+        }
+        assert!(peak_ring > 0.05, "incoming ringtone peak too low: {peak_ring}");
+
+        // Silence ringtone, trigger notification chime once -> plays then auto-stops to silence
+        shared.ringtone_mode.store(RINGTONE_SILENT, Ordering::Release);
+        shared.notif_trigger_seq.fetch_add(1, Ordering::Release);
+        let mut notif_peak = 0.0_f32;
+        for _ in 0..2 {
+            fill_output_f32(&mut buf, 2, 48_000, &shared, &mut clock);
+            notif_peak = notif_peak.max(buf.iter().fold(0.0_f32, |m, &v| m.max(v.abs())));
+        }
+        assert!(notif_peak > 0.05, "notification chime peak too low: {notif_peak}");
+        assert!(!clock.notif_active, "notification chime must finish after ~1.1s");
     }
 }

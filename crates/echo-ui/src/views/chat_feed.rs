@@ -55,171 +55,7 @@ const BRAND_TIKTOK: Color = Color::from_rgb(0.0, 242.0 / 255.0, 234.0 / 255.0);
 /// X / Twitter crisp white-silver (`#E4E4E7`).
 const BRAND_TWITTER_X: Color = TEXT_PRIMARY;
 
-/// Built-in categorized emoji catalog for instant expressive chatting alongside `Ctrl+V` / OS emojis.
-const EMOJI_CATEGORIES: [(&str, &[(&str, &str)]); 6] = [
-    (
-        "Caras",
-        &[
-            ("😀", "feliz sonrisa"),
-            ("😂", "risa llorar lol xd"),
-            ("🤣", "carcajada risa rofl"),
-            ("😊", "sonrisa tierno"),
-            ("😍", "enamorado amor"),
-            ("🥰", "corazones amor"),
-            ("😘", "beso"),
-            ("😎", "gafas cool jefe"),
-            ("🤩", "estrellas wow"),
-            ("🥳", "fiesta cumple"),
-            ("😏", "picaro"),
-            ("🤔", "pensando duda"),
-            ("🤨", "ceja sospecha"),
-            ("😐", "serio"),
-            ("😑", "sin palabras"),
-            ("🙄", "ojos arriba"),
-            ("😴", "dormir sueño"),
-            ("🤯", "mente explotada"),
-            ("😱", "susto miedo"),
-            ("😳", "sonrojado"),
-            ("🥺", "por favor tierno"),
-            ("😢", "triste lagrima"),
-            ("😭", "llorando"),
-            ("😤", "enfadado"),
-            ("😡", "furioso rabia"),
-            ("🤬", "maldecir"),
-            ("🤮", "asco"),
-            ("🤡", "payaso clown"),
-            ("💀", "calavera muerto"),
-            ("👻", "fantasma"),
-            ("👽", "alien"),
-            ("🤖", "robot"),
-        ],
-    ),
-    (
-        "Gestos",
-        &[
-            ("👍", "ok bien pulgar"),
-            ("👎", "mal abajo"),
-            ("👏", "aplausos bravo"),
-            ("🙌", "celebrar manos"),
-            ("🤝", "trato saludo"),
-            ("🙏", "gracias por favor rezar"),
-            ("👌", "perfecto"),
-            ("✌️", "paz victoria"),
-            ("🤞", "suerte dedos"),
-            ("🤟", "rock amor"),
-            ("🤙", "llamar chill"),
-            ("👋", "hola adios saludo"),
-            ("💪", "fuerza gym"),
-            ("🫶", "corazon manos"),
-            ("🫡", "saludo militar si señor"),
-            ("🤦", "facepalm"),
-            ("🤷", "ni idea"),
-            ("👀", "ojos mirando"),
-            ("🧠", "cerebro listo"),
-            ("🫂", "abrazo"),
-        ],
-    ),
-    (
-        "Corazones",
-        &[
-            ("❤️", "corazon rojo amor"),
-            ("🧡", "corazon naranja"),
-            ("💛", "corazon amarillo"),
-            ("💚", "corazon verde"),
-            ("💙", "corazon azul"),
-            ("💜", "corazon morado"),
-            ("🖤", "corazon negro"),
-            ("🤍", "corazon blanco"),
-            ("💔", "corazon roto"),
-            ("❤️‍🔥", "fuego pasion"),
-            ("💕", "corazones"),
-            ("✨", "brillos magia"),
-            ("🔥", "fuego lit"),
-            ("💥", "explosion boom"),
-            ("⚡", "rayo rapido"),
-            ("💯", "cien perfecto"),
-            ("⭐", "estrella"),
-            ("🌟", "estrella brillante"),
-            ("🎉", "confeti fiesta"),
-            ("🎊", "celebracion"),
-        ],
-    ),
-    (
-        "Gaming",
-        &[
-            ("🎮", "mando juego gaming"),
-            ("🕹️", "arcade"),
-            ("🏆", "trofeo ganar campeon"),
-            ("🥇", "oro primero"),
-            ("🎯", "diana objetivo"),
-            ("🎲", "dado"),
-            ("♟️", "ajedrez"),
-            ("🎧", "auriculares musica"),
-            ("🎤", "microfono voz"),
-            ("💻", "portatil pc programar"),
-            ("🖥️", "monitor escritorio"),
-            ("⌨️", "teclado"),
-            ("🖱️", "raton"),
-            ("📱", "movil telefono"),
-            ("🚀", "cohete rapido"),
-            ("⚙️", "ajustes config"),
-            ("🔒", "seguridad candado"),
-            ("🛡️", "escudo proteccion"),
-            ("📡", "red servidor"),
-            ("🎬", "cine video"),
-        ],
-    ),
-    (
-        "Comida",
-        &[
-            ("🍕", "pizza"),
-            ("🍔", "hamburguesa"),
-            ("🍟", "patatas"),
-            ("🌮", "taco"),
-            ("🌯", "burrito"),
-            ("🍣", "sushi"),
-            ("🍜", "ramen"),
-            ("🍝", "pasta"),
-            ("🍩", "donut"),
-            ("🍪", "galleta"),
-            ("🎂", "tarta cumple"),
-            ("🍫", "chocolate"),
-            ("🍿", "palomitas"),
-            ("☕", "cafe"),
-            ("🍺", "cerveza"),
-            ("🍻", "brindis"),
-            ("🥂", "champan"),
-            ("🍷", "vino"),
-            ("🧋", "boba te"),
-            ("🍉", "sandia"),
-        ],
-    ),
-    (
-        "Animales",
-        &[
-            ("🐶", "perro"),
-            ("🐱", "gato"),
-            ("🦊", "zorro"),
-            ("🐻", "oso"),
-            ("🐼", "panda"),
-            ("🐨", "koala"),
-            ("🦁", "leon"),
-            ("🐯", "tigre"),
-            ("🐸", "rana pepe"),
-            ("🐵", "mono"),
-            ("🐧", "pinguino linux"),
-            ("🦉", "buho"),
-            ("🦅", "aguila"),
-            ("🦆", "pato"),
-            ("🦈", "tiburon"),
-            ("🐙", "pulpo"),
-            ("🦋", "mariposa"),
-            ("🐝", "abeja"),
-            ("🐉", "dragon"),
-            ("🦄", "unicornio"),
-        ],
-    ),
-];
+use crate::emoji_catalog::EMOJI_CATEGORIES;
 
 /// Renders the right Chat Floating Island (`Length::Fill`) with full responsive adaptation
 /// and seamless in-place spring-driven message send animation (zero cut / zero jump).
@@ -1587,8 +1423,10 @@ fn render_real_attachment_widget<'a>(
         .into();
     }
 
-    // Non-image document attachment keeps the document card
-    let open_path = resolved_path;
+    // Non-image document attachment keeps the safe download-only document card
+    // (NEVER auto-downloaded, NEVER executed on the local PC).
+    let remote_url = att.file_path.clone();
+    let save_name = att.file_name.clone();
     let mut col = column![container(
         row![
             container(Icon::FileText.view(18.0, INDIGO_400))
@@ -1599,21 +1437,26 @@ fn render_real_attachment_widget<'a>(
             Space::with_width(8),
             column![
                 text(att.file_name).size(13).color(TEXT_PRIMARY),
-                text(size_label).size(11).color(TEXT_MUTED),
+                text(format!("{size_label} • Solo descarga segura"))
+                    .size(11)
+                    .color(TEXT_MUTED),
             ]
             .spacing(2),
             Space::with_width(14),
             button(
                 row![
-                    Icon::FolderOpen.view(13.0, ACCENT_RESONANCE_CYAN),
+                    Icon::Download.view(13.0, ACCENT_RESONANCE_CYAN),
                     Space::with_width(5),
-                    text("Abrir archivo").size(11),
+                    text("Guardar archivo").size(11),
                 ]
                 .align_y(Alignment::Center)
             )
             .padding([6, 10])
             .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::OpenAttachmentPath(open_path)),
+            .on_press(EchoUiMessage::SaveAttachmentFromServer {
+                remote_url,
+                file_name: save_name,
+            }),
         ]
         .align_y(Alignment::Center),
     )
@@ -1882,7 +1725,7 @@ pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
             state.emoji_category_idx == idx && state.emoji_search_query.trim().is_empty();
         tabs = tabs.push(
             button(text(*cat_name).size(11))
-                .padding([4, 9])
+                .padding([5, 8])
                 .style(subtle_pill_button_style(is_active))
                 .on_press(EchoUiMessage::SelectEmojiCategory(idx)),
         );
@@ -1893,8 +1736,8 @@ pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
         &state.emoji_search_query,
     )
     .on_input(EchoUiMessage::EmojiSearchChanged)
-    .padding([6, 10])
-    .size(12)
+    .padding([10, 12])
+    .size(13)
     .style(floating_input_style);
 
     let q = state.emoji_search_query.trim().to_lowercase();
@@ -1916,29 +1759,42 @@ pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
     };
 
     let mut rows_col = column![].spacing(4);
-    for chunk in emojis_to_show.chunks(10) {
-        let mut r = row![].spacing(4).align_y(Alignment::Center);
-        for &em in chunk {
-            r = r.push(
-                button(
-                    container(text(em).size(20).shaping(text::Shaping::Advanced))
-                        .width(Length::Fixed(34.0))
-                        .height(Length::Fixed(34.0))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center),
-                )
-                .padding(0)
-                .style(list_item_button_style(false))
-                .on_press(EchoUiMessage::InsertEmoji(em.to_owned())),
-            );
+    if emojis_to_show.is_empty() {
+        rows_col = rows_col.push(
+            container(
+                text("Sin coincidencias para esa búsqueda")
+                    .size(12)
+                    .color(TEXT_MUTED),
+            )
+            .padding([24, 12])
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+        );
+    } else {
+        for chunk in emojis_to_show.chunks(10) {
+            let mut r = row![].spacing(4).align_y(Alignment::Center);
+            for &em in chunk {
+                r = r.push(
+                    button(
+                        container(text(em).size(20).shaping(text::Shaping::Advanced))
+                            .width(Length::Fixed(34.0))
+                            .height(Length::Fixed(34.0))
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding(0)
+                    .style(list_item_button_style(false))
+                    .on_press(EchoUiMessage::InsertEmoji(em.to_owned())),
+                );
+            }
+            rows_col = rows_col.push(r);
         }
-        rows_col = rows_col.push(r);
     }
 
     let win_w = state.window_width.max(340.0);
     let win_h = state.window_height.max(420.0);
-    let popover_w = 412.0_f32.min((win_w - 28.0).max(260.0));
-    let max_popover_h = (win_h - 150.0).clamp(240.0, 360.0);
+    let popover_w = 420.0_f32.min((win_w - 28.0).max(260.0));
+    let max_popover_h = (win_h - 130.0).clamp(300.0, 440.0);
 
     let origin_rect = if let Some(orig) = state.emoji_picker_origin {
         Rectangle {
@@ -1962,6 +1818,7 @@ pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
 
+    let grid_h = (max_popover_h - 156.0).clamp(160.0, 250.0);
     let popover_content = container(
         column![
             row![
@@ -1977,8 +1834,15 @@ pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
             .align_y(Alignment::Center),
             search,
             tabs.wrap(),
-            scrollable(rows_col)
-                .height(Length::Fixed(158.0))
+            scrollable(container(rows_col).padding([2, 2]).width(Length::Fill))
+                .height(Length::Fixed(grid_h))
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(4)
+                        .margin(1)
+                        .scroller_width(3)
+                        .spacing(4),
+                ))
                 .style(dark_scrollable_style),
         ]
         .spacing(8),
@@ -2382,7 +2246,7 @@ fn render_footer_composer(
         let placeholder = if metrics.ultra_compact_header {
             "Mensaje..."
         } else {
-            "Escribe un mensaje, usa emojis o pega imágenes con Ctrl+V..."
+            "Escribir mensaje..."
         };
 
         let text_box = text_input(placeholder, &state.composer_input)

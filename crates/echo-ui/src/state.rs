@@ -43,7 +43,9 @@ use iced::widget::{container, image as iced_image, scrollable, text_input};
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EditableResolutionAxis};
 use crate::mosaic_layout::compute_mosaic_grid_slots;
 use crate::responsive::ResponsiveMetrics;
-use crate::session::{app_data_dir, load_saved_session, DEFAULT_SERVER_URL};
+use crate::session::{
+    app_data_dir, load_saved_session, load_workspace_cache, DEFAULT_SERVER_URL,
+};
 use crate::spring::{DampedSpring, SpringConfig};
 use crate::updater::{just_updated_from_version, AppUpdateState, CURRENT_VERSION};
 use crate::viewport::VirtualViewport;
@@ -619,6 +621,62 @@ impl StagedAttachment {
     }
 }
 
+/// Snapshot of OS hardware devices probed asynchronously right after app launch so cold startup
+/// never blocks the window creation or first frame.
+#[derive(Debug, Clone)]
+pub struct HardwareProbeSnapshot {
+    /// Detected GPU adapter name, if available.
+    pub gpu_adapter_name: Option<String>,
+    /// Supported hardware video encoder names (`AV1`, `H.265 (HEVC)`, `H.264`).
+    pub available_codecs: Vec<String>,
+    /// Connected OS monitors.
+    pub available_monitors: Vec<MonitorDisplayInfo>,
+    /// Connected webcams.
+    pub available_webcams: Vec<WebcamDeviceInfo>,
+    /// Available audio capture microphones.
+    pub available_microphones: Vec<MicDeviceInfo>,
+    /// Available audio playback output devices.
+    pub available_audio_outputs: Vec<AudioOutputDeviceInfo>,
+}
+
+/// Probes GPU codecs, displays, webcams, and audio devices (intended to run on a background thread).
+#[must_use]
+pub fn probe_hardware_devices() -> HardwareProbeSnapshot {
+    let hw_info = detect_gpu_hardware_info();
+    let gpu_adapter_name = hw_info
+        .as_ref()
+        .map(|hw| hw.adapter_name.clone())
+        .filter(|name| !name.is_empty());
+    let available_codecs = supported_codec_options(hw_info.as_ref());
+    let available_monitors = list_available_monitors();
+    let available_webcams = list_available_webcams();
+    let available_microphones = list_available_microphones();
+    let available_audio_outputs = list_available_output_devices();
+
+    HardwareProbeSnapshot {
+        gpu_adapter_name,
+        available_codecs,
+        available_monitors,
+        available_webcams,
+        available_microphones,
+        available_audio_outputs,
+    }
+}
+
+/// Returns `true` if `file_name` is a safe raster image that can be rendered inline in chat
+/// (excludes `.svg` and all non-image documents/executables so nothing unsafe is ever auto-downloaded).
+#[must_use]
+pub fn is_safe_inline_image_name(file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".bmp")
+        || lower.ends_with(".ico")
+}
+
 /// Returns `true` if `file_name` has a supported image extension (`JPG`, `JPEG`, `JPEG-XL`, `HEIC`, `WEBP`, `PNG`, `SVG`, `GIF`).
 #[must_use]
 pub fn is_supported_image_name(file_name: &str) -> bool {
@@ -645,43 +703,94 @@ pub fn is_video_file(path: &std::path::Path) -> bool {
     if matches!(
         ext.as_str(),
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp" | "3g2" | "mpg"
-            | "mpeg" | "ogv" | "ts" | "mts" | "m2ts" | "vob" | "rmvb"
+            | "mpeg" | "ogv" | "ts" | "mts" | "m2ts" | "vob" | "rmvb" | "rm" | "asf" | "divx"
+            | "f4v" | "h264" | "h265" | "hevc" | "m2v" | "mxf" | "nut" | "qt" | "svi" | "y4m"
     ) {
         return true;
     }
     if let Ok(mut f) = std::fs::File::open(path) {
         use std::io::Read;
-        let mut hdr = [0_u8; 16];
+        let mut hdr = [0_u8; 64];
         if let Ok(n) = f.read(&mut hdr) {
-            if n >= 4 && hdr[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+            if is_video_magic_bytes(&hdr[..n]) {
                 return true;
             }
-            if n >= 12 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"AVI " {
-                return true;
-            }
-            if n >= 4 && &hdr[0..3] == b"FLV" && hdr[3] == 0x01 {
-                return true;
-            }
-            if n >= 12 && &hdr[4..8] == b"ftyp" {
-                let brand = &hdr[8..12];
-                if matches!(
-                    brand,
-                    b"isom"
-                        | b"iso2"
-                        | b"iso5"
-                        | b"iso6"
-                        | b"mp41"
-                        | b"mp42"
-                        | b"M4V "
-                        | b"qt  "
-                        | b"avc1"
-                        | b"3gp4"
-                        | b"3gp5"
-                        | b"3gp6"
-                ) {
-                    return true;
-                }
-            }
+        }
+    }
+    false
+}
+
+/// Inspects the leading bytes of a file/payload for known video container signatures
+/// (prevents disguised videos renamed to `.pdf`, `.bin`, `.txt`, etc.).
+#[must_use]
+pub fn is_video_magic_bytes(hdr: &[u8]) -> bool {
+    // Matroska / WebM EBML header
+    if hdr.len() >= 4 && hdr[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return true;
+    }
+    // AVI RIFF....AVI
+    if hdr.len() >= 12 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"AVI " {
+        return true;
+    }
+    // FLV header
+    if hdr.len() >= 4 && &hdr[0..3] == b"FLV" && hdr[3] == 0x01 {
+        return true;
+    }
+    // ASF / WMV GUID header
+    if hdr.len() >= 16
+        && hdr[0..16]
+            == [
+                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00,
+                0x62, 0xCE, 0x6C,
+            ]
+    {
+        return true;
+    }
+    // MPEG-PS / MPEG-1/2 pack & sequence start codes
+    if hdr.len() >= 4
+        && (hdr[0..4] == [0x00, 0x00, 0x01, 0xBA] || hdr[0..4] == [0x00, 0x00, 0x01, 0xB3])
+    {
+        return true;
+    }
+    // Ogg container carrying Theora or Dirac video stream
+    if hdr.len() >= 36
+        && &hdr[0..4] == b"OggS"
+        && (hdr.windows(7).any(|w| w == b"\x80theora")
+            || hdr.windows(5).any(|w| w == b"BBCD\0")
+            || hdr.windows(8).any(|w| w == b"fishead\0"))
+    {
+        return true;
+    }
+    // YUV4MPEG2 raw video header
+    if hdr.len() >= 9 && &hdr[0..9] == b"YUV4MPEG2" {
+        return true;
+    }
+    // ISOBMFF ftyp box (MP4 / MOV / M4V / 3GP / DASH) — still permits HEIC/AVIF/JXL still images!
+    if hdr.len() >= 12 && &hdr[4..8] == b"ftyp" {
+        let brand = &hdr[8..12];
+        if matches!(
+            brand,
+            b"isom"
+                | b"iso2"
+                | b"iso5"
+                | b"iso6"
+                | b"mp41"
+                | b"mp42"
+                | b"M4V "
+                | b"M4VH"
+                | b"M4VP"
+                | b"qt  "
+                | b"avc1"
+                | b"3gp4"
+                | b"3gp5"
+                | b"3gp6"
+                | b"3g2a"
+                | b"dash"
+                | b"MSNV"
+                | b"NDXC"
+                | b"f4v "
+        ) {
+            return true;
         }
     }
     false
@@ -1361,6 +1470,8 @@ pub struct EchoUiState {
     pub auth_password_input: String,
     /// Registration password confirmation input.
     pub auth_password_confirm_input: String,
+    /// When `true`, reveals the typed password in plaintext on the Login & Register views.
+    pub auth_show_password: bool,
     /// Registration bio input.
     pub auth_bio_input: String,
     /// Registration fallback avatar color.
@@ -1736,12 +1847,32 @@ pub struct EchoUiState {
     pub call_pip: CallPipState,
     /// Optional fullscreen video target during a call (local/remote webcam or screen share).
     pub call_fullscreen_video: Option<CallFullscreenTarget>,
-    /// Current zoom multiplier for fullscreen call video (`0.5..=6.0`, default `1.0`).
+    /// Current zoom multiplier for fullscreen call video (`1.0..=6.0`, default `1.0`).
     pub call_fullscreen_zoom: f32,
     /// Horizontal pan offset in logical pixels for fullscreen call video.
     pub call_fullscreen_pan_x: f32,
     /// Vertical pan offset in logical pixels for fullscreen call video.
     pub call_fullscreen_pan_y: f32,
+    /// `true` while the app window is in True OS Monitor Fullscreen (`window::Mode::Fullscreen`, no title bar).
+    pub call_os_fullscreen: bool,
+    /// Tracks whether the OS window was maximized right before entering True OS Monitor Fullscreen.
+    pub call_os_fs_was_maximized: bool,
+    /// `true` while the compact top-left floating banner in fullscreen stream mode is visible.
+    pub call_fs_banner_visible: bool,
+    /// Spring driving the compact top-left fullscreen banner (`1.0` = visible with mini bounce, `0.0` = tucked up).
+    pub call_fs_banner_spring: DampedSpring,
+    /// `true` when the cursor is near the top edge while the fullscreen banner is hidden.
+    pub call_fs_top_hover: bool,
+    /// Spring driving the top-edge downward reveal chevron (`0.0` = tucked above top, `1.0` = dropped down with bounce).
+    pub call_fs_top_chevron_spring: DampedSpring,
+    /// `true` while the Call Room bottom controls dock (`Retransmisión`, `Audio`, `Cámara`, `Controles`) is visible.
+    pub call_dock_visible: bool,
+    /// Spring driving the collapsible Call Room bottom controls dock (`1.0` = open with mini bounce, `0.0` = hidden).
+    pub call_dock_spring: DampedSpring,
+    /// `true` when the cursor is near the bottom edge of the Call Room while the bottom controls are hidden.
+    pub call_dock_bottom_hover: bool,
+    /// Spring driving the bottom-edge upward reveal chevron in the Call Room (`0.0` = tucked below, `1.0` = bounced up).
+    pub call_dock_chevron_spring: DampedSpring,
     /// Whether the Echo application window currently has OS foreground focus.
     pub window_is_focused: bool,
     /// Cached native OS window handle (`HWND` on Windows) used for Windows IMM32/TSF (`Win + .`).
@@ -1829,74 +1960,41 @@ impl EchoUiState {
             .get_or_init_configuracion_dispositivo()
             .unwrap_or_else(|_| fallback_device_config());
 
-        // Auto-detect real GPU hardware, supported HW codecs & connected monitors on boot
-        let mut cfg_changed = false;
-        let hw_info = detect_gpu_hardware_info();
-        let available_codecs = supported_codec_options(hw_info.as_ref());
-        let available_monitors = list_available_monitors();
-
-        if let Some(ref hw) = hw_info {
-            if !hw.adapter_name.is_empty() && device_config.gpu_nombre != hw.adapter_name {
-                device_config.gpu_nombre = hw.adapter_name.clone();
-                cfg_changed = true;
-            }
-        }
-        if !available_codecs
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(&device_config.codec_preferido))
-        {
-            if let Some(best) = available_codecs.first() {
-                device_config.codec_preferido = best.clone();
-                cfg_changed = true;
-            }
-        }
-        if let Some(mon0) = available_monitors.first() {
-            if mon0.width >= 1280 && mon0.height >= 720 {
-                if device_config.monitor_ancho_nativo != mon0.width
-                    || device_config.monitor_alto_nativo != mon0.height
-                {
-                    device_config.monitor_ancho_nativo = mon0.width;
-                    device_config.monitor_alto_nativo = mon0.height;
-                    cfg_changed = true;
-                }
-                if device_config.res_captura_ancho > mon0.width
-                    || device_config.res_captura_alto > mon0.height
-                    || device_config.res_captura_alto < 720
-                {
-                    device_config.res_captura_ancho = mon0.width;
-                    device_config.res_captura_alto = mon0.height;
-                    cfg_changed = true;
-                }
-            }
-            let allowed_fps = ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(
-                mon0.refresh_rate_hz,
-            );
-            if !allowed_fps.contains(&device_config.fps) {
-                device_config.fps = *allowed_fps.last().unwrap_or(&60);
-                cfg_changed = true;
-            }
-        } else if device_config.fps > 120 {
-            device_config.fps = 120;
-            cfg_changed = true;
-        }
+        // Keep startup instantaneous: defer heavy OS hardware probes (DXGI/NVENC/AMF GPU codecs,
+        // xcap monitors, nokhwa webcams, cpal WASAPI microphones/outputs) to an immediate
+        // background task right after the window opens (`HardwareDevicesProbed`).
         if !matches!(device_config.bitrate_mbps, 6 | 8 | 12 | 18 | 25 | 32) {
             device_config.bitrate_mbps = device_config.bitrate_mbps.clamp(6, 32);
-            cfg_changed = true;
         }
-        if cfg_changed {
-            let _ = db.save_configuracion_dispositivo(&device_config);
-        }
+        let available_codecs = vec![
+            "AV1".to_owned(),
+            "H.265 (HEVC)".to_owned(),
+            "H.264".to_owned(),
+        ];
+        let available_monitors = Vec::new();
+        let available_webcams = Vec::new();
+        let available_microphones = Vec::new();
+        let available_audio_outputs = Vec::new();
 
         let saved = load_saved_session();
         let server_url = DEFAULT_SERVER_URL.to_owned();
-        let (token_opt, validating) = match saved {
+        let (token_opt, validating, initial_auth, initial_user, initial_ws) = match saved {
             Some(s)
                 if !s.token.trim().is_empty()
                     && s.server_url.trim_end_matches('/') == DEFAULT_SERVER_URL =>
             {
-                (Some(s.token), true)
+                let mut user = s
+                    .cached_user
+                    .map(dto_to_usuario)
+                    .unwrap_or_else(empty_user);
+                if user.id.is_empty() {
+                    user.id = s.user_id;
+                }
+                let api_tmp = EchoApiClient::new(&server_url, Some(s.token.clone()));
+                let ws_handle = WsConnectionHandle::spawn(api_tmp.ws_url(), s.token.clone());
+                (Some(s.token), true, true, user, Some(ws_handle))
             }
-            _ => (None, false),
+            _ => (None, false, false, empty_user(), None),
         };
 
         let api = EchoApiClient::new(&server_url, token_opt);
@@ -1909,9 +2007,6 @@ impl EchoUiState {
             default_days.insert(d.to_owned());
         }
 
-        let available_webcams = list_available_webcams();
-        let available_microphones = list_available_microphones();
-        let available_audio_outputs = list_available_output_devices();
         let audio_engine = AudioEngineHandle::start();
         let active_input_audio_fmt = audio_engine.active_input_format();
         let active_output_audio_fmt = audio_engine.active_output_format();
@@ -1923,9 +2018,9 @@ impl EchoUiState {
         let muted_conversations = db.list_muted_conversations().unwrap_or_default();
         let server_today = now.date_naive();
 
-        Self {
+        let mut state = Self {
             db,
-            is_authenticated: false,
+            is_authenticated: initial_auth,
             auth_validating_saved_session: validating,
             auth_tab: AuthTab::Login,
             server_url_input: server_url,
@@ -1934,17 +2029,18 @@ impl EchoUiState {
             auth_email_input: String::new(),
             auth_password_input: String::new(),
             auth_password_confirm_input: String::new(),
+            auth_show_password: false,
             auth_bio_input: String::new(),
             auth_color_input: "#6366F1".to_owned(),
             auth_avatar_file: None,
-            auth_busy: validating,
+            auth_busy: false,
             auth_error: None,
             auth_challenge: None,
             auth_verify_code_input: String::new(),
             api,
-            ws: None,
+            ws: initial_ws,
             ws_connected: false,
-            local_user: empty_user(),
+            local_user: initial_user,
             todos_usuarios: Vec::new(),
             estados: default_estados_catalog(),
             conversaciones: Vec::new(),
@@ -2125,6 +2221,16 @@ impl EchoUiState {
             call_fullscreen_zoom: 1.0,
             call_fullscreen_pan_x: 0.0,
             call_fullscreen_pan_y: 0.0,
+            call_os_fullscreen: false,
+            call_os_fs_was_maximized: false,
+            call_fs_banner_visible: true,
+            call_fs_banner_spring: DampedSpring::new(1.0, SpringConfig::EDGE_BOUNCE),
+            call_fs_top_hover: false,
+            call_fs_top_chevron_spring: DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE),
+            call_dock_visible: true,
+            call_dock_spring: DampedSpring::new(1.0, SpringConfig::EDGE_BOUNCE),
+            call_dock_bottom_hover: false,
+            call_dock_chevron_spring: DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE),
             window_is_focused: true,
             native_window_raw_id: None,
             remote_video_decoder: RemoteVideoDecoderHandle::spawn(),
@@ -2155,6 +2261,111 @@ impl EchoUiState {
             calendar_slide_snapshot: None,
             calendar_slide_seq: 0,
             pending_calendar_slide: None,
+        };
+
+        // Hydrate cached workspace & active chat immediately so Frame 0 displays real chats
+        // with ZERO login flash while live online sync runs in the background.
+        if state.is_authenticated {
+            if let Some(cache) = load_workspace_cache() {
+                if let Some(snap) = cache.snapshot {
+                    state.apply_workspace_snapshot(snap);
+                }
+                if !cache.active_conv_id.is_empty()
+                    && state
+                        .conversaciones
+                        .iter()
+                        .any(|c| c.id == cache.active_conv_id)
+                {
+                    state.active_conversacion_id = cache.active_conv_id.clone();
+                }
+                if !cache.active_messages.is_empty()
+                    && cache.active_conv_id == state.active_conversacion_id
+                {
+                    let mapped_msgs: Vec<_> = cache
+                        .active_messages
+                        .into_iter()
+                        .map(dto_to_mensaje)
+                        .collect();
+                    let mapped_parts: Vec<_> = cache
+                        .active_participants
+                        .into_iter()
+                        .map(dto_to_participante)
+                        .collect();
+                    state
+                        .cached_messages_by_conv
+                        .insert(state.active_conversacion_id.clone(), mapped_msgs.clone());
+                    state
+                        .cached_participants_by_conv
+                        .insert(state.active_conversacion_id.clone(), mapped_parts.clone());
+                    state.mensajes = mapped_msgs;
+                    state.participantes = mapped_parts;
+                }
+            }
+        }
+
+        state
+    }
+
+    /// Applies the results of the non-blocking background hardware probe (`HardwareDevicesProbed`)
+    /// after the window is already visible, updating GPU/monitor/FPS preferences if needed.
+    pub fn apply_hardware_probe(&mut self, probe: HardwareProbeSnapshot) {
+        let mut cfg_changed = false;
+        if let Some(ref gpu_name) = probe.gpu_adapter_name {
+            if !gpu_name.is_empty() && self.device_config.gpu_nombre != *gpu_name {
+                self.device_config.gpu_nombre = gpu_name.clone();
+                cfg_changed = true;
+            }
+        }
+        if !probe.available_codecs.is_empty() {
+            self.available_codecs = probe.available_codecs;
+            if !self
+                .available_codecs
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&self.device_config.codec_preferido))
+            {
+                if let Some(best) = self.available_codecs.first() {
+                    self.device_config.codec_preferido = best.clone();
+                    cfg_changed = true;
+                }
+            }
+        }
+        self.available_monitors = probe.available_monitors;
+        if let Some(mon0) = self.available_monitors.first() {
+            if mon0.width >= 1280 && mon0.height >= 720 {
+                if self.device_config.monitor_ancho_nativo != mon0.width
+                    || self.device_config.monitor_alto_nativo != mon0.height
+                {
+                    self.device_config.monitor_ancho_nativo = mon0.width;
+                    self.device_config.monitor_alto_nativo = mon0.height;
+                    cfg_changed = true;
+                }
+                if self.device_config.res_captura_ancho > mon0.width
+                    || self.device_config.res_captura_alto > mon0.height
+                    || self.device_config.res_captura_alto < 720
+                {
+                    self.device_config.res_captura_ancho = mon0.width;
+                    self.device_config.res_captura_alto = mon0.height;
+                    cfg_changed = true;
+                }
+            }
+            let allowed_fps = ConfiguracionDispositivoRecord::allowed_fps_for_refresh_rate(
+                mon0.refresh_rate_hz,
+            );
+            if !allowed_fps.contains(&self.device_config.fps) {
+                self.device_config.fps = *allowed_fps.last().unwrap_or(&60);
+                cfg_changed = true;
+            }
+        } else if self.device_config.fps > 120 {
+            self.device_config.fps = 120;
+            cfg_changed = true;
+        }
+        self.available_webcams = probe.available_webcams;
+        self.available_microphones = probe.available_microphones;
+        self.available_audio_outputs = probe.available_audio_outputs;
+        self.active_input_audio_fmt = self.audio_engine.active_input_format();
+        self.active_output_audio_fmt = self.audio_engine.active_output_format();
+        if cfg_changed {
+            let _ = self.db.save_configuracion_dispositivo(&self.device_config);
         }
     }
 
@@ -2163,10 +2374,11 @@ impl EchoUiState {
         self.now = Local::now();
         self.active_timeouts = snap.expulsiones_activas;
         self.timeouts_synced_at = Instant::now();
+        let local_today = self.now.date_naive();
         if let Ok(parsed) = NaiveDate::parse_from_str(snap.server_date.trim(), "%Y-%m-%d") {
-            self.server_today = parsed;
+            self.server_today = parsed.max(local_today);
         } else {
-            self.server_today = self.now.date_naive();
+            self.server_today = local_today;
         }
         self.local_user = dto_to_usuario(snap.local_user);
         self.estados = snap.estados.into_iter().map(dto_to_estado).collect();
@@ -2440,6 +2652,7 @@ impl EchoUiState {
         self.call_started_at = None;
         self.auth_password_input.clear();
         self.auth_password_confirm_input.clear();
+        self.auth_show_password = false;
         self.api = EchoApiClient::new(&self.server_url_input, None);
         self.ws_connected = false;
         self.local_user = empty_user();
@@ -2497,6 +2710,12 @@ impl EchoUiState {
         self.call_fullscreen_zoom = 1.0;
         self.call_fullscreen_pan_x = 0.0;
         self.call_fullscreen_pan_y = 0.0;
+        self.call_os_fullscreen = false;
+        self.call_os_fs_was_maximized = false;
+        self.call_fs_banner_visible = true;
+        self.call_fs_banner_spring = DampedSpring::new(1.0, SpringConfig::EDGE_BOUNCE);
+        self.call_fs_top_hover = false;
+        self.call_fs_top_chevron_spring = DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
         self.call_pip.reset();
         self.active_call_dropdown = ActiveCallDropdown::None;
         self.call_dropdown_spring.set_immediate(0.0);
@@ -2525,7 +2744,9 @@ impl EchoUiState {
             self.call_fullscreen_video,
             Some(CallFullscreenTarget::LocalScreen | CallFullscreenTarget::LocalWebcam)
         ) {
-            PreviewRequest::Fullscreen { max_w: 1920 }
+            PreviewRequest::Fullscreen {
+                max_w: self.device_config.res_captura_ancho.max(1920),
+            }
         } else if self.active_pane == ActiveWorkspacePane::SpatialRoom3D
             && self.call_fullscreen_video.is_none()
         {
@@ -2681,6 +2902,10 @@ impl EchoUiState {
             || !self.context_menu_spring.is_at_rest()
             || !self.call_pill_shift_spring.is_at_rest()
             || !self.call_pill_drop_spring.is_at_rest()
+            || !self.call_fs_banner_spring.is_at_rest()
+            || !self.call_fs_top_chevron_spring.is_at_rest()
+            || !self.call_dock_spring.is_at_rest()
+            || !self.call_dock_chevron_spring.is_at_rest()
             || !self.smooth_window_w.is_at_rest()
             || !self.smooth_window_h.is_at_rest()
             || (self.call_fullscreen_video.is_some() && self.call_pip.is_animating())

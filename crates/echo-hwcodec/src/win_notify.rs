@@ -9,7 +9,7 @@ use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -92,7 +92,7 @@ pub fn show_desktop_notification(title: &str, body: &str) {
                 szTip: encode_utf16_fixed::<128>("Echo"),
                 szInfoTitle: encode_utf16_fixed::<64>(&title_owned),
                 szInfo: encode_utf16_fixed::<256>(&body_owned),
-                dwInfoFlags: NIIF_INFO,
+                dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
                 ..Default::default()
             };
 

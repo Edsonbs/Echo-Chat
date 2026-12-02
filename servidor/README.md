@@ -4,11 +4,11 @@
 
 # E C H O &nbsp; S E R V E R
 
-*Backend autoalojable para Echo Chat: ligero, privado y listo para funcionar sin abrir puertos en tu router.*
+*Backend autoalojable de alta concurrencia en Rust + PostgreSQL 16 para Echo Chat: rápido, seguro, escalable y con 0 puertos abiertos en tu router.*
 
 <br/>
 
-[Qué gestiona](#qué-gestiona-el-servidor) &nbsp;·&nbsp; [Despliegue con Docker](#despliegue-con-docker) &nbsp;·&nbsp; [Instalación nativa](#instalación-nativa-en-linux) &nbsp;·&nbsp; [Volver al inicio](../README.md)
+[Arquitectura](#arquitectura-y-reglas) &nbsp;·&nbsp; [Despliegue con Docker](#despliegue-con-docker) &nbsp;·&nbsp; [Conexión a Cloudflare Tunnel](#conexión-a-tu-cloudflare-tunnel-compartido) &nbsp;·&nbsp; [Mantenimiento](#mantenimiento-y-copias-de-seguridad) &nbsp;·&nbsp; [Volver al inicio](../README.md)
 
 <br/>
 
@@ -16,134 +16,104 @@
 
 ---
 
-**Echo Server** es el servicio que sincroniza cuentas, conversaciones, grupos, archivos adjuntos, calendarios y señalización de llamadas entre los usuarios de Echo Chat. Está pensado para funcionar de forma continua en cualquier servidor Linux modesto o VPS sin apenas mantenimiento.
+**Echo Server** sincroniza cuentas, conversaciones, grupos, adjuntos deduplicados, calendarios y señalización de llamadas entre los usuarios de Echo Chat. Funciona sobre **PostgreSQL 16** (MVCC asíncrono con `sqlx::PgPool`) y **Argon2id no bloqueante** (`spawn_blocking`), por lo que rinde con latencia mínima en un Mini-PC doméstico y escala limpiamente a miles o millones de usuarios y mensajes cambiando solo la máquina o añadiendo réplicas.
 
 ---
 
-## Qué gestiona el servidor
+## Arquitectura y reglas
 
-| Área | Papel del servidor |
+| Área | Implementación |
 | :--- | :--- |
-| **Cuentas y sesiones** | Registro, inicio de sesión seguro y validación de sesiones activas. |
-| **Mensajes, grupos y calendario** | Persistencia local en SQLite con sincronización en tiempo real. |
-| **Avatares y adjuntos** | Almacenamiento validado de imágenes, notas de voz y documentos compartidos. |
-| **Llamadas** | Solo el aviso inicial y la coordinación de conexión; el audio, la cámara y la pantalla viajan directamente entre los participantes sin pasar por el servidor. |
+| **Motor de datos** | **PostgreSQL 16** (`sqlx::PgPool` 100% Rust puro con TLS `rustls`, sin bloqueo global de BD, índice GIN de búsqueda de texto en español). |
+| **Cuentas y unicidad** | Argon2id fuera del hilo de red, sesiones SHA-256 de 256 bits, 2FA por correo SMTP, **1 cuenta por correo** y unicidad estricta insensible a mayúsculas en correo, `@handle` y nombre visible. |
+| **Adjuntos y limpieza física** | Deduplicación por **SHA-256** (1 único `.bin` físico en disco por archivo repetido), máx. 15 MB, 0 vídeos, borrado físico inmediato al eliminar mensajes/grupos/avatares antiguos + recolector de basura al arranque. |
+| **Llamadas y pantalla compartida** | **0 bytes/s de vídeo o audio en el servidor**: el backend solo coordina señalización JSON por WebSocket y guarda el registro `CALL_LOG`; voz sin compresión y pantalla compartida viajan 100% P2P UDP entre los participantes. |
 
 ---
 
 ## Despliegue con Docker
 
-La forma más sencilla de ponerlo en marcha es con Docker y Docker Compose: todo viene preparado en [`Dockerfile`](./Dockerfile) y [`docker-compose.yml`](./docker-compose.yml), sin necesidad de instalar compiladores en el servidor.
+Todo viene listo en [`Dockerfile`](./Dockerfile) y [`docker-compose.yml`](./docker-compose.yml) con dos servicios aislados (`echo-postgres` y `echo-server`) sin duplicar `cloudflared`.
 
-### 1. Copiar la carpeta al servidor
-
-Desde tu equipo, sube la carpeta `servidor` a tu máquina Linux (sustituyendo `usuario` y `IP_DEL_SERVIDOR`):
+### 1. Configurar `.env`
 
 ```bash
-scp -r ./servidor usuario@IP_DEL_SERVIDOR:~/echo-servidor
-ssh usuario@IP_DEL_SERVIDOR
-cd ~/echo-servidor
-```
-
-Si aún no tienes Docker instalado:
-
-```bash
-curl -fsSL https://get.docker.com | sudo sh
-sudo usermod -aG docker $USER
-# Cierra la sesión SSH y vuelve a entrar para aplicar el cambio
-```
-
-### 2. Arrancar el servidor
-
-Puedes elegir entre tres modalidades según cómo quieras acceder a él:
-
-#### Opción A — Dominio propio con Cloudflare Tunnel (recomendado)
-Te permite usar una dirección HTTPS fija (`https://echo.tudominio.com`) sin abrir ningún puerto en tu router.
-
-1. En [Cloudflare Zero Trust](https://one.dash.cloudflare.com/), crea un túnel (*Networks → Tunnels → Create a tunnel → Cloudflared*) y copia su token.
-2. En **Public Hostname**, apunta tu subdominio al servicio interno:
-   - **Type**: `HTTP`
-   - **URL**: `echo-server:8080`
-3. Guarda el token en `.env` y levanta los contenedores:
-
-```bash
+cd /home/eddy/aplicaciones/Echo-Chat/servidor
 cp .env.example .env
-nano .env   # pega tu CLOUDFLARE_TUNNEL_TOKEN=...
-docker compose --profile tunnel up -d --build
+chmod 600 .env
 ```
 
-#### Opción B — Túnel rápido de prueba (sin dominio)
-Ideal para probar el servidor al momento sin configurar ningún dominio:
+Genera una contraseña aleatoria segura para PostgreSQL y configúrala junto con tus credenciales SMTP:
 
 ```bash
-docker compose --profile quick-tunnel up -d --build
-docker compose logs quick-tunnel
+openssl rand -hex 24
+nano .env
 ```
 
-En la salida verás una dirección HTTPS temporal (`https://....trycloudflare.com`).
-
-#### Opción C — Solo servidor local (para Tailscale u otro proxy inverso)
+### 2. Construir y arrancar PostgreSQL + Echo Server
 
 ```bash
 docker compose up -d --build
 ```
 
-El servicio queda escuchando únicamente en `127.0.0.1:8080`, listo para exponerlo con Tailscale Funnel (`sudo tailscale funnel 8080`), Caddy o Nginx.
-
-### 3. Comprobar el estado
+### 3. Verificar salud del servidor y PostgreSQL
 
 ```bash
+docker compose ps
 curl http://127.0.0.1:8080/health
 ```
 
 Respuesta esperada:
 
 ```json
-{"service":"echo-server","status":"ok","version":"1.0.0"}
+{"db":"postgresql","service":"echo-server","status":"ok","version":"1.3.0"}
 ```
 
 ---
 
-## Seguridad básica recomendada
+## Conexión a tu Cloudflare Tunnel compartido
 
-Si utilizas un túnel saliente (Cloudflare Tunnel o Tailscale), puedes bloquear todas las conexiones entrantes en el servidor excepto SSH en tu red local:
+`echo-server` publica `127.0.0.1:8080` en el host y **nunca** expone PostgreSQL fuera de su red interna privada `echo_internal`.
 
-```bash
-sudo ufw default deny incoming
-sudo ufw default allow outgoing
-sudo ufw allow from 192.168.0.0/16 to any port 22 proto tcp
-sudo ufw enable
+- **Si tu contenedor global `cloudflared` corre en `network_mode: host`**: apunta el *Public Hostname* en Cloudflare a `http://127.0.0.1:8080` (funciona sin cambios adicionales).
+- **Si tu contenedor global `cloudflared` corre en una red Docker compartida** (por ejemplo `cloudflare_net`) y apunta a `http://echo-server:8080`, crea un archivo `servidor/docker-compose.override.yml` (que no toca el repositorio Git):
+
+```yaml
+services:
+  echo-server:
+    networks:
+      - echo_internal
+      - NOMBRE_DE_LA_RED_DE_TU_TUNEL
+
+networks:
+  NOMBRE_DE_LA_RED_DE_TU_TUNEL:
+    external: true
 ```
+
+Y aplica con `docker compose up -d`. Así `echo-server` se conecta automáticamente a tu túnel tras cada reinicio mientras `echo-postgres` permanece 100% aislado.
 
 ---
 
 ## Mantenimiento y copias de seguridad
 
 ```bash
-# Ver estado y recursos
+# Ver estado y consumo de RAM/CPU
 docker compose ps
-docker stats --no-stream echo-server
+docker stats --no-stream echo-postgres echo-server
 
-# Consultar registros en vivo
+# Logs en vivo
 docker compose logs -f echo-server
 
-# Reconstruir tras una actualización
-docker compose --profile tunnel up -d --build
+# Actualizar tras un git pull
+git pull
+docker compose up -d --build
 
-# Copia de seguridad completa de la base de datos y archivos
-docker run --rm -v echo-servidor_echo_data:/data -v $(pwd):/backup alpine \
-  tar czf /backup/echo_backup_$(date +%Y%m%d).tar.gz -C /data .
-```
+# Copia de seguridad lógica consistente de PostgreSQL (en caliente, sin parar el servidor)
+docker exec echo-postgres pg_dump -U echo -d echo_chat -Fc > backup_echo_$(date +%Y%m%d).dump
 
----
-
-## Instalación nativa en Linux
-
-Si prefieres ejecutarlo directamente como servicio de `systemd` sin Docker, dispones del instalador [`install.sh`](./install.sh) y la unidad [`echo-server.service`](./echo-server.service):
-
-```bash
-chmod +x install.sh
-sudo ./install.sh
+# Copia de seguridad de avatares y adjuntos
+docker run --rm -v servidor_echo_media_data:/data -v $(pwd):/backup alpine \
+  tar czf /backup/echo_media_$(date +%Y%m%d).tar.gz -C /data .
 ```
 
 ---

@@ -44,19 +44,20 @@ use crate::message::{
     ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage, EditableResolutionAxis,
 };
 use crate::session::{
-    attachment_cache_dir, avatar_cache_dir, clear_saved_session, save_session, unfurl_cache_dir,
-    SavedSession, DEFAULT_SERVER_URL,
+    attachment_cache_dir, avatar_cache_dir, clear_saved_session, clear_workspace_cache,
+    save_session, save_workspace_cache_active_conv_async, save_workspace_cache_snapshot_async,
+    unfurl_cache_dir, SavedSession, DEFAULT_SERVER_URL,
 };
 use crate::slide_transition::{slide_transition, SlideAxis};
 use crate::spring::{DampedSpring, SpringConfig};
 use crate::state::{
     build_blurred_backdrop_levels, build_circular_avatar_handle, build_rounded_chat_image_handle,
     crop_screenshot_to_handle, dto_to_mensaje, dto_to_participante, dto_to_usuario,
-    round_rgba_corners, ActiveCallDropdown, ActiveModal, CallPipState, CallSessionPhase,
-    DecodedGifFrames, EchoUiState, ImageLightboxState, LiveVideoFrame, ModalOriginRect,
-    ModalSourceKind, PendingAuthChallenge, PendingCalendarSlide, PendingChatSlide,
-    PendingPaneSlide, SendingMessageAnimation, StagedAttachment, MAX_ATTACHMENT_BYTES,
-    TIMEOUT_LEVELS,
+    is_safe_inline_image_name, probe_hardware_devices, round_rgba_corners, ActiveCallDropdown,
+    ActiveModal, CallPipState, CallSessionPhase, DecodedGifFrames, EchoUiState,
+    ImageLightboxState, LiveVideoFrame, ModalOriginRect, ModalSourceKind, PendingAuthChallenge,
+    PendingCalendarSlide, PendingChatSlide, PendingPaneSlide, SendingMessageAnimation,
+    StagedAttachment, MAX_ATTACHMENT_BYTES, TIMEOUT_LEVELS,
 };
 use crate::theme::{
     acoustic_resonance_theme, modal_card_style, obsidian_backdrop_style,
@@ -104,21 +105,53 @@ pub struct EchoApp {
 }
 
 impl EchoApp {
-    /// Boots `EchoApp` with ZERO demo data. If a persisted session token exists on disk,
-    /// validates it asynchronously against `GET /api/v1/auth/me` immediately.
+    /// Boots `EchoApp` with ZERO demo data and ZERO blocking OS hardware probes.
+    /// When a saved session exists, boots straight into the authenticated workspace (zero login flash)
+    /// while validating the token, syncing live data, and probing GPU/audio/display hardware in parallel.
     pub fn new() -> (Self, Task<EchoUiMessage>) {
         let state = EchoUiState::new_boot();
-        let auth_task = if state.auth_validating_saved_session {
-            let api = state.api.clone();
-            Task::perform(
-                async move { api.me().await },
+        let mut tasks = Vec::new();
+
+        // Probe GPU codecs, monitors, webcams, microphones, and outputs asynchronously
+        // so cold window launch is instant instead of blocking on OS device enumeration.
+        tasks.push(Task::perform(
+            async move {
+                tokio::task::spawn_blocking(probe_hardware_devices)
+                    .await
+                    .ok()
+            },
+            |opt| {
+                if let Some(probe) = opt {
+                    EchoUiMessage::HardwareDevicesProbed(Box::new(probe))
+                } else {
+                    EchoUiMessage::ModalSurfaceClicked
+                }
+            },
+        ));
+
+        if state.auth_validating_saved_session {
+            let api_me = state.api.clone();
+            tasks.push(Task::perform(
+                async move { api_me.me().await },
                 EchoUiMessage::SavedSessionValidated,
-            )
-        } else {
-            Task::none()
-        };
-        let update_task = Task::done(EchoUiMessage::CheckForUpdates { manual: false });
-        (Self { state }, Task::batch([auth_task, update_task]))
+            ));
+
+            // Kick off online workspace sync immediately in parallel with `/auth/me`
+            // so fresh messages arrive in 1 RTT instead of 2 serial RTTs.
+            let api_sync = state.api.clone();
+            tasks.push(Task::perform(
+                async move { api_sync.sync_workspace().await },
+                EchoUiMessage::WorkspaceSynced,
+            ));
+
+            // Hydrate cached avatars from local disk immediately for Frame 0 chats.
+            for url in state.uncached_avatar_urls() {
+                tasks.push(spawn_download_avatar(state.api.clone(), url));
+            }
+        }
+
+        tasks.push(Task::done(EchoUiMessage::CheckForUpdates { manual: false }));
+        (Self { state }, Task::batch(tasks))
     }
 
     /// Returns the native window title.
@@ -169,6 +202,30 @@ impl EchoApp {
             }
             EchoUiMessage::AuthPasswordConfirmChanged(val) => {
                 self.state.auth_password_confirm_input = val;
+            }
+            EchoUiMessage::ToggleAuthShowPassword => {
+                self.state.auth_show_password = !self.state.auth_show_password;
+            }
+            EchoUiMessage::HardwareDevicesProbed(probe) => {
+                self.state.apply_hardware_probe(*probe);
+            }
+            EchoUiMessage::RestartApplication => {
+                if !self.state.window_is_focused {
+                    return Task::none();
+                }
+                self.state.teardown_call_media();
+                if let Some(ws) = self.state.ws.take() {
+                    ws.disconnect();
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut cmd = std::process::Command::new(exe);
+                    if let Ok(cwd) = std::env::current_dir() {
+                        cmd.current_dir(cwd);
+                    }
+                    if cmd.spawn().is_ok() {
+                        return iced::exit();
+                    }
+                }
             }
             EchoUiMessage::AuthBioChanged(val) => {
                 self.state.auth_bio_input = val;
@@ -550,6 +607,7 @@ impl EchoApp {
             }
             EchoUiMessage::ModalSurfaceClicked => {}
             EchoUiMessage::MediaUiTick => {
+                self.refresh_live_clock_and_calendar_rollover();
                 if self.state.is_recording_voice {
                     if let Some((elapsed, bars)) =
                         self.state.audio_engine.voice_recording_snapshot(64)
@@ -621,7 +679,9 @@ impl EchoApp {
                 self.handle_reject_incoming_call();
             }
             EchoUiMessage::HangupActiveCall => {
+                let exit_fs = self.exit_call_os_fullscreen_task();
                 self.handle_hangup_active_call();
+                return exit_fs;
             }
             EchoUiMessage::RefreshWebcams => {
                 self.state.available_webcams = list_available_webcams();
@@ -782,8 +842,17 @@ impl EchoApp {
                 self.state.call_fullscreen_zoom = 1.0;
                 self.state.call_fullscreen_pan_x = 0.0;
                 self.state.call_fullscreen_pan_y = 0.0;
+                self.state.call_fs_banner_visible = true;
+                self.state.call_fs_banner_spring =
+                    DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
+                self.state.call_fs_banner_spring.set_target(1.0);
+                self.state.call_fs_top_hover = false;
+                self.state.call_fs_top_chevron_spring =
+                    DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
+                self.state.last_animation_instant = None;
                 self.state.call_pip.reset();
                 self.close_call_dropdown_immediate();
+                self.close_context_menu_immediate();
                 self.state.sync_screen_share_preview_mode();
             }
             EchoUiMessage::CloseCallVideoFullscreen => {
@@ -791,28 +860,159 @@ impl EchoApp {
                 self.state.call_fullscreen_zoom = 1.0;
                 self.state.call_fullscreen_pan_x = 0.0;
                 self.state.call_fullscreen_pan_y = 0.0;
+                self.state.call_fs_banner_visible = true;
+                self.state.call_fs_banner_spring =
+                    DampedSpring::new(1.0, SpringConfig::EDGE_BOUNCE);
+                self.state.call_fs_top_hover = false;
+                self.state.call_fs_top_chevron_spring =
+                    DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
                 self.state.call_pip.reset();
                 self.state.sync_screen_share_preview_mode();
+                return self.exit_call_os_fullscreen_task();
             }
             EchoUiMessage::ZoomCallFullscreen(delta) => {
                 self.state.call_fullscreen_zoom =
-                    (self.state.call_fullscreen_zoom + delta).clamp(0.5, 6.0);
-                if self.state.call_fullscreen_zoom <= 1.0 {
+                    (self.state.call_fullscreen_zoom + delta).clamp(1.0, 6.0);
+                if self.state.call_fullscreen_zoom <= 1.001 {
+                    self.state.call_fullscreen_zoom = 1.0;
                     self.state.call_fullscreen_pan_x = 0.0;
                     self.state.call_fullscreen_pan_y = 0.0;
                 }
             }
             EchoUiMessage::PanCallFullscreen { dx, dy } => {
-                let max_pan = (self.state.call_fullscreen_zoom * 1400.0).max(400.0);
-                self.state.call_fullscreen_pan_x =
-                    (self.state.call_fullscreen_pan_x + dx).clamp(-max_pan, max_pan);
-                self.state.call_fullscreen_pan_y =
-                    (self.state.call_fullscreen_pan_y + dy).clamp(-max_pan, max_pan);
+                if self.state.call_fullscreen_zoom <= 1.001 {
+                    self.state.call_fullscreen_pan_x = 0.0;
+                    self.state.call_fullscreen_pan_y = 0.0;
+                } else {
+                    let max_pan = (self.state.call_fullscreen_zoom * 2200.0).max(600.0);
+                    self.state.call_fullscreen_pan_x =
+                        (self.state.call_fullscreen_pan_x + dx).clamp(-max_pan, max_pan);
+                    self.state.call_fullscreen_pan_y =
+                        (self.state.call_fullscreen_pan_y + dy).clamp(-max_pan, max_pan);
+                }
             }
             EchoUiMessage::ResetCallFullscreenZoom => {
                 self.state.call_fullscreen_zoom = 1.0;
                 self.state.call_fullscreen_pan_x = 0.0;
                 self.state.call_fullscreen_pan_y = 0.0;
+            }
+            EchoUiMessage::SetCallFullscreenBannerVisible(visible) => {
+                self.state.call_fs_banner_visible = visible;
+                if visible {
+                    self.state
+                        .call_fs_banner_spring
+                        .set_config(SpringConfig::EDGE_BOUNCE);
+                    self.state.call_fs_banner_spring.set_target(1.0);
+                    self.state.call_fs_top_hover = false;
+                    self.state
+                        .call_fs_top_chevron_spring
+                        .set_config(SpringConfig::SIDEBAR_GLIDE);
+                    self.state.call_fs_top_chevron_spring.set_target(0.0);
+                } else {
+                    self.state
+                        .call_fs_banner_spring
+                        .set_config(SpringConfig::SIDEBAR_GLIDE);
+                    self.state.call_fs_banner_spring.set_target(0.0);
+                }
+                self.state.last_animation_instant = None;
+            }
+            EchoUiMessage::SetCallFullscreenTopEdgeHover(hovered) => {
+                let want = hovered && !self.state.call_fs_banner_visible;
+                if self.state.call_fs_top_hover != want {
+                    self.state.call_fs_top_hover = want;
+                    self.state.call_fs_top_chevron_spring.set_config(if want {
+                        SpringConfig::EDGE_BOUNCE
+                    } else {
+                        SpringConfig::SIDEBAR_GLIDE
+                    });
+                    self.state
+                        .call_fs_top_chevron_spring
+                        .set_target(if want { 1.0 } else { 0.0 });
+                    self.state.last_animation_instant = None;
+                }
+            }
+            EchoUiMessage::ToggleCallOsFullscreen => {
+                if self.state.call_os_fullscreen {
+                    self.state.call_fs_banner_visible = true;
+                    self.state
+                        .call_fs_banner_spring
+                        .set_config(SpringConfig::EDGE_BOUNCE);
+                    self.state.call_fs_banner_spring.set_target(1.0);
+                    self.state.call_fs_top_hover = false;
+                    self.state
+                        .call_fs_top_chevron_spring
+                        .set_config(SpringConfig::SIDEBAR_GLIDE);
+                    self.state.call_fs_top_chevron_spring.set_target(0.0);
+                    self.state.last_animation_instant = None;
+                    return self.exit_call_os_fullscreen_task();
+                }
+                if self.state.call_fullscreen_video.is_some() {
+                    if let Some(id) = self.state.main_window_id {
+                        return window::get_maximized(id)
+                            .map(EchoUiMessage::EnterCallOsFullscreenChecked);
+                    }
+                    return window::get_latest().then(|id_opt| match id_opt {
+                        Some(id) => window::get_maximized(id)
+                            .map(EchoUiMessage::EnterCallOsFullscreenChecked),
+                        None => Task::done(EchoUiMessage::EnterCallOsFullscreenChecked(false)),
+                    });
+                }
+            }
+            EchoUiMessage::EnterCallOsFullscreenChecked(was_maximized) => {
+                if self.state.call_fullscreen_video.is_none() {
+                    return Task::none();
+                }
+                self.state.call_os_fs_was_maximized = was_maximized;
+                self.state.call_os_fullscreen = true;
+                // Auto-hide the floating top banner so 100% of the monitor shows pure video!
+                self.state.call_fs_banner_visible = false;
+                self.state
+                    .call_fs_banner_spring
+                    .set_config(SpringConfig::SIDEBAR_GLIDE);
+                self.state.call_fs_banner_spring.set_target(0.0);
+                self.state.call_fs_top_hover = false;
+                self.state
+                    .call_fs_top_chevron_spring
+                    .set_config(SpringConfig::SIDEBAR_GLIDE);
+                self.state.call_fs_top_chevron_spring.set_target(0.0);
+                self.state.last_animation_instant = None;
+                return self.apply_window_mode_task(window::Mode::Fullscreen);
+            }
+            EchoUiMessage::SetCallDockVisible(visible) => {
+                self.state.call_dock_visible = visible;
+                if visible {
+                    self.state
+                        .call_dock_spring
+                        .set_config(SpringConfig::EDGE_BOUNCE);
+                    self.state.call_dock_spring.set_target(1.0);
+                    self.state.call_dock_bottom_hover = false;
+                    self.state
+                        .call_dock_chevron_spring
+                        .set_config(SpringConfig::SIDEBAR_GLIDE);
+                    self.state.call_dock_chevron_spring.set_target(0.0);
+                } else {
+                    self.close_call_dropdown_animated();
+                    self.state
+                        .call_dock_spring
+                        .set_config(SpringConfig::SIDEBAR_GLIDE);
+                    self.state.call_dock_spring.set_target(0.0);
+                }
+                self.state.last_animation_instant = None;
+            }
+            EchoUiMessage::SetCallDockBottomEdgeHover(hovered) => {
+                let want = hovered && !self.state.call_dock_visible;
+                if self.state.call_dock_bottom_hover != want {
+                    self.state.call_dock_bottom_hover = want;
+                    self.state.call_dock_chevron_spring.set_config(if want {
+                        SpringConfig::EDGE_BOUNCE
+                    } else {
+                        SpringConfig::SIDEBAR_GLIDE
+                    });
+                    self.state
+                        .call_dock_chevron_spring
+                        .set_target(if want { 1.0 } else { 0.0 });
+                    self.state.last_animation_instant = None;
+                }
             }
             EchoUiMessage::ToggleEmojiPicker => {
                 if self.state.emoji_picker_open && !self.state.emoji_picker_closing {
@@ -1102,6 +1302,10 @@ impl EchoApp {
                 self.state.nav_pill_alpha_spring.step(dt);
                 self.state.call_pill_shift_spring.step(dt);
                 self.state.call_pill_drop_spring.step(dt);
+                self.state.call_fs_banner_spring.step(dt);
+                self.state.call_fs_top_chevron_spring.step(dt);
+                self.state.call_dock_spring.step(dt);
+                self.state.call_dock_chevron_spring.step(dt);
                 self.state.smooth_window_w.step(dt);
                 self.state.smooth_window_h.step(dt);
                 self.state.call_mode_switch_spring.step(dt);
@@ -1200,7 +1404,7 @@ impl EchoApp {
                 }
             }
             EchoUiMessage::ClockTick => {
-                self.state.now = Local::now();
+                self.refresh_live_clock_and_calendar_rollover();
                 if self.state.is_authenticated {
                     return self.spawn_sync_workspace();
                 }
@@ -1324,8 +1528,27 @@ impl EchoApp {
                 } else if self.state.active_call_dropdown != ActiveCallDropdown::None {
                     self.close_call_dropdown_animated();
                 } else if self.state.call_fullscreen_video.is_some() {
+                    if self.state.call_os_fullscreen {
+                        // First Escape exits True OS Monitor Fullscreen cleanly and restores the compact banner
+                        self.state.call_fs_banner_visible = true;
+                        self.state
+                            .call_fs_banner_spring
+                            .set_config(SpringConfig::EDGE_BOUNCE);
+                        self.state.call_fs_banner_spring.set_target(1.0);
+                        self.state.call_fs_top_hover = false;
+                        self.state
+                            .call_fs_top_chevron_spring
+                            .set_config(SpringConfig::SIDEBAR_GLIDE);
+                        self.state.call_fs_top_chevron_spring.set_target(0.0);
+                        self.state.last_animation_instant = None;
+                        return self.exit_call_os_fullscreen_task();
+                    }
                     self.state.call_fullscreen_video = None;
+                    self.state.call_fullscreen_zoom = 1.0;
+                    self.state.call_fullscreen_pan_x = 0.0;
+                    self.state.call_fullscreen_pan_y = 0.0;
                     self.state.call_pip.reset();
+                    self.state.sync_screen_share_preview_mode();
                 } else if self.state.emoji_picker_open && !self.state.emoji_picker_closing {
                     self.close_emoji_picker_animated();
                 } else if self.state.chat_msg_search_open {
@@ -1438,6 +1661,7 @@ impl EchoApp {
                 ) {
                     self.state.call_fullscreen_video = None;
                     self.state.call_pip.reset();
+                    return self.exit_call_os_fullscreen_task();
                 }
             }
             EchoUiMessage::ToggleRemoteScreenAudioMute(uid) => {
@@ -1501,6 +1725,9 @@ impl EchoApp {
                 }
                 if modifiers.command() {
                     if let keyboard::Key::Character(ref c) = key {
+                        if c.eq_ignore_ascii_case("r") && !modifiers.alt() && !modifiers.shift() {
+                            return Some(EchoUiMessage::RestartApplication);
+                        }
                         if c.eq_ignore_ascii_case("v") && status == event::Status::Ignored {
                             return Some(EchoUiMessage::HandleCtrlVPaste);
                         }
@@ -1568,10 +1795,14 @@ impl EchoApp {
             subs.push(window::frames().map(EchoUiMessage::ChatAutoScrollTick));
         }
 
-        // Live 1-second UI tick for call duration, timeout countdowns, and 2FA code timer
+        // Live 1-second UI tick for call duration, timeout countdowns, 2FA code timer,
+        // and real-time midnight calendar rollover (`23:59 -> 00:00`).
         if self.state.auth_challenge.is_some()
             || matches!(self.state.call_phase, CallSessionPhase::Active { .. })
             || !self.state.active_timeouts.is_empty()
+            || (self.state.is_authenticated
+                && (self.state.active_pane == ActiveWorkspacePane::SocialCalendar
+                    || self.state.modal_show_calendar))
         {
             subs.push(
                 iced::time::every(Duration::from_secs(1)).map(|_| EchoUiMessage::MediaUiTick),
@@ -2015,6 +2246,7 @@ impl EchoApp {
                     server_url: server_url.clone(),
                     token: auth.token.clone(),
                     user_id: auth.user.id.clone(),
+                    cached_user: Some(auth.user.clone()),
                 });
 
                 self.state.auth_error = None;
@@ -2022,6 +2254,7 @@ impl EchoApp {
                 self.state.auth_verify_code_input.clear();
                 self.state.auth_password_input.clear();
                 self.state.auth_password_confirm_input.clear();
+                self.state.auth_show_password = false;
                 self.state.auth_avatar_file = None;
                 self.state.auth_avatar_preview_handle = None;
                 self.state.local_user = dto_to_usuario(auth.user);
@@ -2049,21 +2282,42 @@ impl EchoApp {
         self.state.auth_busy = false;
         match res {
             Ok(user_dto) => {
-                self.state.local_user = dto_to_usuario(user_dto);
                 if let Some(tok) = self.state.api.token().map(str::to_owned) {
-                    self.state.ws = Some(WsConnectionHandle::spawn(self.state.api.ws_url(), tok));
+                    save_session(&SavedSession {
+                        server_url: DEFAULT_SERVER_URL.to_owned(),
+                        token: tok.clone(),
+                        user_id: user_dto.id.clone(),
+                        cached_user: Some(user_dto.clone()),
+                    });
+                    if self.state.ws.is_none() {
+                        self.state.ws =
+                            Some(WsConnectionHandle::spawn(self.state.api.ws_url(), tok));
+                    }
                 }
+                self.state.local_user = dto_to_usuario(user_dto);
                 self.state.is_authenticated = true;
                 self.state.auth_error = None;
                 info!(user = %self.state.local_user.id_publico, "Restored saved session");
-                self.spawn_sync_workspace()
+                if self.state.conversaciones.is_empty() {
+                    self.spawn_sync_workspace()
+                } else {
+                    Task::none()
+                }
             }
             Err(err) => {
-                clear_saved_session();
-                self.state.api = EchoApiClient::new(&self.state.server_url_input, None);
-                self.state.auth_error = Some(format!(
-                    "Sesión anterior cerrada o servidor inaccesible ({err}). Inicia sesión de nuevo."
-                ));
+                if is_auth_rejection_error(&err) {
+                    clear_saved_session();
+                    clear_workspace_cache();
+                    self.state.clear_for_logout();
+                    self.state.auth_error = Some(format!(
+                        "Tu sesión anterior ha caducado o fue cerrada ({err}). Inicia sesión de nuevo."
+                    ));
+                } else {
+                    self.state.status_banner = Some(
+                        "Sin conexión temporal con el servidor; reintentando en segundo plano..."
+                            .to_owned(),
+                    );
+                }
                 Task::none()
             }
         }
@@ -2072,6 +2326,7 @@ impl EchoApp {
     fn handle_logout(&mut self) -> Task<EchoUiMessage> {
         let api = self.state.api.clone();
         clear_saved_session();
+        clear_workspace_cache();
         self.state.clear_for_logout();
         Task::perform(
             async move {
@@ -2144,6 +2399,7 @@ impl EchoApp {
     ) -> Task<EchoUiMessage> {
         match res {
             Ok(snap) => {
+                save_workspace_cache_snapshot_async(snap.clone());
                 let was_empty = self.state.active_conversacion_id.is_empty();
                 self.state.apply_workspace_snapshot(snap);
                 let mut tasks = Vec::new();
@@ -2193,6 +2449,14 @@ impl EchoApp {
         let Ok((msgs, parts)) = res else {
             return Task::none();
         };
+        if conv_id == self.state.active_conversacion_id && self.state.active_cluster_filter.is_none()
+        {
+            save_workspace_cache_active_conv_async(
+                conv_id.to_owned(),
+                msgs.clone(),
+                parts.clone(),
+            );
+        }
         let mapped_msgs: Vec<_> = msgs.into_iter().map(dto_to_mensaje).collect();
         let mapped_parts: Vec<_> = parts.into_iter().map(dto_to_participante).collect();
         if self.state.active_cluster_filter.is_none() {
@@ -2275,7 +2539,7 @@ impl EchoApp {
                                 tasks.push(spawn_build_rounded_image(key, cached_path.clone()));
                             }
                         }
-                    } else {
+                    } else if should_auto_download_attachment(&att) {
                         tasks.push(spawn_download_attachment(
                             self.state.api.clone(),
                             att.file_path,
@@ -2365,7 +2629,9 @@ impl EchoApp {
                     self.focus_composer_task(),
                 ];
                 if let Some(att) = detail.parsed_attachment() {
-                    if att.file_path.starts_with("/api/v1/attachments/") {
+                    if att.file_path.starts_with("/api/v1/attachments/")
+                        && should_auto_download_attachment(&att)
+                    {
                         tasks.push(spawn_download_attachment(
                             self.state.api.clone(),
                             att.file_path,
@@ -2397,6 +2663,8 @@ impl EchoApp {
 
     #[allow(clippy::too_many_lines)]
     fn handle_poll_realtime_tick(&mut self) -> Task<EchoUiMessage> {
+        let was_os_fs = self.state.call_os_fullscreen;
+        let was_os_max = self.state.call_os_fs_was_maximized;
         let mut need_sync = false;
         let mut need_scroll = false;
         let mut download_tasks = Vec::new();
@@ -2610,6 +2878,12 @@ impl EchoApp {
             self.refresh_audio_mixer_gains();
         }
 
+        if was_os_fs && self.state.call_fullscreen_video.is_none() {
+            self.state.call_os_fullscreen = false;
+            self.state.call_os_fs_was_maximized = false;
+            download_tasks.push(self.restore_windowed_mode_task(was_os_max));
+        }
+
         if need_sync {
             download_tasks.push(self.spawn_sync_workspace());
         }
@@ -2642,15 +2916,20 @@ impl EchoApp {
             }
             WsPacket::NewMessage { mensaje } => {
                 let detail = dto_to_mensaje(mensaje);
-                // Trigger native Windows desktop notification when chat is NOT muted and user isn't actively looking at this chat
+                // Trigger native Windows desktop notification + custom 1.1s WAV chime when chat
+                // is NOT muted and user is NOT actively focused on this exact chat conversation.
                 let is_incoming = detail.id_autor != self.state.local_user.id;
                 let viewing_this_chat = self.state.window_is_focused
                     && self.state.active_pane == ActiveWorkspacePane::ChatFeed
                     && detail.id_conversacion == self.state.active_conversacion_id;
+                let is_dnd = self.state.local_user.estado_id == "est_dnd";
                 if is_incoming
                     && !viewing_this_chat
                     && !self.state.is_conversation_muted_now(&detail.id_conversacion)
                 {
+                    if !is_dnd && !self.state.is_deafened {
+                        self.state.audio_engine.play_notification_sound();
+                    }
                     let conv_opt = self
                         .state
                         .conversaciones
@@ -2677,6 +2956,7 @@ impl EchoApp {
                     if !self.state.mensajes.iter().any(|m| m.id == detail.id) {
                         if let Some(att) = detail.parsed_attachment() {
                             if att.file_path.starts_with("/api/v1/attachments/")
+                                && should_auto_download_attachment(&att)
                                 && !self.state.attachment_cache.contains_key(&att.file_path)
                             {
                                 download_tasks.push(spawn_download_attachment(
@@ -3964,18 +4244,32 @@ impl EchoApp {
                     self.state.staged_attachments.remove(idx);
                 }
             }
-            EchoUiMessage::OpenAttachmentPath(path_str) => {
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = std::process::Command::new("rundll32")
-                        .args(["shell32.dll,ShellExec_RunDLL", &path_str])
-                        .spawn();
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let _ = std::process::Command::new("xdg-open").arg(&path_str).spawn();
-                }
+            EchoUiMessage::OpenAttachmentPath(_path_str) => {
+                // Security hardening: Echo NEVER executes or launches received attachments on the client.
+                self.state.status_banner = Some(
+                    "Por seguridad, Echo nunca ejecuta archivos recibidos. Usa 'Guardar archivo' para descargarlo."
+                        .to_owned(),
+                );
             }
+            EchoUiMessage::SaveAttachmentFromServer {
+                remote_url,
+                file_name,
+            } => {
+                let api = self.state.api.clone();
+                return Task::perform(
+                    save_attachment_explicit_dialog(api, remote_url, file_name),
+                    EchoUiMessage::AttachmentSavedResult,
+                );
+            }
+            EchoUiMessage::AttachmentSavedResult(res) => match res {
+                Ok(msg) if !msg.is_empty() => {
+                    self.state.status_banner = Some(msg);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.state.status_banner = Some(err);
+                }
+            },
             EchoUiMessage::CopyMessageText(txt) => {
                 self.close_context_menu_animated();
                 if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -4640,7 +4934,9 @@ impl EchoApp {
                     );
                     return Task::none();
                 };
-                if parsed_day < self.state.server_today {
+                self.refresh_live_clock_and_calendar_rollover();
+                let today_guard = self.state.server_today.max(Local::now().date_naive());
+                if parsed_day < today_guard {
                     self.state.status_banner = Some(
                         "No puedes añadir eventos en fechas pasadas.".to_owned(),
                     );
@@ -4680,6 +4976,38 @@ impl EchoApp {
     // =========================================================================
     // HELPERS
     // =========================================================================
+
+    /// Keeps `state.now` and `state.server_today` synchronized to the exact second so
+    /// crossing `23:59:59 -> 00:00:00` while viewing the calendar immediately rolls over to the
+    /// new day, marks the previous day as past (blocking new events while keeping deletion open),
+    /// and updates default busy-date inputs if they pointed at yesterday.
+    fn refresh_live_clock_and_calendar_rollover(&mut self) {
+        let now_local = Local::now();
+        let prev_today = self.state.server_today;
+        self.state.now = now_local;
+        let local_today = now_local.date_naive();
+        if local_today > self.state.server_today {
+            self.state.server_today = local_today;
+            let prev_str = prev_today.format("%Y-%m-%d").to_string();
+            let today_str = local_today.format("%Y-%m-%d").to_string();
+            if self.state.busy_start_input.starts_with(&prev_str) {
+                self.state.busy_start_input =
+                    self.state.busy_start_input.replacen(&prev_str, &today_str, 1);
+            }
+            if self.state.busy_end_input.starts_with(&prev_str) {
+                self.state.busy_end_input =
+                    self.state.busy_end_input.replacen(&prev_str, &today_str, 1);
+            }
+            if self.state.calendar_year == prev_today.year()
+                && self.state.calendar_month == prev_today.month()
+                && self.state.selected_calendar_day == prev_today.day()
+            {
+                self.state.calendar_year = local_today.year();
+                self.state.calendar_month = local_today.month();
+                self.state.selected_calendar_day = local_today.day();
+            }
+        }
+    }
 
     fn make_p2p_screen_sink(&self) -> Option<EncodedPacketSink> {
         let p2p = self.state.p2p.as_ref().map(Arc::clone)?;
@@ -5528,6 +5856,50 @@ impl EchoApp {
         self.state.context_menu_spring = DampedSpring::new(0.0, SpringConfig::DROPDOWN_MORPH);
     }
 
+    fn apply_window_mode_task(&self, mode: window::Mode) -> Task<EchoUiMessage> {
+        if let Some(id) = self.state.main_window_id {
+            window::change_mode(id, mode)
+        } else {
+            window::get_latest().then(move |id_opt| match id_opt {
+                Some(id) => window::change_mode(id, mode),
+                None => Task::none(),
+            })
+        }
+    }
+
+    fn restore_windowed_mode_task(&self, restore_maximized: bool) -> Task<EchoUiMessage> {
+        if let Some(id) = self.state.main_window_id {
+            let to_win = window::change_mode(id, window::Mode::Windowed);
+            if restore_maximized {
+                to_win.chain(window::maximize(id, true))
+            } else {
+                to_win
+            }
+        } else {
+            window::get_latest().then(move |id_opt| match id_opt {
+                Some(id) => {
+                    let to_win = window::change_mode(id, window::Mode::Windowed);
+                    if restore_maximized {
+                        to_win.chain(window::maximize(id, true))
+                    } else {
+                        to_win
+                    }
+                }
+                None => Task::none(),
+            })
+        }
+    }
+
+    fn exit_call_os_fullscreen_task(&mut self) -> Task<EchoUiMessage> {
+        if !self.state.call_os_fullscreen {
+            return Task::none();
+        }
+        self.state.call_os_fullscreen = false;
+        let restore_max = self.state.call_os_fs_was_maximized;
+        self.state.call_os_fs_was_maximized = false;
+        self.restore_windowed_mode_task(restore_max)
+    }
+
     fn start_send_flight_animation(
         &mut self,
         message_id: String,
@@ -6006,6 +6378,77 @@ fn format_reply_banner_snippet(raw: &str) -> String {
     } else {
         raw.chars().take(72).collect()
     }
+}
+
+/// Returns `true` when an error returned by `/api/v1/auth/me` represents an explicit server
+/// authentication rejection (revoked/expired/invalid token) rather than a transient network blip.
+fn is_auth_rejection_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    if lower.starts_with("no se pudo verificar la sesión:") {
+        return false;
+    }
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("sesión")
+        || lower.contains("token")
+        || lower.contains("inválid")
+        || lower.contains("expir")
+        || lower.contains("autoriz")
+        || lower.contains("revoca")
+}
+
+/// Returns `true` ONLY for safe inline raster images (`PNG`, `JPG`, `WebP`, `GIF`, `BMP`, `ICO`)
+/// and Echo `.wav` voice notes. Arbitrary documents/archives/binaries are NEVER auto-downloaded
+/// to the client and are only fetched when the user explicitly clicks "Guardar archivo".
+fn should_auto_download_attachment(att: &echo_storage::models::ParsedAttachment) -> bool {
+    att.voice_note_meta().is_some() || (att.is_image && is_safe_inline_image_name(&att.file_name))
+}
+
+/// Prompts the user with a native `Save As...` dialog and streams the requested attachment bytes
+/// straight to the user-chosen file path WITHOUT ever executing or launching it.
+async fn save_attachment_explicit_dialog(
+    api: EchoApiClient,
+    remote_url: String,
+    file_name: String,
+) -> Result<String, String> {
+    let safe_suggested: String = file_name
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'))
+        .take(120)
+        .collect();
+    let suggested = if safe_suggested.trim().is_empty() {
+        "archivo".to_owned()
+    } else {
+        safe_suggested
+    };
+
+    let Some(dest_handle) = rfd::AsyncFileDialog::new()
+        .set_title("Guardar archivo adjunto (solo descarga, no se ejecuta)")
+        .set_file_name(&suggested)
+        .save_file()
+        .await
+    else {
+        return Ok(String::new());
+    };
+
+    let bytes = if remote_url.starts_with("/api/v1/attachments/") {
+        api.download_bytes(&remote_url).await?
+    } else {
+        let local_path = PathBuf::from(&remote_url);
+        tokio::fs::read(&local_path)
+            .await
+            .map_err(|_| "El archivo local ya no está disponible.".to_owned())?
+    };
+
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err("Descarga bloqueada: el archivo supera el límite de 15 MB.".to_owned());
+    }
+
+    tokio::fs::write(dest_handle.path(), &bytes)
+        .await
+        .map_err(|e| format!("No se pudo guardar el archivo: {e}"))?;
+
+    Ok(format!("Archivo guardado de forma segura: {suggested}"))
 }
 
 fn spawn_download_attachment(

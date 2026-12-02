@@ -23,7 +23,10 @@ use crate::message::{
     ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage, EditableResolutionAxis,
 };
 use crate::mosaic_layout::AnimatedMosaicLayout;
-use crate::physics_widgets::{MorphPopover, MorphPopoverAlign};
+use crate::physics_widgets::{
+    CollapsibleBottomSlide, EdgeHoverZone, EdgeSlideAnchor, EdgeSlideOverlay, MorphPopover,
+    MorphPopoverAlign,
+};
 use crate::state::{
     ActiveCallDropdown, CallFullscreenTarget, CallSessionPhase, CallTileAnimState, EchoUiState,
     LiveVideoFrame, ModalSourceKind, SpatialAvatarNode,
@@ -41,7 +44,7 @@ use crate::theme::{
 };
 
 /// Renders the redesigned Call Workspace (`2D` animated mosaic, optional collapsible `3D` POV stage,
-/// and grouped Echo Glass bottom dock with animated dropdown menus).
+/// and grouped Echo Glass bottom dock that can smoothly hide/show with a bounce to maximize stage space).
 #[must_use]
 pub fn render_spatial_room_view(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     let metrics = state.responsive();
@@ -49,16 +52,121 @@ pub fn render_spatial_room_view(state: &EchoUiState) -> Element<'_, EchoUiMessag
     let center_stage = render_call_center_stage(state);
     let bottom_dock = render_call_bottom_dock(state);
 
+    let hide_dock_handle = row![
+        Space::with_width(Length::Fill),
+        button(
+            container(Icon::ChevronDown.view(13.0, TEXT_MUTED))
+                .width(Length::Fixed(46.0))
+                .height(Length::Fixed(18.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(|_theme, status| {
+            let hovered = matches!(status, iced::widget::button::Status::Hovered);
+            iced::widget::button::Style {
+                background: Some(iced::Background::Color(if hovered {
+                    Color::from_rgba(0.14, 0.17, 0.28, 0.85)
+                } else {
+                    Color::from_rgba(0.08, 0.09, 0.14, 0.60)
+                })),
+                text_color: Color::WHITE,
+                border: iced::Border {
+                    radius: 9.0.into(),
+                    width: 1.0,
+                    color: if hovered {
+                        Color::from_rgba(0.22, 0.78, 0.98, 0.55)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                    },
+                },
+                shadow: iced::Shadow::default(),
+            }
+        })
+        .on_press(EchoUiMessage::SetCallDockVisible(false)),
+        Space::with_width(Length::Fill),
+    ];
+
+    let dock_block = column![hide_dock_handle, bottom_dock]
+        .spacing(5)
+        .width(Length::Fill);
+
+    let collapsible_dock = CollapsibleBottomSlide::new(
+        dock_block,
+        state.call_dock_spring.value(),
+        8.0,
+    );
+
+    let main_column = column![
+        top_bar,
+        Space::with_height(12),
+        center_stage,
+        collapsible_dock,
+    ]
+    .padding([metrics.island_pad_v, metrics.island_pad_h])
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    // Bottom-edge reveal chevron (`⌃`): rises smoothly with mini-bounce when cursor moves to the bottom
+    // while the Call Room controls dock is hidden.
+    let reveal_dock_btn = button(
+        container(Icon::ChevronUp.view(16.0, Color::WHITE))
+            .width(Length::Fixed(46.0))
+            .height(Length::Fixed(28.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(|_theme, status| {
+        let hovered = matches!(status, iced::widget::button::Status::Hovered);
+        let pressed = matches!(status, iced::widget::button::Status::Pressed);
+        iced::widget::button::Style {
+            background: Some(iced::Background::Color(if pressed {
+                Color::from_rgba(0.14, 0.17, 0.28, 0.96)
+            } else if hovered {
+                Color::from_rgba(0.11, 0.14, 0.23, 0.95)
+            } else {
+                Color::from_rgba(0.06, 0.07, 0.11, 0.90)
+            })),
+            text_color: Color::WHITE,
+            border: iced::Border {
+                radius: 14.0.into(),
+                width: 1.0,
+                color: if hovered {
+                    Color::from_rgba(0.22, 0.78, 0.98, 0.72)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                },
+            },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+                offset: iced::Vector::new(0.0, -4.0),
+                blur_radius: 14.0,
+            },
+        }
+    })
+    .on_press(EchoUiMessage::SetCallDockVisible(true));
+
+    let mut bottom_chevron_overlay = EdgeSlideOverlay::new(
+        reveal_dock_btn,
+        EdgeSlideAnchor::BottomCenter { pad_y: 10.0 },
+        state.call_dock_chevron_spring.value(),
+    );
+    if !state.call_dock_visible {
+        bottom_chevron_overlay = bottom_chevron_overlay.with_hover_trigger(
+            EdgeHoverZone::Bottom {
+                enter_px: 52.0,
+                leave_px: 84.0,
+            },
+            state.call_dock_bottom_hover,
+            EchoUiMessage::SetCallDockBottomEdgeHover,
+        );
+    }
+
     container(
-        column![
-            top_bar,
-            center_stage,
-            bottom_dock,
-        ]
-        .spacing(12)
-        .padding([metrics.island_pad_v, metrics.island_pad_h])
-        .width(Length::Fill)
-        .height(Length::Fill),
+        stack![main_column, bottom_chevron_overlay]
+            .width(Length::Fill)
+            .height(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -250,9 +358,10 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         left_group = left_group.push(countdown_pill);
     }
 
-    // Centered sleek 2D | 3D animated pill switch (padded cleanly so curved top/bottom borders are 100% unclipped)
+    // Centered sleek 2D | 3D animated pill switch (inset cleanly + zero outward hover scale so
+    // hover highlights never collide with or clip against the outer pill border).
     let seg_w = 78.0_f32;
-    let seg_h = 36.0_f32;
+    let seg_h = 34.0_f32;
     let seg_gap = 4.0_f32;
     let strip_w = seg_w * 2.0 + seg_gap;
 
@@ -261,45 +370,57 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     let icon_2d = lerp_color(TEXT_ZINC_500, INDIGO_400, 1.0 - mode_pos);
     let icon_3d = lerp_color(TEXT_ZINC_500, ACCENT_RESONANCE_CYAN, mode_pos);
 
-    let btn_2d = button(
-        container(
-            row![
-                Icon::Volume.view(13.0, icon_2d),
-                Space::with_width(5),
-                text("2D").size(12).color(col_2d),
-            ]
+    let btn_2d = container(
+        button(
+            container(
+                row![
+                    Icon::Volume.view(13.0, icon_2d),
+                    Space::with_width(5),
+                    text("2D").size(12).color(col_2d),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
             .align_y(Alignment::Center),
         )
+        .no_hover_scale()
         .width(Length::Fill)
         .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center),
+        .padding(0)
+        .style(call_pill_segment_button_style(!is_3d))
+        .on_press(EchoUiMessage::SetCallAudioMode("2D".to_owned())),
     )
+    .padding(2)
     .width(Length::Fixed(seg_w))
-    .height(Length::Fixed(seg_h))
-    .padding(0)
-    .style(call_pill_segment_button_style(!is_3d))
-    .on_press(EchoUiMessage::SetCallAudioMode("2D".to_owned()));
+    .height(Length::Fixed(seg_h));
 
-    let btn_3d = button(
-        container(
-            row![
-                Icon::Spatial3D.view(13.0, icon_3d),
-                Space::with_width(5),
-                text("3D").size(12).color(col_3d),
-            ]
+    let btn_3d = container(
+        button(
+            container(
+                row![
+                    Icon::Spatial3D.view(13.0, icon_3d),
+                    Space::with_width(5),
+                    text("3D").size(12).color(col_3d),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
             .align_y(Alignment::Center),
         )
+        .no_hover_scale()
         .width(Length::Fill)
         .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center),
+        .padding(0)
+        .style(call_pill_segment_button_style(is_3d))
+        .on_press(EchoUiMessage::SetCallAudioMode("3D".to_owned())),
     )
+    .padding(2)
     .width(Length::Fixed(seg_w))
-    .height(Length::Fixed(seg_h))
-    .padding(0)
-    .style(call_pill_segment_button_style(is_3d))
-    .on_press(EchoUiMessage::SetCallAudioMode("3D".to_owned()));
+    .height(Length::Fixed(seg_h));
 
     let switch_bg = Canvas::new(SlidingPillSwitchCanvas {
         indicator_pos: mode_pos,
@@ -1332,18 +1453,24 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
             let dist = (mon_pos - idx as f32).abs();
             let txt_col = lerp_color(TEXT_ZINC_500, Color::WHITE, (1.0 - dist).clamp(0.0, 1.0));
             mon_btns = mon_btns.push(
-                button(
-                    container(text(&mon.name).size(10).color(txt_col))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center),
+                container(
+                    button(
+                        container(text(&mon.name).size(10).color(txt_col))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center),
+                    )
+                    .no_hover_scale()
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(0)
+                    .style(call_pill_segment_button_style(is_sel))
+                    .on_press(EchoUiMessage::SelectScreenMonitor(idx)),
                 )
+                .padding(2)
                 .width(Length::Fixed(seg_w))
-                .height(Length::Fixed(seg_h))
-                .padding(0)
-                .style(call_pill_segment_button_style(is_sel))
-                .on_press(EchoUiMessage::SelectScreenMonitor(idx)),
+                .height(Length::Fixed(seg_h)),
             );
         }
 
@@ -2034,7 +2161,7 @@ pub fn render_active_call_dropdown_overlay(
     }
     .min((win_w - 28.0).max(220.0));
 
-    let max_popover_h = (win_h - 155.0).clamp(240.0, 480.0);
+    let max_popover_h = (win_h - 135.0).clamp(260.0, 560.0);
 
     let origin_rect = if let Some(orig) = state.call_dropdown_origin {
         Rectangle {
@@ -2137,20 +2264,20 @@ pub fn render_active_call_dropdown_overlay(
             ]
             .align_y(Alignment::Center),
             horizontal_rule(1).style(subtle_rule_style),
-            scrollable(content_col)
+            scrollable(container(content_col).padding([2, 2]).width(Length::Fill))
                 .height(Length::Shrink)
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new()
-                        .width(5)
-                        .margin(1)
-                        .scroller_width(4)
-                        .spacing(6),
+                        .width(0)
+                        .margin(0)
+                        .scroller_width(0)
+                        .spacing(0),
                 ))
                 .style(dark_scrollable_style),
         ]
         .spacing(8),
     )
-    .padding([12, 14])
+    .padding([12, 12])
     .width(Length::Fixed(popover_w))
     .height(Length::Shrink);
 
@@ -2204,6 +2331,7 @@ fn dropdown_option_row<'a>(
     }
 
     button(content)
+        .no_hover_scale()
         .padding([7, 10])
         .width(Length::Fill)
         .style(call_dropdown_option_style(is_selected, accent))
