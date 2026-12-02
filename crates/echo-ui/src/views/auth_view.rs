@@ -1,9 +1,10 @@
 //! Sleek Floating-Island Login & Registration view (with server URL configuration and profile photo picker).
 
 use iced::widget::{
-    button, column, container, horizontal_rule, image as iced_image, row, scrollable, text,
-    text_input, Space,
+    column, container, horizontal_rule, image as iced_image, row, scrollable, text, text_input,
+    Space,
 };
+use crate::tactile_button::button;
 use iced::{Alignment, Color, Element, Length};
 
 use crate::icons::Icon;

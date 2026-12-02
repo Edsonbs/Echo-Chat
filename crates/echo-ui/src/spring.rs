@@ -93,6 +93,43 @@ impl SpringConfig {
         damping_ratio: 0.78,
         rest_epsilon: 0.35,
     };
+
+    /// Under-damped gravitational drop with playful mini-bounce for the top active-call pill.
+    pub const CALL_PILL_DROP: Self = Self {
+        angular_frequency: 20.0,
+        damping_ratio: 0.58,
+        rest_epsilon: 0.001,
+    };
+
+    /// Elastic sideways shift with soft mini-bounce for the top navigation pill making room
+    /// for the incoming call pill (and bouncing smoothly back to center on hangup).
+    pub const CALL_PILL_SHIFT: Self = Self {
+        angular_frequency: 17.5,
+        damping_ratio: 0.60,
+        rest_epsilon: 0.001,
+    };
+
+    /// Expressive curved flight with subtle arrival bounce for outgoing text, image, and voice
+    /// messages soaring from the composer bar to their destination in the chat feed.
+    pub const MESSAGE_SEND_ARC: Self = Self {
+        angular_frequency: 14.5,
+        damping_ratio: 0.66,
+        rest_epsilon: 0.001,
+    };
+
+    /// Smooth shared-element morph preset for call dock dropdown popovers emerging from their trigger button.
+    pub const DROPDOWN_MORPH: Self = Self {
+        angular_frequency: 19.5,
+        damping_ratio: 0.85,
+        rest_epsilon: 0.001,
+    };
+
+    /// Smooth continuous resize preset so responsive panel dimensions ease organically while resizing.
+    pub const LAYOUT_SMOOTH: Self = Self {
+        angular_frequency: 18.0,
+        damping_ratio: 0.94,
+        rest_epsilon: 0.25,
+    };
 }
 
 impl Default for SpringConfig {
@@ -151,6 +188,17 @@ impl DampedSpring {
         self.velocity = velocity;
     }
 
+    /// Adds an impulse to the spring's current velocity (e.g. scroll inertia momentum).
+    pub fn add_velocity(&mut self, delta_v: f32) {
+        self.velocity = (self.velocity + delta_v).clamp(-3_200.0, 3_200.0);
+    }
+
+    /// Current instantaneous velocity $x'(t)$.
+    #[must_use]
+    pub const fn velocity(&self) -> f32 {
+        self.velocity
+    }
+
     /// Returns `true` if the spring has settled at `target` and requires zero CPU frame ticks.
     #[must_use]
     pub fn is_at_rest(&self) -> bool {
@@ -158,7 +206,7 @@ impl DampedSpring {
             && self.velocity.abs() <= self.config.rest_epsilon
     }
 
-    /// Advances the oscillator by `dt_seconds` (clamped for numerical stability at 120/144+ Hz).
+    /// Advances the oscillator by `dt_seconds` (frame-rate independent up to 360+ Hz).
     pub fn step(&mut self, dt_seconds: f32) {
         if self.is_at_rest() {
             self.position = self.target;
@@ -166,7 +214,7 @@ impl DampedSpring {
             return;
         }
 
-        let dt = dt_seconds.clamp(0.000_5, 0.033_3);
+        let dt = dt_seconds.clamp(0.000_05, 0.033_3);
         let omega = self.config.angular_frequency;
         let zeta = self.config.damping_ratio;
 

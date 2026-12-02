@@ -44,8 +44,8 @@ use crate::models::{
     UsuarioDto, VerifyCodeRequest, WsPacket,
 };
 use crate::security::{
-    is_safe_storage_filename, mask_email, sanitize_attachment_extension, sanitize_avatar_image,
-    sha256_bytes_hex, RateLimiter, MAX_ATTACHMENT_BYTES, MAX_AVATAR_BYTES,
+    is_safe_storage_filename, is_valid_hex_64, mask_email, sanitize_attachment_extension,
+    sanitize_avatar_image, sha256_bytes_hex, RateLimiter, MAX_ATTACHMENT_BYTES, MAX_AVATAR_BYTES,
     VERIFICATION_CODE_TTL_SECS,
 };
 use crate::smtp::EmailSender;
@@ -532,8 +532,12 @@ async fn inspect_user(
     headers: HeaderMap,
     Path(handle): Path<String>,
 ) -> Result<Json<UsuarioDto>, ApiError> {
-    let (_token, _actor) = authenticate_request(&state, &headers, addr)?;
-    let target = state.db.get_usuario_por_handle(&handle)?;
+    let (_token, actor) = authenticate_request(&state, &headers, addr)?;
+    let mut target = state.db.get_usuario_por_handle(&handle)?;
+    // Zero-Trust privacy: never expose another user's private email address
+    if target.id != actor.id {
+        target.correo.clear();
+    }
     Ok(Json(target))
 }
 
@@ -1114,11 +1118,26 @@ async fn check_attachment_hash(
     if !state.db.is_participant(&conv_id, &user.id) {
         return Err(ApiError::forbidden("No perteneces a esta conversación."));
     }
+    if state
+        .db
+        .active_timeout_remaining_secs(&conv_id, &user.id)
+        .is_some()
+    {
+        return Err(ApiError::forbidden(
+            "Estás expulsado temporalmente de este grupo.",
+        ));
+    }
+    if !is_valid_hex_64(&req.sha256) {
+        return Err(ApiError::bad_request("Hash SHA-256 inválido."));
+    }
     if req.size_bytes == 0 || usize::try_from(req.size_bytes).unwrap_or(usize::MAX) > MAX_ATTACHMENT_BYTES {
         return Err(ApiError::bad_request("El archivo supera el límite de 15 MB."));
     }
     // Verify blob exists both in DB and physically on disk before skipping upload
     if let Some((storage_name, _, _)) = state.db.find_blob_by_sha256(&req.sha256) {
+        if !is_safe_storage_filename(&storage_name) {
+            return Err(ApiError::internal("Ruta de almacenamiento inválida."));
+        }
         let disk_path = state.data_dir.join("uploads").join(&storage_name);
         if tokio::fs::metadata(&disk_path).await.is_ok() {
             if let Some((att, _)) = state.db.try_reuse_attachment_by_sha256(
@@ -1150,6 +1169,15 @@ async fn upload_attachment(
     let (_token, user) = authenticate_request(&state, &headers, addr)?;
     if !state.db.is_participant(&conv_id, &user.id) {
         return Err(ApiError::forbidden("No perteneces a esta conversación."));
+    }
+    if state
+        .db
+        .active_timeout_remaining_secs(&conv_id, &user.id)
+        .is_some()
+    {
+        return Err(ApiError::forbidden(
+            "Estás expulsado temporalmente de este grupo.",
+        ));
     }
 
     let mut original_name = "archivo".to_owned();
@@ -1339,9 +1367,20 @@ async fn delete_busy_date(
 
 async fn ws_upgrade(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let ip = client_ip(&headers, addr);
+    if !state.api_limiter.check_and_record(&format!("ws:{ip}")) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorBody {
+                error: "Demasiadas conexiones WebSocket. Espera unos segundos.".to_owned(),
+            }),
+        )
+            .into_response();
+    }
     let pre_auth = extract_bearer_token(&headers)
         .and_then(|tok| state.db.validate_session(&tok).ok())
         .map(|u| u.id);
@@ -1516,6 +1555,41 @@ mod tests {
             .register_user("Member", "member_u", "member@proton.me", "SuperSegura2026!", None, None)
             .expect("member");
 
+        // Security check: non-friends CANNOT be forcibly added to a DM or group by a modified client
+        assert!(db
+            .create_conversacion(&owner.id, "", "", false, std::slice::from_ref(&member.id))
+            .is_err());
+
+        // Establish accepted friendships before creating group
+        for (target_handle, target_id) in [
+            ("admin_one", &admin1.id),
+            ("admin_two", &admin2.id),
+            ("member_u", &member.id),
+        ] {
+            db.send_friend_request(&owner.id, target_handle)
+                .expect("send friend req");
+            db.accept_friend_request(target_id, &owner.id)
+                .expect("accept friend req");
+        }
+
+        // Security check: friends' private email addresses MUST be redacted in sync payloads
+        let owner_snap = db.build_workspace_snapshot(&owner.id).expect("owner snap");
+        assert!(!owner_snap.local_user.correo.is_empty());
+        assert!(owner_snap.amigos.iter().all(|a| a.amigo.correo.is_empty()));
+
+        // Security check: external avatar URL (SSRF / tracking pixel) MUST be rejected
+        assert!(db
+            .update_usuario_perfil(
+                &owner.id,
+                "Owner",
+                "owner_u",
+                "owner@gmail.com",
+                "",
+                "est_online",
+                "https://evil.example/tracker.png",
+            )
+            .is_err());
+
         let group_id = db
             .create_conversacion(
                 &owner.id,
@@ -1525,6 +1599,24 @@ mod tests {
                 &[admin1.id.clone(), admin2.id.clone(), member.id.clone()],
             )
             .expect("group");
+
+        // Security check: participants list MUST redact other users' private emails
+        let parts = db.list_participantes(&owner.id, &group_id).expect("parts");
+        for p in &parts {
+            if p.usuario.id != owner.id {
+                assert!(p.usuario.correo.is_empty());
+            }
+        }
+        // Security check: spoofed ATTACHMENT referencing non-existent/foreign file MUST be rejected
+        assert!(db
+            .insert_mensaje(
+                &owner.id,
+                &group_id,
+                "ATTACHMENT|/api/v1/attachments/att_fake_foreign.png|x.png|10|",
+                None,
+                "medios",
+            )
+            .is_err());
         db.change_member_role_authorized(&owner.id, &group_id, &admin1.id, "rol_admin")
             .expect("promote admin1");
         db.change_member_role_authorized(&owner.id, &group_id, &admin2.id, "rol_admin")
@@ -1632,6 +1724,38 @@ mod tests {
                 "Hoy",
             )
             .is_ok());
+
+        // Authoritative call duration chat log: solo call = 0 logs; >=2 -> <=1 = exactly 1 CALL_LOG message
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let hub = WsHub::default();
+            // Solo invite + hangup -> NO call log
+            hub.record_call_join(&group_id, &owner.id).await;
+            assert!(hub.record_call_leave(&group_id, &owner.id).await.is_none());
+
+            // Multi-user call (3 peers): leaving 3->2 emits None, leaving 2->1 emits Some, leaving 1->0 emits None
+            hub.record_call_join(&group_id, &owner.id).await;
+            hub.record_call_join(&group_id, &admin1.id).await;
+            hub.record_call_join(&group_id, &member.id).await;
+            assert!(hub.record_call_leave(&group_id, &member.id).await.is_none());
+            let (author, dur, peak) = hub
+                .record_call_leave(&group_id, &admin1.id)
+                .await
+                .expect("should emit call log when dropping from 2 to 1");
+            assert_eq!(author, owner.id);
+            assert!(dur >= 1);
+            assert_eq!(peak, 3);
+            assert!(hub.record_call_leave(&group_id, &owner.id).await.is_none());
+
+            let call_msg = db
+                .insert_call_log_message(&author, &group_id, dur, peak)
+                .expect("persist call log");
+            assert_eq!(call_msg.id_tipo_mensaje, "tipo_llamada");
+            assert_eq!(call_msg.contenido, format!("CALL_LOG|{dur}|3"));
+        });
 
         let _ = std::fs::remove_file(&tmp);
     }

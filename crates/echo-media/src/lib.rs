@@ -8,6 +8,7 @@
 
 pub mod audio;
 pub mod capture;
+pub mod spatial_codec;
 
 use echo_domain::media::NativeCaptureBackend;
 

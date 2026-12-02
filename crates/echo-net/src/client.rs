@@ -416,12 +416,19 @@ impl EchoApiClient {
     /// Returns an error on network or permission failure.
     pub async fn download_bytes(&self, relative_or_full_path: &str) -> Result<Vec<u8>, String> {
         let auth = self.auth_header()?;
-        let url = if relative_or_full_path.starts_with("http://")
-            || relative_or_full_path.starts_with("https://")
+        let trimmed = relative_or_full_path.trim();
+        // Zero-Trust: NEVER send our Bearer token to any host other than the configured `self.base_url`!
+        let url = if trimmed.starts_with("/api/v1/") {
+            format!("{}{}", self.base_url, trimmed)
+        } else if trimmed.starts_with(&self.base_url)
+            && trimmed[self.base_url.len()..].starts_with("/api/v1/")
         {
-            relative_or_full_path.to_owned()
+            trimmed.to_owned()
         } else {
-            format!("{}{}", self.base_url, relative_or_full_path)
+            return Err(
+                "Bloqueada descarga no autorizada fuera del servidor de Echo configurado."
+                    .to_owned(),
+            );
         };
         let resp = self
             .http

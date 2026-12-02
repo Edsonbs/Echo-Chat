@@ -574,6 +574,8 @@ pub enum EchoUiMessage {
     ToggleSpatialPanel,
     /// Opens or toggles one of the styled bottom-dock call dropdown menus.
     ToggleCallDropdown(ActiveCallDropdown),
+    /// Callback with exact measured screen bounds of a clicked call dropdown trigger button.
+    CallDropdownBoundsReady(u64, ActiveCallDropdown, Option<iced::Rectangle>),
     /// Closes any currently open call dock dropdown menu.
     CloseCallDropdown,
     /// Updates the floating PiP window position while the user drags it across the fullscreen stream.
@@ -777,4 +779,32 @@ pub enum EchoUiMessage {
     CalendarSlideBoundsReady(u64, Option<iced::Rectangle>),
     /// Callback carrying the window screenshot of the outgoing calendar month for horizontal slide.
     CalendarSlideScreenshotReady(u64, Option<iced::window::Screenshot>),
+    /// Callback carrying the exact laid-out bounds of the composer emoji trigger button for hero-morph.
+    EmojiPickerBoundsReady(u64, Option<iced::Rectangle>),
+    /// Smoothly morphs the Emoji Picker closed back into the emoji trigger button.
+    CloseEmojiPicker,
+    /// Toggles the animated leftward-expanding message search bar in the active chat header.
+    ToggleChatMsgSearch,
+    /// Updates the live in-conversation message search query in the chat header.
+    ChatMsgSearchChanged(String),
+    /// Clears the in-conversation message search query and collapses the search pill back to the magnifier icon.
+    CloseChatMsgSearch,
+    /// Callback carrying the exact laid-out rectangle of a right-clicked conversation card or message bubble
+    /// so its context menu morphs smoothly right beside it (open and close).
+    ContextMenuBoundsReady(u64, ContextMenuTarget, Option<iced::Rectangle>),
+    /// Opts in to watch a remote participant's screen share (animates unblur + unzoom and subscribes to live P2P stream).
+    WatchRemoteScreen(String),
+    /// Opts out of watching a remote participant's screen share (stops P2P video+audio packets and returns to blurred preview).
+    UnwatchRemoteScreen(String),
+    /// Toggles mute on a remote screen share's 640 kbps positional game/system audio stream.
+    ToggleRemoteScreenAudioMute(String),
+    /// Background blur pyramid ready for a remote screen share's lazy preview thumbnail.
+    RemoteScreenPreviewBlurReady {
+        /// Broadcaster user ID.
+        user_id: String,
+        /// Monotonic preview sequence to ignore stale results.
+        seq: u64,
+        /// 4-level progressive blur pyramid (`[light, medium, strong, 50% heavy]`).
+        levels: Option<[iced::widget::image::Handle; 4]>,
+    },
 }

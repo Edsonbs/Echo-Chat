@@ -9,13 +9,15 @@
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path};
 use iced::widget::{
-    button, column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable,
-    stack, text, text_input, Space,
+    column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable, stack,
+    text, text_input, Space,
 };
+use crate::tactile_button::button;
 use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
+use crate::physics_widgets::TopNavCallDock;
 use crate::state::{CallSessionPhase, EchoUiState, ModalSourceKind};
 use crate::theme::{
     active_call_hangup_circle_style, active_call_nav_pill_style, active_call_pill_icon_btn_style,
@@ -196,46 +198,54 @@ pub fn render_top_nav_island(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
 
     let nav_pill = container(
         row![
-            Space::with_width(2),
             my_profile_btn,
             Space::with_width(6),
             divider,
             Space::with_width(6),
             animated_tabs_strip,
-            Space::with_width(2),
         ]
         .spacing(4)
         .align_y(Alignment::Center),
     )
-    .padding([6, 8])
+    .padding(6)
     .clip(true)
     .style(top_nav_island_style);
 
     let call_pill_opt = render_active_call_top_pill(state, btn_size);
 
-    let mut top_row = row![Space::with_width(Length::Fill), nav_pill]
-        .spacing(10)
-        .align_y(Alignment::Center);
-    if let Some(call_pill) = call_pill_opt {
-        top_row = top_row.push(call_pill);
-    }
-    top_row = top_row.push(Space::with_width(Length::Fill));
-
-    top_row.width(Length::Fill).into()
+    TopNavCallDock::new(
+        nav_pill,
+        call_pill_opt,
+        state.call_pill_shift_spring.value(),
+        state.call_pill_drop_spring.value(),
+    )
+    .into()
 }
 
 /// Renders the emerald-green floating active-call pill immediately to the right of the top nav pill
-/// whenever a call is active or ringing, providing 1-click Mute, Deafen, Return-to-Call, and Hangup.
+/// whenever a call is active or ringing (or while animating out), providing 1-click Mute, Deafen,
+/// Return-to-Call, and Hangup.
 fn render_active_call_top_pill(
     state: &EchoUiState,
     btn_size: f32,
 ) -> Option<Element<'_, EchoUiMessage>> {
+    if !state.call_pill_should_render() {
+        return None;
+    }
     let (status_label, call_title) = match &state.call_phase {
         CallSessionPhase::Active { title, .. } => ("En llamada", title.as_str()),
         CallSessionPhase::OutgoingRinging { target_title, .. } => {
             ("Llamando...", target_title.as_str())
         }
-        CallSessionPhase::Idle | CallSessionPhase::IncomingRinging { .. } => return None,
+        CallSessionPhase::Idle | CallSessionPhase::IncomingRinging { .. } => {
+            if state.call_pill_last_status.is_empty() {
+                return None;
+            }
+            (
+                state.call_pill_last_status.as_str(),
+                state.call_pill_last_title.as_str(),
+            )
+        }
     };
 
     let is_muted = state
@@ -460,23 +470,32 @@ pub fn render_sidebar(
         .push(Space::with_width(Length::Fill))
         .push(new_chat_btn);
 
-    let search_bar = container(
-        row![
-            Icon::Search.view(15.0, TEXT_ZINC_500),
-            Space::with_width(8),
-            text_input("Buscar conversación o mensaje...", &state.search_query)
-                .on_input(EchoUiMessage::SearchQueryChanged)
-                .padding([6, 0])
-                .size(13)
-                .width(Length::Fill)
-                .style(transparent_input_style),
-        ]
-        .align_y(Alignment::Center),
-    )
-    .padding([4, 12])
-    .width(Length::Fill)
-    .clip(true)
-    .style(search_box_container_style);
+    let mut search_row = row![
+        Icon::Search.view(15.0, TEXT_ZINC_500),
+        Space::with_width(8),
+        text_input("Buscar conversación o usuario...", &state.search_query)
+            .on_input(EchoUiMessage::SearchQueryChanged)
+            .padding([6, 0])
+            .size(13)
+            .width(Length::Fill)
+            .style(transparent_input_style),
+    ]
+    .align_y(Alignment::Center);
+
+    if !state.search_query.is_empty() {
+        search_row = search_row.push(
+            button(Icon::Close.view(12.0, TEXT_MUTED))
+                .padding([2, 4])
+                .style(crate::theme::ghost_text_button_style)
+                .on_press(EchoUiMessage::SearchQueryChanged(String::new())),
+        );
+    }
+
+    let search_bar = container(search_row)
+        .padding([4, 12])
+        .width(Length::Fill)
+        .clip(true)
+        .style(search_box_container_style);
 
     let mut top_col = column![header_top, search_bar].spacing(12);
 
@@ -557,7 +576,40 @@ fn render_conversation_cards(
             p.target_conv_id.as_str()
         });
 
+    let filter_q = state.search_query.trim().to_lowercase();
+    let filter_q_no_at = filter_q.trim_start_matches('@');
+    let mut matched_count = 0usize;
+
     for conv in &state.conversaciones {
+        if !filter_q.is_empty() {
+            let title_match = conv.titulo.to_lowercase().contains(&filter_q);
+            let cached_parts_match = state
+                .cached_participants_by_conv
+                .get(&conv.id)
+                .is_some_and(|parts| {
+                    parts.iter().any(|p| {
+                        p.usuario.nombre.to_lowercase().contains(&filter_q)
+                            || (!filter_q_no_at.is_empty()
+                                && p.usuario.id_publico.to_lowercase().contains(filter_q_no_at))
+                    })
+                });
+            let active_parts_match = conv.id == state.active_conversacion_id
+                && state.participantes.iter().any(|p| {
+                    p.usuario.nombre.to_lowercase().contains(&filter_q)
+                        || (!filter_q_no_at.is_empty()
+                            && p.usuario.id_publico.to_lowercase().contains(filter_q_no_at))
+                });
+            let friend_handle_match = !conv.es_grupo()
+                && !filter_q_no_at.is_empty()
+                && state.todos_usuarios.iter().any(|u| {
+                    u.nombre.eq_ignore_ascii_case(&conv.titulo)
+                        && u.id_publico.to_lowercase().contains(filter_q_no_at)
+                });
+            if !title_match && !cached_parts_match && !active_parts_match && !friend_handle_match {
+                continue;
+            }
+        }
+        matched_count += 1;
         let is_selected = conv.id == effective_conv_id
             && effective_pane == ActiveWorkspacePane::ChatFeed;
         let has_unread = conv.mensajes_no_leidos > 0;
@@ -663,6 +715,14 @@ fn render_conversation_cards(
             );
         }
 
+        let is_ctx_target =
+            state.context_menu_highlighted_conv_id() == Some(conv.id.as_str());
+        let ctx_glow = if is_ctx_target {
+            state.context_menu_spring.value().clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         let card_btn = button(
             row![
                 avatar_with_dot,
@@ -682,20 +742,63 @@ fn render_conversation_cards(
         )
         .padding([10, 12])
         .width(Length::Fill)
-        .style(list_item_button_style(is_selected))
+        .style(move |theme, status| {
+            let mut st = list_item_button_style(is_selected)(theme, status);
+            if ctx_glow > 0.02 {
+                st.background = Some(iced::Background::Color(composite_over(
+                    TOP_NAV_SURFACE,
+                    INDIGO_400,
+                    0.16 * ctx_glow,
+                )));
+                st.border.color = Color {
+                    a: (0.85 * ctx_glow).clamp(0.0, 1.0),
+                    ..INDIGO_400
+                };
+                st.border.width = 1.5;
+            }
+            st
+        })
         .on_press(EchoUiMessage::SelectConversacion(conv.id.clone()));
 
-        let with_context_menu = mouse_area(card_btn).on_right_press(
+        let with_context_menu = container(mouse_area(card_btn).on_right_press(
             EchoUiMessage::OpenContextMenu(ContextMenuTarget::Conversation(conv.id.clone())),
-        );
+        ))
+        .id(container::Id::new(format!("conv_card_{}", conv.id)))
+        .width(Length::Fill);
 
         col = col.push(with_context_menu);
+    }
+
+    if matched_count == 0 && !filter_q.is_empty() {
+        return container(
+            column![
+                text("Sin coincidencias").size(13).color(TEXT_PRIMARY),
+                text("No hay conversaciones ni usuarios con ese nombre.")
+                    .size(11)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(4)
+            .padding([12, 8]),
+        )
+        .width(Length::Fill)
+        .into();
     }
 
     col.into()
 }
 
 fn format_sidebar_preview(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("CALL_LOG|") {
+        let secs = rest
+            .split('|')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1);
+        return format!(
+            "Llamada · {}",
+            crate::state::format_call_duration_human(secs)
+        );
+    }
     if let Some(idx) = raw.find("VOICE_NOTE|") {
         let rest = &raw[idx + "VOICE_NOTE|".len()..];
         let secs_f = rest

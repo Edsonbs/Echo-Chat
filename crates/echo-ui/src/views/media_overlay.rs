@@ -6,8 +6,9 @@ use std::time::Instant;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
 use iced::widget::{
-    button, column, container, image as iced_image, row, svg, text, Space,
+    column, container, image as iced_image, row, svg, text, Space,
 };
+use crate::tactile_button::button;
 use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::icons::Icon;
@@ -536,6 +537,50 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             .push(Space::with_width(4));
     }
 
+    if let CallFullscreenTarget::RemoteScreen(uid) = target {
+        let stream_muted = state
+            .remote_screen_tiles
+            .get(uid)
+            .is_some_and(|t| t.audio_muted);
+        top_row = top_row
+            .push(
+                button(
+                    row![
+                        if stream_muted {
+                            Icon::VolumeOff.view(13.0, ACCENT_CRIMSON)
+                        } else {
+                            Icon::Volume.view(13.0, ACCENT_EMERALD_SYNC)
+                        },
+                        Space::with_width(5),
+                        text(if stream_muted {
+                            "Stream silenciado"
+                        } else {
+                            "Audio stream"
+                        })
+                        .size(11),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 11])
+                .style(subtle_pill_button_style(!stream_muted))
+                .on_press(EchoUiMessage::ToggleRemoteScreenAudioMute(uid.clone())),
+            )
+            .push(
+                button(
+                    row![
+                        Icon::EyeOff.view(13.0, ACCENT_HARMONIC_AMBER),
+                        Space::with_width(5),
+                        text("Dejar de ver").size(11),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 11])
+                .style(danger_pill_button_style)
+                .on_press(EchoUiMessage::UnwatchRemoteScreen(uid.clone())),
+            )
+            .push(Space::with_width(4));
+    }
+
     top_row = top_row
         .push(
             button(text("−").size(14))
@@ -1045,7 +1090,10 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
     }
 }
 
-fn subtle_pill_button_style_inactive(theme: &Theme, status: button::Status) -> button::Style {
+fn subtle_pill_button_style_inactive(
+    theme: &Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
     subtle_pill_button_style(false)(theme, status)
 }
 

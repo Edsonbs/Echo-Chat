@@ -12,6 +12,26 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> iced::Result {
+    // Unlock native high-refresh-rate presentation (60 / 144 / 240 / 360 / 500+ Hz) across all
+    // GPUs and backends (Vulkan, DirectX 12, Metal) via `AutoNoVsync` (`Immediate -> Mailbox -> Fifo`
+    // automatic fallback — never panics on drivers lacking `Mailbox`, tear-free under desktop DWM
+    // compositing, and 0% GPU/CPU at idle because frames are only requested during animations).
+    if std::env::var_os("ICED_PRESENT_MODE").is_none() {
+        std::env::set_var("ICED_PRESENT_MODE", "no_vsync");
+    }
+
+    // Record any unexpected panic cleanly to `%LOCALAPPDATA%/EchoChat/crash.log` alongside stderr.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let base_dir = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let log_dir = base_dir.join("EchoChat");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let _ = std::fs::write(log_dir.join("crash.log"), format!("{info}\n"));
+        prev_hook(info);
+    }));
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)

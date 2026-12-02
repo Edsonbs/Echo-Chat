@@ -1,6 +1,7 @@
 //! Floating Incoming Call Ringing Overlay (Accept / Reject) and Outgoing Ringing Banner.
 
-use iced::widget::{button, column, container, row, text, Space};
+use iced::widget::{column, container, row, text, Space};
+use crate::tactile_button::button;
 use iced::{Alignment, Color, Element, Length};
 
 use crate::icons::Icon;

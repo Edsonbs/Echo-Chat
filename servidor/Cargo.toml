@@ -2,7 +2,7 @@
 
 [package]
 name = "echo-server"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Lightweight, security-hardened Rust server for Echo Chat (self-hosted, zero open ports via Cloudflare Tunnel)."

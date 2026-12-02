@@ -108,6 +108,119 @@ pub const DEFAULT_VOICE_SAMPLE_RATE_HZ: u32 = 48_000;
 /// with `(sample_rate_hz, bit_depth, mono_f32_samples)` — completely decoupled from UI frames!
 pub type CallAudioTxSink = Arc<dyn Fn(u32, u32, &[f32]) + Send + Sync>;
 
+/// Callback invoked from the WASAPI loopback capture stream (every 10 ms) with an encoded
+/// universal ~640 kbps positional spatial audio packet (`2.0` binaural/stereo or `5.1/7.1` Ambisonics).
+pub type ScreenAudioTxSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Per-broadcaster jitter-buffered & channel-adaptive spatial screen-share audio player.
+struct RemoteSpatialStream {
+    decoder: crate::spatial_codec::SpatialStreamDecoderState,
+    sample_rate_hz: u32,
+    channels: usize,
+    /// Interleaved samples (`channels` floats per frame).
+    queue: VecDeque<f32>,
+    primed: bool,
+    frac_pos: f32,
+    prev_frame: [f32; 8],
+    curr_frame: [f32; 8],
+    underrun_fade: f32,
+    muted: bool,
+    volume: f32,
+}
+
+impl RemoteSpatialStream {
+    fn new(channels: usize, muted: bool) -> Self {
+        Self {
+            decoder: crate::spatial_codec::SpatialStreamDecoderState::default(),
+            sample_rate_hz: crate::spatial_codec::STREAM_AUDIO_SAMPLE_RATE_HZ,
+            channels: channels.clamp(2, 8),
+            queue: VecDeque::with_capacity(32_768),
+            primed: false,
+            frac_pos: 0.0,
+            prev_frame: [0.0; 8],
+            curr_frame: [0.0; 8],
+            underrun_fade: 0.0,
+            muted,
+            volume: 0.92,
+        }
+    }
+
+    fn push_packet(&mut self, packet: &[u8], target_out_channels: usize) {
+        let Some(decoded) = self.decoder.decode(packet, target_out_channels) else {
+            return;
+        };
+        if decoded.sample_rate_hz != self.sample_rate_hz || decoded.channels != self.channels {
+            self.sample_rate_hz = decoded.sample_rate_hz;
+            self.channels = decoded.channels.clamp(2, 8);
+            self.queue.clear();
+            self.primed = false;
+            self.frac_pos = 0.0;
+        }
+        let ch = self.channels;
+        let max_samples = (((self.sample_rate_hz as usize) * 240) / 1000) * ch;
+        for &s in &decoded.interleaved {
+            if self.queue.len() >= max_samples {
+                for _ in 0..ch {
+                    let _ = self.queue.pop_front();
+                }
+            }
+            self.queue.push_back(s);
+        }
+        // Prime ~45 ms before first playback so UDP jitter never crackles
+        let prime_samples = (((self.sample_rate_hz as usize) * 45) / 1000) * ch;
+        if !self.primed && self.queue.len() >= prime_samples {
+            self.primed = true;
+            for c in 0..ch {
+                self.prev_frame[c] = self.queue.pop_front().unwrap_or(0.0);
+            }
+            for c in 0..ch {
+                self.curr_frame[c] = self.queue.get(c).copied().unwrap_or(self.prev_frame[c]);
+            }
+            self.underrun_fade = 1.0;
+        }
+    }
+
+    fn mix_next_frame(&mut self, out_rate_hz: u32, dst: &mut [f32; 8], dst_channels: usize) {
+        if !self.primed || self.muted || self.channels == 0 {
+            return;
+        }
+        let ch = self.channels;
+        #[allow(clippy::cast_precision_loss)]
+        let step = self.sample_rate_hz as f32 / out_rate_hz.max(8_000) as f32;
+        self.frac_pos += step;
+
+        while self.frac_pos >= 1.0 {
+            self.frac_pos -= 1.0;
+            self.prev_frame = self.curr_frame;
+            if self.queue.len() >= ch {
+                for c in 0..ch {
+                    self.curr_frame[c] = self.queue.pop_front().unwrap_or(0.0);
+                }
+                self.underrun_fade = (self.underrun_fade + 0.08).min(1.0);
+            } else {
+                for c in 0..ch {
+                    self.curr_frame[c] *= 0.94;
+                }
+                self.underrun_fade *= 0.96;
+                if self.underrun_fade < 0.005 {
+                    self.primed = false;
+                    self.prev_frame = [0.0; 8];
+                    self.curr_frame = [0.0; 8];
+                    return;
+                }
+            }
+        }
+
+        let t = self.frac_pos.clamp(0.0, 1.0);
+        let gain = self.volume * self.underrun_fade;
+        let mix_ch = dst_channels.min(ch).min(8);
+        for c in 0..mix_ch {
+            let v = (self.prev_frame[c] + (self.curr_frame[c] - self.prev_frame[c]) * t) * gain;
+            dst[c] += v;
+        }
+    }
+}
+
 /// Stereo mixing gains for a remote participant computed from 2D volume or 3D HRTF cues.
 #[derive(Debug, Clone, Copy)]
 pub struct PeerMixParams {
@@ -572,9 +685,19 @@ struct SharedAudioState {
     active_output_sr: AtomicU32,
     /// Active native OS output device bit depth (mirrors Windows Sound Settings live).
     active_output_bits: AtomicU32,
+    /// Active native OS output device channel count (`2` stereo/binaural, `6` 5.1, `8` 7.1).
+    active_output_channels: AtomicU32,
     /// Voice-note playback speed scaled by 100 (`100` = 1x, `110` = 1.1x, `125` = 1.25x, `150` = 1.5x, `200` = 2x, `250` = 2.5x).
     voice_playback_speed_x100: AtomicU32,
     remote_streams: Mutex<HashMap<String, RemotePeerStream>>,
+    /// Active universal ~640 kbps spatial screen-share audio streams from watched remote broadcasters.
+    remote_screen_streams: Mutex<HashMap<String, RemoteSpatialStream>>,
+    /// Per-broadcaster screen-share audio mute flags (persisted even before first packet arrives).
+    remote_screen_muted: Mutex<HashMap<String, bool>>,
+    /// `true` while sharing our screen so WASAPI loopback captures desktop/game spatial audio.
+    screen_audio_capture_enabled: AtomicBool,
+    /// Callback receiving universal ~640 kbps spatial audio packets from WASAPI loopback.
+    screen_audio_tx_sink: Mutex<Option<ScreenAudioTxSink>>,
     peer_mix: Mutex<HashMap<String, PeerMixParams>>,
     mic_capture_queue: Mutex<VecDeque<f32>>,
     call_tx_sink: Mutex<Option<CallAudioTxSink>>,
@@ -609,8 +732,13 @@ impl AudioEngineHandle {
             target_bit_depth: AtomicU32::new(24),
             active_output_sr: AtomicU32::new(DEFAULT_VOICE_SAMPLE_RATE_HZ),
             active_output_bits: AtomicU32::new(24),
+            active_output_channels: AtomicU32::new(2),
             voice_playback_speed_x100: AtomicU32::new(100),
             remote_streams: Mutex::new(HashMap::new()),
+            remote_screen_streams: Mutex::new(HashMap::new()),
+            remote_screen_muted: Mutex::new(HashMap::new()),
+            screen_audio_capture_enabled: AtomicBool::new(false),
+            screen_audio_tx_sink: Mutex::new(None),
             peer_mix: Mutex::new(HashMap::new()),
             mic_capture_queue: Mutex::new(VecDeque::with_capacity(16_384)),
             call_tx_sink: Mutex::new(None),
@@ -663,6 +791,76 @@ impl AudioEngineHandle {
     pub fn set_call_tx_sink(&self, sink: Option<CallAudioTxSink>) {
         if let Ok(mut g) = self.shared.call_tx_sink.lock() {
             *g = sink;
+        }
+    }
+
+    /// Enables or disables universal ~640 kbps WASAPI loopback desktop/game audio capture
+    /// while sharing the user's screen.
+    pub fn set_screen_audio_capture(&self, enabled: bool, sink: Option<ScreenAudioTxSink>) {
+        if let Ok(mut g) = self.shared.screen_audio_tx_sink.lock() {
+            *g = if enabled { sink } else { None };
+        }
+        self.shared
+            .screen_audio_capture_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Pushes a universal ~640 kbps positional spatial audio packet from a watched remote broadcaster,
+    /// decoding directly into the viewer's native speaker/headphone layout (`2.0` binaural HRTF, `5.1`, or `7.1`).
+    pub fn push_remote_screen_audio(&self, user_id: &str, packet: &[u8]) {
+        if packet.is_empty()
+            || !self.shared.in_call.load(Ordering::Relaxed)
+            || self.shared.deafened.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let muted = self
+            .shared
+            .remote_screen_muted
+            .lock()
+            .is_ok_and(|g| g.get(user_id).copied().unwrap_or(false));
+        let out_ch = (self.shared.active_output_channels.load(Ordering::Relaxed) as usize).max(2);
+        if let Ok(mut guard) = self.shared.remote_screen_streams.lock() {
+            let stream = guard
+                .entry(user_id.to_owned())
+                .or_insert_with(|| RemoteSpatialStream::new(out_ch, muted));
+            stream.muted = muted;
+            if !muted {
+                stream.push_packet(packet, out_ch);
+            }
+        }
+    }
+
+    /// Mutes or unmutes the desktop/game audio of a specific remote screen share.
+    pub fn set_remote_screen_audio_muted(&self, user_id: &str, muted: bool) {
+        if let Ok(mut m) = self.shared.remote_screen_muted.lock() {
+            m.insert(user_id.to_owned(), muted);
+        }
+        if let Ok(mut guard) = self.shared.remote_screen_streams.lock() {
+            if let Some(stream) = guard.get_mut(user_id) {
+                stream.muted = muted;
+                if muted {
+                    stream.queue.clear();
+                    stream.primed = false;
+                }
+            }
+        }
+    }
+
+    /// Stops and drops buffered spatial screen-share audio for `user_id` (e.g. when unwatching their stream).
+    pub fn clear_remote_screen_audio(&self, user_id: &str) {
+        if let Ok(mut guard) = self.shared.remote_screen_streams.lock() {
+            guard.remove(user_id);
+        }
+    }
+
+    /// Clears all buffered remote screen-share audio streams (e.g. on call end).
+    pub fn clear_all_remote_screen_audio(&self) {
+        if let Ok(mut guard) = self.shared.remote_screen_streams.lock() {
+            guard.clear();
+        }
+        if let Ok(mut m) = self.shared.remote_screen_muted.lock() {
+            m.clear();
         }
     }
 
@@ -736,6 +934,8 @@ impl AudioEngineHandle {
                 .local_voice_level
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
             self.set_call_tx_sink(None);
+            self.set_screen_audio_capture(false, None);
+            self.clear_all_remote_screen_audio();
         }
     }
 
@@ -758,6 +958,12 @@ impl AudioEngineHandle {
         if deafened {
             if let Ok(mut guard) = self.shared.remote_streams.lock() {
                 guard.clear();
+            }
+            if let Ok(mut scr) = self.shared.remote_screen_streams.lock() {
+                for s in scr.values_mut() {
+                    s.queue.clear();
+                    s.primed = false;
+                }
             }
             if let Ok(mut levels) = self.shared.remote_voice_levels.lock() {
                 levels.clear();
@@ -1138,6 +1344,10 @@ fn open_output_stream(
 
     shared.active_output_sr.store(out_rate, Ordering::Relaxed);
     shared.active_output_bits.store(out_bits, Ordering::Relaxed);
+    #[allow(clippy::cast_possible_truncation)]
+    shared
+        .active_output_channels
+        .store(channels as u32, Ordering::Relaxed);
 
     let shared_out = Arc::clone(shared);
     let mut sample_clock = 0_u64;
@@ -1227,6 +1437,169 @@ fn open_output_stream(
     }
 }
 
+/// Accumulates WASAPI loopback frames across 1..8 channels, resamples cleanly to 48 kHz if needed,
+/// and emits universal ~640 kbps positional spatial audio packets every 10 ms (480 frames).
+struct LoopbackPacketizer {
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    resamp_pos: f64,
+    prev_frame: [f32; 8],
+    has_prev: bool,
+    accum: Vec<f32>,
+}
+
+impl LoopbackPacketizer {
+    fn new(in_rate: u32, channels: usize) -> Self {
+        let ch = channels.clamp(1, 8);
+        Self {
+            in_rate: in_rate.max(8_000),
+            out_rate: crate::spatial_codec::STREAM_AUDIO_SAMPLE_RATE_HZ,
+            channels: ch,
+            resamp_pos: 0.0,
+            prev_frame: [0.0; 8],
+            has_prev: false,
+            accum: Vec::with_capacity(480 * ch * 2),
+        }
+    }
+
+    fn ingest(&mut self, data: &[f32], raw_channels: usize, shared: &SharedAudioState) {
+        if !shared.screen_audio_capture_enabled.load(Ordering::Relaxed) {
+            self.accum.clear();
+            return;
+        }
+        let sink_opt = shared
+            .screen_audio_tx_sink
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(sink) = sink_opt else {
+            self.accum.clear();
+            return;
+        };
+
+        let ch = self.channels;
+        let stride = raw_channels.max(1);
+        if self.in_rate == self.out_rate {
+            for frame in data.chunks(stride) {
+                for c in 0..ch {
+                    self.accum.push(frame.get(c).copied().unwrap_or(0.0).clamp(-1.0, 1.0));
+                }
+            }
+        } else {
+            let ratio = f64::from(self.in_rate) / f64::from(self.out_rate);
+            for frame in data.chunks(stride) {
+                let mut cur = [0.0_f32; 8];
+                for c in 0..ch {
+                    cur[c] = frame.get(c).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+                }
+                if !self.has_prev {
+                    self.prev_frame = cur;
+                    self.has_prev = true;
+                    continue;
+                }
+                while self.resamp_pos < 1.0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let t = self.resamp_pos as f32;
+                    for c in 0..ch {
+                        let s = self.prev_frame[c] + (cur[c] - self.prev_frame[c]) * t;
+                        self.accum.push(s.clamp(-1.0, 1.0));
+                    }
+                    self.resamp_pos += ratio;
+                }
+                self.resamp_pos -= 1.0;
+                self.prev_frame = cur;
+            }
+        }
+
+        let block_samples = 480 * ch; // 10 ms @ 48 kHz (~800 B UDP datagram at ~640 kbps!)
+        while self.accum.len() >= block_samples {
+            let chunk = &self.accum[..block_samples];
+            let peak = chunk.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+            if peak >= 0.000_04 {
+                let pkt = crate::spatial_codec::encode_spatial_640kbps(chunk, ch, self.out_rate);
+                if !pkt.is_empty() {
+                    sink(&pkt);
+                }
+            }
+            self.accum.drain(..block_samples);
+        }
+    }
+}
+
+/// Opens a native WASAPI loopback capture stream on the active output device (`AUDCLNT_STREAMFLAGS_LOOPBACK`
+/// via `cpal`'s built-in loopback support — 100% safe Rust!) capturing desktop & game spatial audio
+/// in 2.0 Stereo/Binaural (Dolby Atmos/DTS:X/Windows Sonic) or discrete 5.1/7.1 surround.
+fn open_loopback_stream(
+    host: &cpal::Host,
+    shared: &Arc<SharedAudioState>,
+    desired_out_name: Option<&str>,
+) -> Option<cpal::Stream> {
+    let dev = resolve_output_device(host, desired_out_name)?;
+    let cfg = dev.default_output_config().ok()?;
+    let cap_rate = cfg.sample_rate().0.max(8_000);
+    let raw_ch = usize::from(cfg.channels()).max(1);
+    let dev_label = dev.name().unwrap_or_else(|_| "Predeterminado".to_owned());
+
+    let shared_lb = Arc::clone(shared);
+    let mut pkt = LoopbackPacketizer::new(cap_rate, raw_ch);
+    let stream_cfg: cpal::StreamConfig = cfg.clone().into();
+    let err_fn = |err| warn!(error = %err, "cpal WASAPI loopback stream error");
+
+    let built = match cfg.sample_format() {
+        cpal::SampleFormat::F32 => dev.build_input_stream(
+            &stream_cfg,
+            move |data: &[f32], _| {
+                pkt.ingest(data, raw_ch, &shared_lb);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I32 => dev.build_input_stream(
+            &stream_cfg,
+            move |data: &[i32], _| {
+                let f32_buf: Vec<f32> = data
+                    .iter()
+                    .map(|&s| (f64::from(s) / 2_147_483_648.0) as f32)
+                    .collect();
+                pkt.ingest(&f32_buf, raw_ch, &shared_lb);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => dev.build_input_stream(
+            &stream_cfg,
+            move |data: &[i16], _| {
+                let f32_buf: Vec<f32> = data.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+                pkt.ingest(&f32_buf, raw_ch, &shared_lb);
+            },
+            err_fn,
+            None,
+        ),
+        _ => return None,
+    };
+
+    match built {
+        Ok(s) => {
+            if s.play().is_ok() {
+                info!(
+                    device = %dev_label,
+                    rate = cap_rate,
+                    channels = raw_ch,
+                    "Started native WASAPI loopback capture for 640 kbps spatial screen-share audio"
+                );
+                Some(s)
+            } else {
+                None
+            }
+        }
+        Err(e) => {
+            warn!(device = %dev_label, error = %e, "Failed to open WASAPI loopback stream");
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_cpal_audio_thread(shared: Arc<SharedAudioState>) {
     let host = cpal::default_host();
@@ -1236,6 +1609,8 @@ fn run_cpal_audio_thread(shared: Arc<SharedAudioState>) {
 
     let mut last_mic_seq = shared.mic_change_seq.load(Ordering::Relaxed);
     let mut in_handle = open_input_stream(&host, &shared, None);
+
+    let mut loopback_handle: Option<cpal::Stream> = None;
 
     let mut poll_ticks = 0_u32;
     loop {
@@ -1262,10 +1637,24 @@ fn run_cpal_audio_thread(shared: Arc<SharedAudioState>) {
         let out_format_changed = periodic_check
             && probe_output_signature(&host, wanted_out.as_deref())
                 != out_handle.as_ref().map(|(_, sig)| sig.clone());
+        let mut out_reopened = false;
         if cur_out_seq != last_out_seq || out_format_changed {
             last_out_seq = cur_out_seq;
             drop(out_handle);
             out_handle = open_output_stream(&host, &shared, wanted_out.as_deref());
+            out_reopened = true;
+        }
+
+        // Open / close / hot-switch WASAPI loopback desktop audio capture cleanly for screen shares
+        let want_loopback = shared.screen_audio_capture_enabled.load(Ordering::Relaxed);
+        if want_loopback {
+            if loopback_handle.is_none() || out_reopened {
+                drop(loopback_handle);
+                loopback_handle = open_loopback_stream(&host, &shared, wanted_out.as_deref());
+            }
+        } else if loopback_handle.is_some() {
+            drop(loopback_handle);
+            loopback_handle = None;
         }
 
         let in_format_changed = periodic_check
@@ -1601,6 +1990,12 @@ fn fill_output_f32(
         None
     };
 
+    let mut screen_audio_guard = if call_audio_active {
+        shared.remote_screen_streams.lock().ok()
+    } else {
+        None
+    };
+
     let mut player_guard = if has_voice_play {
         shared.voice_player.lock().ok()
     } else {
@@ -1609,18 +2004,18 @@ fn fill_output_f32(
 
     #[allow(clippy::cast_precision_loss)]
     let out_rate_f = out_rate as f32;
+    let mix_ch = channels.clamp(1, 8);
 
     for frame in data.chunks_mut(channels) {
-        let mut left = 0.0_f32;
-        let mut right = 0.0_f32;
+        let mut bus = [0.0_f32; 8];
 
         // 1. Harmonic ringtone / ringback
         if ring_mode != RINGTONE_SILENT {
             #[allow(clippy::cast_precision_loss)]
             let t = *sample_clock as f32 / out_rate_f;
             let tone = synth_ringtone_sample(ring_mode, t);
-            left += tone;
-            right += tone;
+            bus[0] += tone;
+            bus[1] += tone;
         }
 
         // 2. Smoothly interpolated Hi-Fi remote call voices with 2D/3D HRTF gains
@@ -1629,41 +2024,49 @@ fn fill_output_f32(
                 for (uid, stream) in map.iter_mut() {
                     let sample = stream.next_interpolated(out_rate);
                     let params = mix_snapshot.get(uid).copied().unwrap_or_default();
-                    left += sample * params.left_gain;
-                    right += sample * params.right_gain;
+                    bus[0] += sample * params.left_gain;
+                    bus[1] += sample * params.right_gain;
+                }
+            }
+
+            // 3. Universal ~640 kbps spatial screen-share audio (2.0 binaural HRTF OR discrete 5.1/7.1!)
+            if let Some(ref mut scr_map) = screen_audio_guard {
+                for stream in scr_map.values_mut() {
+                    stream.mix_next_frame(out_rate, &mut bus, mix_ch);
                 }
             }
         }
 
-        // 3. Inline chat voice-note WAV playback (pitch-preserving WSOLA 1x..2.5x + DAC resample)
+        // 4. Inline chat voice-note WAV playback (pitch-preserving WSOLA 1x..2.5x + DAC resample)
         if let Some(ref mut p_opt) = player_guard {
             if let Some(ref mut p) = **p_opt {
                 if p.playing && !p.samples.is_empty() {
                     let speed_x100 = shared.voice_playback_speed_x100.load(Ordering::Relaxed);
                     let val = p.next_output_sample(out_rate, speed_x100);
-                    left += val;
-                    right += val;
+                    bus[0] += val;
+                    bus[1] += val;
                 }
             }
         }
 
-        // Soft transparent master limiter (zero harsh digital clipping)
-        if left.abs() > 0.92 {
-            left = left.tanh();
-        }
-        if right.abs() > 0.92 {
-            right = right.tanh();
-        }
-        left = left.clamp(-0.99, 0.99);
-        right = right.clamp(-0.99, 0.99);
-
+        // Soft transparent master limiter per channel (zero harsh digital clipping)
         if channels == 1 {
-            frame[0] = (left + right) * 0.5;
+            let mut mono = (bus[0] + bus[1]) * 0.5;
+            if mono.abs() > 0.92 {
+                mono = mono.tanh();
+            }
+            frame[0] = mono.clamp(-0.99, 0.99);
         } else {
-            frame[0] = left;
-            frame[1] = right;
-            for ch in frame.iter_mut().skip(2) {
-                *ch = 0.0;
+            for (c, dst) in frame.iter_mut().enumerate() {
+                if c < 8 {
+                    let mut v = bus[c];
+                    if v.abs() > 0.92 {
+                        v = v.tanh();
+                    }
+                    *dst = v.clamp(-0.99, 0.99);
+                } else {
+                    *dst = 0.0;
+                }
             }
         }
 

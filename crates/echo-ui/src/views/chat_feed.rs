@@ -15,13 +15,18 @@ use echo_unfurl::{detect_platform, extract_urls_from_text, is_rich_social_platfo
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path};
 use iced::widget::{
-    button, column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable,
-    stack, svg, text, text_input, Space,
+    column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable, stack,
+    svg, text, text_input, Space,
 };
-use iced::{Alignment, Color, ContentFit, Element, Length, Padding, Point, Rectangle, Renderer, Size, Theme};
+use crate::tactile_button::button;
+use iced::{
+    Alignment, Color, ContentFit, Element, Length, Padding, Point, Rectangle, Renderer, Size,
+    Theme, Vector,
+};
 
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
+use crate::physics_widgets::{physics_transform, MorphPopover, MorphPopoverAlign};
 use crate::responsive::ResponsiveMetrics;
 use crate::slide_transition::{slide_transition, SlideAxis};
 use crate::state::{format_file_size, EchoUiState, ModalSourceKind};
@@ -31,11 +36,11 @@ use crate::theme::{
     icon_circle_button_style, incoming_message_bubble_style, indigo_circle_button_style,
     inline_hashtag_button_style, inline_mention_button_style, list_item_button_style,
     own_message_card_style, own_quote_block_style, popover_menu_style, reply_quote_animated_style,
-    reply_quote_style, resonance_card_style, sending_flight_bubble_style, status_dot_badge_style, status_dot_color,
-    subtle_pill_button_style, subtle_rule_style, today_separator_pill_style,
+    reply_quote_style, resonance_card_style, sending_flight_bubble_style, status_dot_badge_style,
+    status_dot_color, subtle_pill_button_style, subtle_rule_style, today_separator_pill_style,
     transparent_input_style, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER,
-    ACCENT_RESONANCE_CYAN, INDIGO_400, ISLAND_SURFACE, TEXT_MUTED, TEXT_PRIMARY, TEXT_ZINC_500,
-    ZINC_900,
+    ACCENT_RESONANCE_CYAN, AURA_INDIGO, INDIGO_400, ISLAND_SURFACE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_ZINC_500, TOP_NAV_SURFACE, ZINC_900,
 };
 use crate::time_fmt::{format_day_separator, format_message_time, message_calendar_date};
 
@@ -322,6 +327,24 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
         left: f32::from(metrics.island_pad_h),
     });
 
+    let msg_search_q = state.chat_msg_search_query.trim().to_lowercase();
+    let visible_msgs: Vec<&MensajeDetail> = if msg_search_q.is_empty() {
+        state.mensajes.iter().collect()
+    } else {
+        state
+            .mensajes
+            .iter()
+            .filter(|m| {
+                m.contenido.to_lowercase().contains(&msg_search_q)
+                    || m.autor_nombre.to_lowercase().contains(&msg_search_q)
+                    || m.parsed_attachment().is_some_and(|a| {
+                        a.file_name.to_lowercase().contains(&msg_search_q)
+                            || a.caption.to_lowercase().contains(&msg_search_q)
+                    })
+            })
+            .collect()
+    };
+
     if state.mensajes.is_empty() {
         messages_col = messages_col.push(
             row![
@@ -338,33 +361,64 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
             ]
             .padding([16, 0]),
         );
+    } else if visible_msgs.is_empty() {
+        messages_col = messages_col.push(
+            row![
+                Space::with_width(Length::Fill),
+                container(
+                    row![
+                        Icon::Search.view(13.0, TEXT_MUTED),
+                        Space::with_width(6),
+                        text(format!(
+                            "No se encontraron mensajes con \"{}\"",
+                            state.chat_msg_search_query.trim()
+                        ))
+                        .size(12)
+                        .color(TEXT_MUTED),
+                        Space::with_width(8),
+                        button(text("Limpiar").size(11).color(INDIGO_400))
+                            .padding([2, 8])
+                            .style(subtle_pill_button_style(false))
+                            .on_press(EchoUiMessage::CloseChatMsgSearch),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 14])
+                .clip(true)
+                .style(today_separator_pill_style),
+                Space::with_width(Length::Fill),
+            ]
+            .padding([16, 0]),
+        );
     } else {
         let mut last_date = None;
-        for msg in &state.mensajes {
+        for msg in visible_msgs {
             let msg_date = message_calendar_date(&msg.fecha_envio);
             if msg_date != last_date {
                 if let Some(date) = msg_date {
                     let label = format_day_separator(date, state.now);
-                    messages_col = messages_col.push(
-                        row![
-                            Space::with_width(Length::Fill),
-                            container(text(label).size(11).color(TEXT_MUTED))
-                                .padding([4, 16])
-                                .clip(true)
-                                .style(today_separator_pill_style),
-                            Space::with_width(Length::Fill),
-                        ]
-                        .padding([4, 0]),
-                    );
+                    let sep: Element<'_, EchoUiMessage> = row![
+                        Space::with_width(Length::Fill),
+                        container(text(label).size(11).color(TEXT_MUTED))
+                            .padding([4, 16])
+                            .clip(true)
+                            .style(today_separator_pill_style),
+                        Space::with_width(Length::Fill),
+                    ]
+                    .padding([4, 0])
+                    .into();
+                    messages_col = messages_col.push(sep);
                 }
                 last_date = msg_date;
             }
 
+            // Preserve natural spring overshoot (> 1.0) for the curved arrival mini-bounce!
             let flight_progress = active_flight
                 .filter(|f| f.message_id == msg.id)
-                .map(|f| f.spring.value().clamp(0.0, 1.0));
+                .map(|f| f.spring.value());
 
-            messages_col = messages_col.push(render_message_row(state, msg, metrics, flight_progress));
+            let row_el = render_message_row(state, msg, metrics, flight_progress);
+            messages_col = messages_col.push(row_el);
         }
     }
 
@@ -640,6 +694,108 @@ fn render_conversation_header(
         }
     }
 
+    let search_t = state.chat_msg_search_spring.value().clamp(0.0, 1.0);
+    let chat_search_widget: Element<'_, EchoUiMessage> = if search_t < 0.04 {
+        button(
+            container(Icon::Search.view(icon_sz, TEXT_PRIMARY))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(btn_sz))
+        .height(Length::Fixed(btn_sz))
+        .padding(0)
+        .style(icon_circle_button_style(false))
+        .on_press(EchoUiMessage::ToggleChatMsgSearch)
+        .into()
+    } else {
+        let expanded_w = if metrics.ultra_compact_header {
+            150.0_f32
+        } else {
+            (state.smooth_window_w.value() * 0.21).clamp(185.0, 255.0)
+        };
+        let cur_w = (btn_sz + (expanded_w - btn_sz) * search_t).max(btn_sz);
+        let pill_radius = btn_sz * 0.5;
+        let q_trim = state.chat_msg_search_query.trim();
+        let search_icon_col = if search_t > 0.35 {
+            INDIGO_400
+        } else {
+            TEXT_PRIMARY
+        };
+
+        let mut pill_row = row![
+            Icon::Search.view(15.0, search_icon_col),
+            Space::with_width(6),
+            text_input("Buscar en el chat...", &state.chat_msg_search_query)
+                .id(state.chat_msg_search_input_id.clone())
+                .on_input(EchoUiMessage::ChatMsgSearchChanged)
+                .padding([4, 0])
+                .size(12)
+                .width(Length::Fill)
+                .style(transparent_input_style),
+        ]
+        .align_y(Alignment::Center);
+
+        if !q_trim.is_empty() && search_t > 0.72 {
+            let ql = q_trim.to_lowercase();
+            let hits = state
+                .mensajes
+                .iter()
+                .filter(|m| {
+                    m.contenido.to_lowercase().contains(&ql)
+                        || m.autor_nombre.to_lowercase().contains(&ql)
+                        || m.parsed_attachment().is_some_and(|a| {
+                            a.file_name.to_lowercase().contains(&ql)
+                                || a.caption.to_lowercase().contains(&ql)
+                        })
+                })
+                .count();
+            pill_row = pill_row
+                .push(Space::with_width(4))
+                .push(
+                    text(format!("{hits}"))
+                        .size(10)
+                        .color(if hits > 0 { INDIGO_400 } else { TEXT_ZINC_500 })
+                        .wrapping(text::Wrapping::None),
+                );
+        }
+
+        if search_t > 0.35 {
+            pill_row = pill_row.push(
+                button(Icon::Close.view(12.0, TEXT_MUTED))
+                    .padding([2, 4])
+                    .style(ghost_text_button_style)
+                    .on_press(EchoUiMessage::CloseChatMsgSearch),
+            );
+        }
+
+        container(pill_row)
+            .padding([0, 10])
+            .width(Length::Fixed(cur_w))
+            .height(Length::Fixed(btn_sz))
+            .align_y(Alignment::Center)
+            .clip(true)
+            .style(move |_theme| {
+                let bg = composite_over(ISLAND_SURFACE, Color::WHITE, 0.055);
+                let border_col = composite_over(
+                    composite_over(ISLAND_SURFACE, Color::WHITE, 0.11),
+                    INDIGO_400,
+                    0.38 * search_t,
+                );
+                container::Style {
+                    background: Some(iced::Background::Color(bg)),
+                    border: iced::Border {
+                        color: border_col,
+                        width: 1.0,
+                        radius: pill_radius.into(),
+                    },
+                    ..container::Style::default()
+                }
+            })
+            .into()
+    };
+
     let call_3d_btn = button(
         container(Icon::Phone.view(icon_sz, TEXT_PRIMARY))
             .width(Length::Fill)
@@ -666,6 +822,7 @@ fn render_conversation_header(
     .style(icon_circle_button_style(false))
     .on_press(EchoUiMessage::StartOutgoingCall { with_video: true });
 
+    right_actions = right_actions.push(chat_search_widget);
     right_actions = right_actions.push(call_3d_btn);
     if !metrics.ultra_compact_header {
         right_actions = right_actions.push(video_av1_btn);
@@ -709,6 +866,62 @@ fn render_message_row<'a>(
     metrics: ResponsiveMetrics,
     flight_t: Option<f32>,
 ) -> Element<'a, EchoUiMessage> {
+    if let Some(rest) = msg.contenido.strip_prefix("CALL_LOG|") {
+        let mut parts = rest.split('|');
+        let secs = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1);
+        let peak_users = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2);
+        let dur_label = crate::state::format_call_duration_human(secs);
+        let time_label = format_message_time(&msg.fecha_envio);
+        let summary = if peak_users > 2 {
+            format!("Llamada finalizada · {dur_label} · {peak_users} participantes")
+        } else {
+            format!("Llamada finalizada · {dur_label}")
+        };
+        return row![
+            Space::with_width(Length::Fill),
+            container(
+                row![
+                    container(Icon::Phone.view(12.0, ACCENT_EMERALD_SYNC))
+                        .width(Length::Fixed(24.0))
+                        .height(Length::Fixed(24.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .clip(true)
+                        .style(|_| container::Style {
+                            background: Some(iced::Background::Color(composite_over(
+                                ISLAND_SURFACE,
+                                ACCENT_EMERALD_SYNC,
+                                0.16,
+                            ))),
+                            border: iced::Border {
+                                color: composite_over(ISLAND_SURFACE, ACCENT_EMERALD_SYNC, 0.38),
+                                width: 1.0,
+                                radius: 12.0.into(),
+                            },
+                            ..container::Style::default()
+                        }),
+                    Space::with_width(8),
+                    text(summary).size(12).color(TEXT_PRIMARY),
+                    Space::with_width(8),
+                    text(time_label).size(10).color(TEXT_ZINC_500),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 14])
+            .clip(true)
+            .style(today_separator_pill_style),
+            Space::with_width(Length::Fill),
+        ]
+        .padding([4, 0])
+        .into();
+    }
+
     let is_own = msg.id_autor == state.local_user.id;
 
     if is_own {
@@ -831,8 +1044,15 @@ fn render_incoming_peer_message<'a>(
         .highlighted_message
         .as_ref()
         .is_some_and(|(hid, t)| hid == &msg.id && t.elapsed().as_secs_f32() < 2.2);
+    let is_ctx_target = state.context_menu_highlighted_msg_id() == Some(msg.id.as_str());
+    let ctx_glow = if is_ctx_target {
+        state.context_menu_spring.value().clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     let bubble_container = container(bubble_col)
+        .id(container::Id::new(format!("msg_bubble_{}", msg.id)))
         .padding(if pure_img { [0, 0] } else { [11, 14] })
         .max_width(metrics.chat_bubble_max_width)
         .clip(true)
@@ -841,6 +1061,12 @@ fn render_incoming_peer_message<'a>(
             if is_highlighted {
                 st.border.color = ACCENT_RESONANCE_CYAN;
                 st.border.width = 2.0;
+            } else if ctx_glow > 0.02 {
+                st.border.color = Color {
+                    a: (0.90 * ctx_glow).clamp(0.0, 1.0),
+                    ..INDIGO_400
+                };
+                st.border.width = 1.8;
             }
             st
         });
@@ -939,15 +1165,24 @@ fn render_outgoing_own_message<'a>(
         .highlighted_message
         .as_ref()
         .is_some_and(|(hid, t)| hid == &msg.id && t.elapsed().as_secs_f32() < 2.2);
+    let is_ctx_target = state.context_menu_highlighted_msg_id() == Some(msg.id.as_str());
+    let ctx_glow = if is_ctx_target {
+        state.context_menu_spring.value().clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
-    let styled_bubble = if let Some(t) = flight_t {
+    let styled_bubble = if let Some(raw_u) = flight_t {
+        let t_clamped = raw_u.clamp(0.0, 1.0);
         container(bubble_col)
+            .id(container::Id::new(format!("msg_bubble_{}", msg.id)))
             .padding(if pure_img { [0, 0] } else { [11, 14] })
             .max_width(metrics.chat_bubble_max_width)
             .clip(true)
-            .style(sending_flight_bubble_style(t))
+            .style(sending_flight_bubble_style(t_clamped))
     } else {
         container(bubble_col)
+            .id(container::Id::new(format!("msg_bubble_{}", msg.id)))
             .padding(if pure_img { [0, 0] } else { [11, 14] })
             .max_width(metrics.chat_bubble_max_width)
             .clip(true)
@@ -956,6 +1191,12 @@ fn render_outgoing_own_message<'a>(
                 if is_highlighted {
                     st.border.color = ACCENT_RESONANCE_CYAN;
                     st.border.width = 2.0;
+                } else if ctx_glow > 0.02 {
+                    st.border.color = Color {
+                        a: (0.95 * ctx_glow).clamp(0.0, 1.0),
+                        ..ACCENT_RESONANCE_CYAN
+                    };
+                    st.border.width = 1.8;
                 }
                 st
             })
@@ -993,27 +1234,40 @@ fn render_outgoing_own_message<'a>(
     .spacing(3)
     .align_x(Alignment::End);
 
-    if let Some(t) = flight_t {
-        let inv = (1.0 - t).clamp(0.0, 1.0);
-        // Smooth in-place glide: starts slightly lower (toward composer) and slightly left,
-        // converging mathematically to (0.0px, 0.0px) at t = 1.0 — zero cut/jump at any resolution!
-        let lift_top = 44.0 * inv;
-        let glide_right = (metrics.chat_bubble_max_width * 0.12).clamp(24.0, 68.0) * inv;
-        column![
-            Space::with_height(Length::Fixed(lift_top)),
-            row![
-                Space::with_width(Length::Fill),
-                right_col,
-                Space::with_width(Length::Fixed(glide_right)),
-            ]
-            .width(Length::Fill),
-        ]
-        .width(Length::Fill)
-        .into()
-    } else {
+    let base_row: Element<'a, EchoUiMessage> =
         row![Space::with_width(Length::Fill), right_col]
             .width(Length::Fill)
-            .into()
+            .into();
+
+    if let Some(u) = flight_t {
+        // Expressive physical curved flight (quadratic Bézier arc from the composer input bar
+        // sweeping outward to the right and soaring into the outgoing bubble slot with a gentle
+        // arrival mini-bounce for text, images, attachments, and voice notes!).
+        let start_x = -(metrics.chat_bubble_max_width * 0.56).clamp(120.0, 290.0);
+        let start_y = 66.0_f32;
+        let ctrl_x = 34.0_f32;
+        let ctrl_y = 14.0_f32;
+
+        let (dx, dy, scale) = if u <= 1.0 {
+            let uc = u.max(0.0);
+            let inv = 1.0 - uc;
+            let bx = inv * inv * start_x + 2.0 * inv * uc * ctrl_x;
+            let by = inv * inv * start_y + 2.0 * inv * uc * ctrl_y;
+            // Subtle launch stretch -> arrival pop
+            let sc = 0.84 + 0.19 * uc - 0.03 * uc * uc;
+            (bx, by, sc)
+        } else {
+            // Spring overshoot phase (u > 1.0): tactile upward mini-bounce settling cleanly to (0, 0)
+            let over = (u - 1.0).min(0.18);
+            let bx = -over * 24.0;
+            let by = -over * 96.0;
+            let sc = 1.0 + over * 0.22;
+            (bx, by, sc)
+        };
+
+        physics_transform(base_row, Vector::new(dx, dy), scale)
+    } else {
+        base_row
     }
 }
 
@@ -1606,10 +1860,26 @@ fn render_inline_rich_message_body<'a>(contenido: &str) -> Element<'a, EchoUiMes
         .into()
 }
 
-fn render_emoji_picker_popover(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
+/// Renders the categorized Emoji Picker as a window-level shared-element [`MorphPopover`]
+/// emerging directly from the composer's smiley button (identical fluid hero-morph feel to the
+/// Call dock dropdowns, with zero layout push of the chat feed).
+#[must_use]
+pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
+    if state.active_pane != ActiveWorkspacePane::ChatFeed {
+        return None;
+    }
+    let raw_t = state.emoji_picker_spring.value();
+    if !state.emoji_picker_open && !state.emoji_picker_closing && raw_t <= 0.015 {
+        return None;
+    }
+    if raw_t <= 0.01 {
+        return None;
+    }
+
     let mut tabs = row![].spacing(4).align_y(Alignment::Center);
     for (idx, (cat_name, _)) in EMOJI_CATEGORIES.iter().enumerate() {
-        let is_active = state.emoji_category_idx == idx && state.emoji_search_query.trim().is_empty();
+        let is_active =
+            state.emoji_category_idx == idx && state.emoji_search_query.trim().is_empty();
         tabs = tabs.push(
             button(text(*cat_name).size(11))
                 .padding([4, 9])
@@ -1618,11 +1888,14 @@ fn render_emoji_picker_popover(state: &EchoUiState) -> Element<'_, EchoUiMessage
         );
     }
 
-    let search = text_input("Buscar emoji (ej. risa, fuego, gaming)...", &state.emoji_search_query)
-        .on_input(EchoUiMessage::EmojiSearchChanged)
-        .padding([6, 10])
-        .size(12)
-        .style(floating_input_style);
+    let search = text_input(
+        "Buscar emoji (ej. risa, fuego, gaming)...",
+        &state.emoji_search_query,
+    )
+    .on_input(EchoUiMessage::EmojiSearchChanged)
+    .padding([6, 10])
+    .size(12)
+    .style(floating_input_style);
 
     let q = state.emoji_search_query.trim().to_lowercase();
     let emojis_to_show: Vec<&'static str> = if q.is_empty() {
@@ -1648,15 +1921,11 @@ fn render_emoji_picker_popover(state: &EchoUiState) -> Element<'_, EchoUiMessage
         for &em in chunk {
             r = r.push(
                 button(
-                    container(
-                        text(em)
-                            .size(20)
-                            .shaping(text::Shaping::Advanced),
-                    )
-                    .width(Length::Fixed(34.0))
-                    .height(Length::Fixed(34.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
+                    container(text(em).size(20).shaping(text::Shaping::Advanced))
+                        .width(Length::Fixed(34.0))
+                        .height(Length::Fixed(34.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
                 )
                 .padding(0)
                 .style(list_item_button_style(false))
@@ -1666,15 +1935,44 @@ fn render_emoji_picker_popover(state: &EchoUiState) -> Element<'_, EchoUiMessage
         rows_col = rows_col.push(r);
     }
 
-    container(
+    let win_w = state.window_width.max(340.0);
+    let win_h = state.window_height.max(420.0);
+    let popover_w = 412.0_f32.min((win_w - 28.0).max(260.0));
+    let max_popover_h = (win_h - 150.0).clamp(240.0, 360.0);
+
+    let origin_rect = if let Some(orig) = state.emoji_picker_origin {
+        Rectangle {
+            x: orig.x,
+            y: orig.y,
+            width: orig.width.max(32.0),
+            height: orig.height.max(32.0),
+        }
+    } else {
+        Rectangle {
+            x: 380.0_f32.min((win_w - 60.0).max(20.0)),
+            y: (win_h - 62.0).max(120.0),
+            width: 36.0,
+            height: 36.0,
+        }
+    };
+
+    let replica_btn = container(Icon::Smile.view(17.0, ACCENT_HARMONIC_AMBER))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+
+    let popover_content = container(
         column![
             row![
-                text("Emojis (Win + . o Ctrl+V también funcionan)").size(11).color(TEXT_MUTED),
+                text("Emojis (Win + . o Ctrl+V también funcionan)")
+                    .size(11)
+                    .color(TEXT_MUTED),
                 Space::with_width(Length::Fill),
                 button(Icon::Close.view(12.0, TEXT_MUTED))
                     .padding([2, 6])
                     .style(ghost_text_button_style)
-                    .on_press(EchoUiMessage::ToggleEmojiPicker),
+                    .on_press(EchoUiMessage::CloseEmojiPicker),
             ]
             .align_y(Alignment::Center),
             search,
@@ -1686,10 +1984,31 @@ fn render_emoji_picker_popover(state: &EchoUiState) -> Element<'_, EchoUiMessage
         .spacing(8),
     )
     .padding(12)
-    .max_width(412.0)
-    .clip(true)
-    .style(popover_menu_style)
-    .into()
+    .width(Length::Fixed(popover_w))
+    .height(Length::Shrink);
+
+    let bg = composite_over(TOP_NAV_SURFACE, AURA_INDIGO, 0.04);
+    let border = composite_over(bg, Color::WHITE, 0.14);
+
+    Some(
+        MorphPopover::new(
+            replica_btn,
+            popover_content,
+            origin_rect,
+            popover_w,
+            max_popover_h,
+            10.0,
+            raw_t,
+            Color { a: 0.98, ..bg },
+            border,
+            18.0,
+            16.0,
+            0.68,
+            MorphPopoverAlign::LeftAbove,
+            EchoUiMessage::CloseEmojiPicker,
+        )
+        .into(),
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1727,11 +2046,6 @@ fn render_footer_composer(
     }
 
     let mut footer_col = column![].spacing(8);
-
-    // 0. Built-in Categorized Emoji Picker Popover
-    if state.emoji_picker_open {
-        footer_col = footer_col.push(render_emoji_picker_popover(state));
-    }
 
     // 1. Floating @usuario Autocomplete Popup when typing `@...`
     let mention_matches = state.matching_mention_users();
@@ -1857,7 +2171,7 @@ fn render_footer_composer(
         );
     }
 
-    // 3. Active Reply Quote Bar with smooth in-out slide animation from behind the composer input!
+    // 3. Active Reply Quote Bar with vertically centered text, click-to-jump, and smooth slide-in!
     let reply_t = state.reply_banner_spring.value().clamp(0.0, 1.0);
     if reply_t > 0.01 {
         let fallback_pair: Option<(String, String)> = state.reply_target_id.as_ref().map(|rid| {
@@ -1874,7 +2188,7 @@ fn render_footer_composer(
 
         if let Some((target_author, target_snippet)) = display_pair {
             let anim_h = (36.0 * reply_t).max(1.0);
-            let slide_top = (1.0 - reply_t) * 18.0;
+            let slide_y = (1.0 - reply_t) * 14.0;
             let text_col = Color {
                 a: reply_t,
                 ..TEXT_MUTED
@@ -1884,7 +2198,7 @@ fn render_footer_composer(
                 ..INDIGO_400
             };
 
-            let inner_row = container(
+            let jump_body_row = container(
                 row![
                     Icon::Reply.view(13.0, icon_col),
                     Space::with_width(8),
@@ -1894,25 +2208,47 @@ fn render_footer_composer(
                         .shaping(text::Shaping::Advanced)
                         .wrapping(text::Wrapping::None),
                     Space::with_width(Length::Fill),
-                    button(Icon::Close.view(12.0, text_col))
-                        .padding([2, 6])
-                        .style(ghost_text_button_style)
-                        .on_press(EchoUiMessage::SetReplyTarget(None)),
                 ]
                 .align_y(Alignment::Center),
             )
-            .padding(Padding {
-                top: 6.0 + slide_top,
-                right: 14.0,
-                bottom: 6.0,
-                left: 14.0,
-            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center);
+
+            let clickable_body: Element<'_, EchoUiMessage> =
+                if let Some(ref rid) = state.reply_target_id {
+                    mouse_area(jump_body_row)
+                        .interaction(mouse::Interaction::Pointer)
+                        .on_press(EchoUiMessage::JumpToMessage(rid.clone()))
+                        .into()
+                } else {
+                    jump_body_row.into()
+                };
+
+            let inner_row = container(
+                row![
+                    clickable_body,
+                    Space::with_width(6),
+                    button(Icon::Close.view(12.0, text_col))
+                        .padding([4, 6])
+                        .style(ghost_text_button_style)
+                        .on_press(EchoUiMessage::SetReplyTarget(None)),
+                ]
+                .align_y(Alignment::Center)
+                .height(Length::Fill),
+            )
+            .padding([0, 12])
             .width(Length::Fill)
             .height(Length::Fixed(anim_h))
+            .align_y(Alignment::Center)
             .clip(true)
             .style(reply_quote_animated_style(reply_t));
 
-            footer_col = footer_col.push(inner_row);
+            footer_col = footer_col.push(physics_transform(
+                inner_row,
+                Vector::new(0.0, slide_y),
+                1.0,
+            ));
         }
     }
 
@@ -2004,6 +2340,9 @@ fn render_footer_composer(
         })
         .into()
     } else {
+        let compact_btn_sz = if metrics.ultra_compact_header { 32.0 } else { 36.0 };
+        let send_btn_sz = if metrics.ultra_compact_header { 36.0 } else { 40.0 };
+
         let clip_btn = button(
             container(Icon::Paperclip.view(17.0, TEXT_MUTED))
                 .width(Length::Fill)
@@ -2011,34 +2350,37 @@ fn render_footer_composer(
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )
-        .width(Length::Fixed(36.0))
-        .height(Length::Fixed(36.0))
+        .width(Length::Fixed(compact_btn_sz))
+        .height(Length::Fixed(compact_btn_sz))
         .padding(0)
         .style(icon_circle_button_style(!state.staged_attachments.is_empty()))
         .on_press(EchoUiMessage::OpenNativeFilePicker);
 
-        let emoji_btn = button(
-            container(Icon::Smile.view(
-                17.0,
-                if state.emoji_picker_open {
-                    ACCENT_HARMONIC_AMBER
-                } else {
-                    TEXT_MUTED
-                },
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
+        let emoji_btn = container(
+            button(
+                container(Icon::Smile.view(
+                    17.0,
+                    if state.emoji_picker_open {
+                        ACCENT_HARMONIC_AMBER
+                    } else {
+                        TEXT_MUTED
+                    },
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(compact_btn_sz))
+            .height(Length::Fixed(compact_btn_sz))
+            .padding(0)
+            .style(icon_circle_button_style(state.emoji_picker_open))
+            .on_press(EchoUiMessage::ToggleEmojiPicker),
         )
-        .width(Length::Fixed(36.0))
-        .height(Length::Fixed(36.0))
-        .padding(0)
-        .style(icon_circle_button_style(state.emoji_picker_open))
-        .on_press(EchoUiMessage::ToggleEmojiPicker);
+        .id(state.emoji_btn_id.clone());
 
         let placeholder = if metrics.ultra_compact_header {
-            "Escribe un mensaje..."
+            "Mensaje..."
         } else {
             "Escribe un mensaje, usa emojis o pega imágenes con Ctrl+V..."
         };
@@ -2048,7 +2390,7 @@ fn render_footer_composer(
             .on_input(EchoUiMessage::ComposerInputChanged)
             .on_paste(EchoUiMessage::ComposerPasted)
             .on_submit(EchoUiMessage::SubmitMessage)
-            .padding([8, 8])
+            .padding(if metrics.ultra_compact_header { [6, 6] } else { [8, 8] })
             .size(14)
             .width(Length::Fill)
             .style(transparent_input_style);
@@ -2068,8 +2410,8 @@ fn render_footer_composer(
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )
-        .width(Length::Fixed(40.0))
-        .height(Length::Fixed(40.0))
+        .width(Length::Fixed(send_btn_sz))
+        .height(Length::Fixed(send_btn_sz))
         .padding(0)
         .style(indigo_circle_button_style)
         .on_press(if ready_to_send {

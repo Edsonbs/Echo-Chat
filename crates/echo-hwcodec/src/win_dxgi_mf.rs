@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -35,6 +35,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main, eAVEncH265VProfile_Main_420_8,
@@ -1221,6 +1223,17 @@ fn set_codec_u32(api: &ICodecAPI, guid: &GUID, val: u32) -> Result<(), String> {
     unsafe { api.SetValue(guid, &v) }.map_err(|e| format!("ICodecAPI u32 falló: {e}"))
 }
 
+const CURSOR_MAX_DIM: u32 = 128;
+
+#[derive(Default)]
+struct DxgiCursorState {
+    visible: bool,
+    x: i32,
+    y: i32,
+    shape_info: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    shape_bytes: Vec<u8>,
+}
+
 /// Complete Windows DXGI Desktop Duplication + GPU VideoProcessor + Hardware MFT Encoder pipeline.
 pub struct WinHwScreenPipeline {
     device: ID3D11Device,
@@ -1233,6 +1246,10 @@ pub struct WinHwScreenPipeline {
     target_h: u32,
     fps: u32,
     desktop_copy: ID3D11Texture2D,
+    desktop_with_cursor: ID3D11Texture2D,
+    cursor_staging: ID3D11Texture2D,
+    cursor_blend_buf: Vec<u8>,
+    cursor: DxgiCursorState,
     has_desktop_frame: bool,
     nv12_converter: GpuVideoConverter,
     nv12_in_view: ID3D11VideoProcessorInputView,
@@ -1281,10 +1298,28 @@ impl WinHwScreenPipeline {
             D3D11_BIND_RENDER_TARGET.0 as u32,
             0,
         )?;
+        let desktop_with_cursor = create_texture_2d(
+            &device,
+            native_w,
+            native_h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            0,
+        )?;
+        let cursor_staging = create_texture_2d(
+            &device,
+            CURSOR_MAX_DIM,
+            CURSOR_MAX_DIM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )?;
 
         let nv12_converter =
             GpuVideoConverter::new(&device, &ctx, native_w, native_h, enc_w, enc_h, fps)?;
-        let nv12_in_view = nv12_converter.create_input_view(&desktop_copy)?;
+        let nv12_in_view = nv12_converter.create_input_view(&desktop_with_cursor)?;
 
         let mut nv12_ring = Vec::with_capacity(NV12_RING_SIZE);
         for _ in 0..NV12_RING_SIZE {
@@ -1333,6 +1368,10 @@ impl WinHwScreenPipeline {
             target_h: enc_h,
             fps,
             desktop_copy,
+            desktop_with_cursor,
+            cursor_staging,
+            cursor_blend_buf: Vec::with_capacity((CURSOR_MAX_DIM * CURSOR_MAX_DIM * 4) as usize),
+            cursor: DxgiCursorState::default(),
             has_desktop_frame: false,
             nv12_converter,
             nv12_in_view,
@@ -1377,6 +1416,214 @@ impl WinHwScreenPipeline {
         }
     }
 
+    fn composite_cursor_onto_desktop(&mut self) {
+        // Always start from the clean desktop copy in VRAM (pure GPU copy, < 0.05 ms).
+        unsafe { self.ctx.CopyResource(&self.desktop_with_cursor, &self.desktop_copy) };
+
+        if !self.cursor.visible || self.cursor.shape_bytes.is_empty() {
+            return;
+        }
+
+        let shape_type = self.cursor.shape_info.Type;
+        let shape_w = self.cursor.shape_info.Width;
+        let shape_h = if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+            self.cursor.shape_info.Height / 2
+        } else {
+            self.cursor.shape_info.Height
+        };
+        if shape_w == 0 || shape_h == 0 {
+            return;
+        }
+
+        let src_x0 = u32::try_from((-self.cursor.x).max(0)).unwrap_or(0);
+        let src_y0 = u32::try_from((-self.cursor.y).max(0)).unwrap_or(0);
+        let dst_x0 = u32::try_from(self.cursor.x.max(0)).unwrap_or(0);
+        let dst_y0 = u32::try_from(self.cursor.y.max(0)).unwrap_or(0);
+
+        if dst_x0 >= self.native_w || dst_y0 >= self.native_h {
+            return;
+        }
+
+        let draw_w = shape_w
+            .saturating_sub(src_x0)
+            .min(self.native_w.saturating_sub(dst_x0))
+            .min(CURSOR_MAX_DIM);
+        let draw_h = shape_h
+            .saturating_sub(src_y0)
+            .min(self.native_h.saturating_sub(dst_y0))
+            .min(CURSOR_MAX_DIM);
+        if draw_w == 0 || draw_h == 0 {
+            return;
+        }
+
+        let region_box = D3D11_BOX {
+            left: dst_x0,
+            top: dst_y0,
+            front: 0,
+            right: dst_x0 + draw_w,
+            bottom: dst_y0 + draw_h,
+            back: 1,
+        };
+
+        // Read back ONLY the tiny cursor bounding box (e.g. 32x32 px = 4 KB) from VRAM.
+        unsafe {
+            self.ctx.CopySubresourceRegion(
+                &self.cursor_staging,
+                0,
+                0,
+                0,
+                0,
+                &self.desktop_copy,
+                0,
+                Some(&region_box),
+            );
+        }
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if unsafe { self.ctx.Map(&self.cursor_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .is_err()
+        {
+            return;
+        }
+
+        let dw = draw_w as usize;
+        let dh = draw_h as usize;
+        let row_bytes = dw * 4;
+        self.cursor_blend_buf.resize(row_bytes * dh, 0);
+
+        if !mapped.pData.is_null() {
+            let src_pitch = mapped.RowPitch as usize;
+            let base = mapped.pData.cast::<u8>();
+            for y in 0..dh {
+                let srow = unsafe { std::slice::from_raw_parts(base.add(y * src_pitch), row_bytes) };
+                self.cursor_blend_buf[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(srow);
+            }
+        }
+        unsafe { self.ctx.Unmap(&self.cursor_staging, 0) };
+
+        let pitch = self.cursor.shape_info.Pitch as usize;
+        let bytes = &self.cursor.shape_bytes;
+        let sx0 = src_x0 as usize;
+        let sy0 = src_y0 as usize;
+
+        if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+            for y in 0..dh {
+                let sy = sy0 + y;
+                let src_row_off = sy.saturating_mul(pitch);
+                let dst_row_off = y * row_bytes;
+                for x in 0..dw {
+                    let sx = sx0 + x;
+                    let si = src_row_off + sx * 4;
+                    if si + 4 > bytes.len() {
+                        continue;
+                    }
+                    let sb = bytes[si];
+                    let sg = bytes[si + 1];
+                    let sr = bytes[si + 2];
+                    let sa = bytes[si + 3];
+                    if sa == 0 && sb == 0 && sg == 0 && sr == 0 {
+                        continue;
+                    }
+                    let di = dst_row_off + x * 4;
+                    if sa == 255 {
+                        self.cursor_blend_buf[di] = sb;
+                        self.cursor_blend_buf[di + 1] = sg;
+                        self.cursor_blend_buf[di + 2] = sr;
+                        self.cursor_blend_buf[di + 3] = 255;
+                    } else {
+                        let inv_a = u16::from(255 - sa);
+                        let db = u16::from(self.cursor_blend_buf[di]);
+                        let dg = u16::from(self.cursor_blend_buf[di + 1]);
+                        let dr = u16::from(self.cursor_blend_buf[di + 2]);
+                        // Support both premultiplied DWM cursors and straight-alpha cursors cleanly.
+                        let is_premul = sb <= sa && sg <= sa && sr <= sa;
+                        if is_premul {
+                            self.cursor_blend_buf[di] = sb.saturating_add(((db * inv_a) / 255) as u8);
+                            self.cursor_blend_buf[di + 1] = sg.saturating_add(((dg * inv_a) / 255) as u8);
+                            self.cursor_blend_buf[di + 2] = sr.saturating_add(((dr * inv_a) / 255) as u8);
+                        } else {
+                            let a16 = u16::from(sa);
+                            self.cursor_blend_buf[di] =
+                                ((u16::from(sb) * a16 + db * inv_a) / 255) as u8;
+                            self.cursor_blend_buf[di + 1] =
+                                ((u16::from(sg) * a16 + dg * inv_a) / 255) as u8;
+                            self.cursor_blend_buf[di + 2] =
+                                ((u16::from(sr) * a16 + dr * inv_a) / 255) as u8;
+                        }
+                        self.cursor_blend_buf[di + 3] = 255;
+                    }
+                }
+            }
+        } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+            for y in 0..dh {
+                let sy = sy0 + y;
+                let src_row_off = sy.saturating_mul(pitch);
+                let dst_row_off = y * row_bytes;
+                for x in 0..dw {
+                    let sx = sx0 + x;
+                    let si = src_row_off + sx * 4;
+                    if si + 4 > bytes.len() {
+                        continue;
+                    }
+                    let sb = bytes[si];
+                    let sg = bytes[si + 1];
+                    let sr = bytes[si + 2];
+                    let mask = bytes[si + 3];
+                    let di = dst_row_off + x * 4;
+                    if mask != 0 {
+                        self.cursor_blend_buf[di] ^= sb;
+                        self.cursor_blend_buf[di + 1] ^= sg;
+                        self.cursor_blend_buf[di + 2] ^= sr;
+                    } else {
+                        self.cursor_blend_buf[di] = sb;
+                        self.cursor_blend_buf[di + 1] = sg;
+                        self.cursor_blend_buf[di + 2] = sr;
+                    }
+                    self.cursor_blend_buf[di + 3] = 255;
+                }
+            }
+        } else if shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+            let xor_plane_off = (shape_h as usize).saturating_mul(pitch);
+            for y in 0..dh {
+                let sy = sy0 + y;
+                let and_row_off = sy.saturating_mul(pitch);
+                let xor_row_off = xor_plane_off + and_row_off;
+                let dst_row_off = y * row_bytes;
+                for x in 0..dw {
+                    let sx = sx0 + x;
+                    let byte_idx = sx >> 3;
+                    let bit_mask = 0x80_u8 >> (sx & 7);
+                    let ai = and_row_off + byte_idx;
+                    let xi = xor_row_off + byte_idx;
+                    if xi >= bytes.len() || ai >= bytes.len() {
+                        continue;
+                    }
+                    let and_mask = if (bytes[ai] & bit_mask) != 0 { 0xFF } else { 0x00 };
+                    let xor_mask = if (bytes[xi] & bit_mask) != 0 { 0xFF } else { 0x00 };
+                    let di = dst_row_off + x * 4;
+                    self.cursor_blend_buf[di] = (self.cursor_blend_buf[di] & and_mask) ^ xor_mask;
+                    self.cursor_blend_buf[di + 1] =
+                        (self.cursor_blend_buf[di + 1] & and_mask) ^ xor_mask;
+                    self.cursor_blend_buf[di + 2] =
+                        (self.cursor_blend_buf[di + 2] & and_mask) ^ xor_mask;
+                    self.cursor_blend_buf[di + 3] = 255;
+                }
+            }
+        }
+
+        // Upload the composited cursor patch directly into the VRAM desktop_with_cursor texture.
+        unsafe {
+            self.ctx.UpdateSubresource(
+                &self.desktop_with_cursor,
+                0,
+                Some(&region_box),
+                self.cursor_blend_buf.as_ptr().cast::<c_void>(),
+                draw_w * 4,
+                0,
+            );
+        }
+    }
+
     pub fn capture_and_encode_step(
         &mut self,
         acquire_timeout_ms: u32,
@@ -1389,7 +1636,7 @@ impl WinHwScreenPipeline {
             return Ok(out);
         }
 
-        // 1. Acquire DXGI Desktop Duplication frame with ULTRA-SHORT VRAM copy + immediate ReleaseFrame!
+        // 1. Acquire DXGI Desktop Duplication frame with ULTRA-SHORT VRAM copy + cursor metadata + immediate ReleaseFrame!
         // Holding DXGI duplication longer than ~0.2ms causes DWM / cursor / game swapchain stalls.
         if let Some(ref dup) = self.duplication {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -1397,10 +1644,37 @@ impl WinHwScreenPipeline {
             match unsafe { dup.AcquireNextFrame(acquire_timeout_ms, &mut frame_info, &mut res_opt) }
             {
                 Ok(()) => {
-                    if let Some(res) = res_opt {
-                        if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
-                            unsafe { self.ctx.CopyResource(&self.desktop_copy, &tex) };
-                            self.has_desktop_frame = true;
+                    if frame_info.LastPresentTime != 0 || !self.has_desktop_frame {
+                        if let Some(res) = res_opt {
+                            if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
+                                unsafe { self.ctx.CopyResource(&self.desktop_copy, &tex) };
+                                self.has_desktop_frame = true;
+                                out.desktop_updated = true;
+                            }
+                        }
+                    }
+                    if frame_info.LastMouseUpdateTime != 0 {
+                        self.cursor.visible = frame_info.PointerPosition.Visible.as_bool();
+                        self.cursor.x = frame_info.PointerPosition.Position.x;
+                        self.cursor.y = frame_info.PointerPosition.Position.y;
+                        out.desktop_updated = true;
+                    }
+                    if frame_info.PointerShapeBufferSize > 0 {
+                        let req_cap = frame_info.PointerShapeBufferSize as usize;
+                        self.cursor.shape_bytes.resize(req_cap, 0);
+                        let mut required = 0_u32;
+                        let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                        let res = unsafe {
+                            dup.GetFramePointerShape(
+                                frame_info.PointerShapeBufferSize,
+                                self.cursor.shape_bytes.as_mut_ptr().cast::<c_void>(),
+                                &mut required,
+                                &mut info,
+                            )
+                        };
+                        if res.is_ok() {
+                            self.cursor.shape_bytes.truncate(required as usize);
+                            self.cursor.shape_info = info;
                             out.desktop_updated = true;
                         }
                     }
@@ -1425,6 +1699,11 @@ impl WinHwScreenPipeline {
             return Ok(out);
         }
 
+        let want_preview = !matches!(preview_req, PreviewRequest::Off);
+        if encode_now || want_preview {
+            self.composite_cursor_onto_desktop();
+        }
+
         // 2. Hardware GPU BGRA -> NV12 scaling + Hardware ASIC Encode (0% CPU pixel work!)
         if encode_now {
             let slot = self.ring_cursor % self.nv12_ring.len();
@@ -1438,7 +1717,7 @@ impl WinHwScreenPipeline {
             out.encoded_packets = self.encoder.encode_nv12_texture(&self.ctx, nv12_tex)?;
         }
 
-        // 3. Optional GPU-downscaled preview ONLY when Echo's UI is actively visible!
+        // 3. Optional GPU-downscaled preview ONLY when Echo's UI is actively visible or taking a remote thumbnail!
         // When user is gaming (PreviewRequest::Off), ZERO VRAM->RAM preview readback occurs!
         match preview_req {
             PreviewRequest::Off => {}
@@ -1456,7 +1735,7 @@ impl WinHwScreenPipeline {
                     if let Ok(scaler) = PreviewScaler::new(
                         &self.device,
                         &self.ctx,
-                        &self.desktop_copy,
+                        &self.desktop_with_cursor,
                         self.native_w,
                         self.native_h,
                         desired_w,

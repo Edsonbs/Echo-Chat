@@ -247,6 +247,26 @@ pub fn run_schema_migrations(conn: &Connection) {
         "CREATE INDEX IF NOT EXISTS idx_codigos_expira ON CODIGOS_VERIFICACION(expira_en)",
         [],
     );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_participantes_usuario ON PARTICIPANTES(id_usuario)",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_amigos_u2 ON AMIGOS(id_usuario_2)",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_solicitudes_solicitado ON SOLICITUDES(id_solicitado)",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_permisos_conv_user ON PERMISOS_GRUPO(id_conversacion, id_usuario)",
+        [],
+    );
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sesiones_expira ON SESIONES(expira_en)",
+        [],
+    );
 }
 
 /// Inserts ONLY static lookup reference tables (`ESTADOS`, `ROLES`, `TIPO_MENSAJE`, `PROVEEDORES_CALENDARIO`).
@@ -275,6 +295,7 @@ INSERT OR IGNORE INTO TIPO_MENSAJE (id, nombre, descripcion) VALUES
     ('documento',      'Documento',          'Archivo o documento adjunto'),
     ('tipo_enlace',    'Enlace Enriquecido', 'Enlace compartido'),
     ('tipo_sistema',   'Sistema',            'Evento del sistema'),
+    ('tipo_llamada',   'Llamada',            'Registro automático de duración de llamada'),
     ('tipo_eliminado', 'Eliminado',          'Mensaje eliminado por el autor');
 
 INSERT OR IGNORE INTO PROVEEDORES_CALENDARIO (id, nombre, descripcion) VALUES

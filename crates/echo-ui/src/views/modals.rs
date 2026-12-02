@@ -8,9 +8,10 @@
 use chrono::{Datelike, NaiveDate};
 use echo_storage::models::{RolGrupoNivel, UsuarioRecord};
 use iced::widget::{
-    button, column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable,
-    slider, stack, text, text_input, Space,
+    column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable, slider,
+    stack, text, text_input, Space,
 };
+use crate::tactile_button::button;
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
 use crate::icons::Icon;
@@ -22,8 +23,8 @@ use crate::theme::{
     active_resonance_badge_style, avatar_circle_style, composite_over, danger_pill_button_style,
     dark_scrollable_style, emerald_pill_button_style, floating_input_style,
     ghost_text_button_style, icon_circle_button_style, list_item_button_style,
-    modal_backdrop_style, modal_card_morph_style, modal_card_morph_style_ex, modal_card_style,
-    modal_dim_30pct_style, popover_menu_style, primary_pill_button_style, resonance_card_style,
+    modal_card_morph_style, modal_card_morph_style_ex, modal_card_style,
+    modal_dim_30pct_style, primary_pill_button_style, resonance_card_style,
     status_dot_badge_style, status_dot_color, subtle_pill_button_style, subtle_rule_style,
     ACCENT_CRIMSON, ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_ZINC_500, UNREAD_PURPLE_BRIGHT, ZINC_900,
@@ -532,35 +533,134 @@ fn render_morph_origin_pill(
 /// Renders the floating right-click (`on_right_press`) context menu overlay if active.
 #[must_use]
 pub fn render_context_menu_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
-    let target = state.active_context_menu.as_ref()?;
-    let menu_card: Element<'_, EchoUiMessage> = match target {
-        ContextMenuTarget::Conversation(conv_id) => render_conversation_context_menu(state, conv_id),
-        ContextMenuTarget::Message(msg_id) => render_message_context_menu(state, msg_id),
-        ContextMenuTarget::User { user_id, handle } => {
-            render_user_context_menu(state, user_id, handle)
+    let target = state
+        .context_menu_visual
+        .as_ref()
+        .or(state.active_context_menu.as_ref())?;
+    let raw_t = state.context_menu_spring.value();
+    if raw_t <= 0.01 && state.context_menu_closing {
+        return None;
+    }
+
+    let metrics = state.responsive();
+    let win_w = state.window_width.max(360.0);
+    let win_h = state.window_height.max(320.0);
+
+    let (menu_inner, target_w, align, replica_label, replica_icon, replica_col) = match target {
+        ContextMenuTarget::Conversation(conv_id) => {
+            let title = state
+                .conversaciones
+                .iter()
+                .find(|c| c.id == *conv_id)
+                .map_or("Conversación", |c| c.titulo.as_str());
+            (
+                render_conversation_context_menu(state, conv_id),
+                metrics.modal_width(326.0),
+                crate::physics_widgets::MorphPopoverAlign::RightOfOrigin,
+                title.to_owned(),
+                Icon::Chat,
+                INDIGO_400,
+            )
         }
+        ContextMenuTarget::Message(msg_id) => {
+            let author = state
+                .mensajes
+                .iter()
+                .find(|m| m.id == *msg_id)
+                .map_or("Mensaje", |m| m.autor_nombre.as_str());
+            (
+                render_message_context_menu(state, msg_id),
+                metrics.modal_width(296.0),
+                crate::physics_widgets::MorphPopoverAlign::BesideOrigin,
+                format!("Mensaje de {author}"),
+                Icon::Reply,
+                ACCENT_RESONANCE_CYAN,
+            )
+        }
+        ContextMenuTarget::User { user_id, handle } => (
+            render_user_context_menu(state, user_id, handle),
+            metrics.modal_width(300.0),
+            crate::physics_widgets::MorphPopoverAlign::BesideOrigin,
+            format!("@{handle}"),
+            Icon::User,
+            ACCENT_RESONANCE_CYAN,
+        ),
         ContextMenuTarget::Image {
             file_path,
             file_name,
-        } => render_image_context_menu(state, file_path, file_name),
-        ContextMenuTarget::CallParticipant { user_id, handle } => {
-            render_call_participant_context_menu(state, user_id, handle)
+        } => (
+            render_image_context_menu(state, file_path, file_name),
+            metrics.modal_width(280.0),
+            crate::physics_widgets::MorphPopoverAlign::BesideOrigin,
+            file_name.clone(),
+            Icon::Image,
+            INDIGO_400,
+        ),
+        ContextMenuTarget::CallParticipant { user_id, handle } => (
+            render_call_participant_context_menu(state, user_id, handle),
+            metrics.modal_width(340.0),
+            crate::physics_widgets::MorphPopoverAlign::BesideOrigin,
+            format!("@{handle}"),
+            Icon::Users,
+            ACCENT_EMERALD_SYNC,
+        ),
+    };
+
+    let origin_rect = if let Some(orig) = state.context_menu_origin {
+        iced::Rectangle {
+            x: orig.x,
+            y: orig.y,
+            width: orig.width.max(12.0),
+            height: orig.height.max(12.0),
+        }
+    } else {
+        iced::Rectangle {
+            x: win_w * 0.5 - 20.0,
+            y: win_h * 0.5 - 16.0,
+            width: 40.0,
+            height: 32.0,
         }
     };
 
-    // Click barrier keeps interactive sliders/chips inside the context menu from closing the overlay
-    let shielded_card = mouse_area(menu_card).on_press(EchoUiMessage::ModalSurfaceClicked);
+    let replica_pill = container(
+        row![
+            replica_icon.view(13.0, replica_col),
+            Space::with_width(6),
+            text(replica_label)
+                .size(11)
+                .color(TEXT_PRIMARY)
+                .wrapping(text::Wrapping::None),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_y(Alignment::Center);
+
+    let bg = composite_over(crate::theme::TOP_NAV_SURFACE, crate::theme::AURA_INDIGO, 0.04);
+    let border = composite_over(bg, Color::WHITE, 0.14);
+    let max_h = (win_h - 36.0).clamp(200.0, 560.0);
 
     Some(
-        mouse_area(
-            container(shielded_card)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(modal_backdrop_style),
+        crate::physics_widgets::MorphPopover::new(
+            replica_pill,
+            scrollable(menu_inner)
+                .height(Length::Shrink)
+                .style(dark_scrollable_style),
+            origin_rect,
+            target_w,
+            max_h,
+            10.0,
+            raw_t,
+            Color { a: 0.98, ..bg },
+            border,
+            12.0,
+            16.0,
+            0.68,
+            align,
+            EchoUiMessage::CloseContextMenu,
         )
-        .on_press(EchoUiMessage::CloseContextMenu)
         .into(),
     )
 }
@@ -575,7 +675,6 @@ fn render_conversation_context_menu<'a>(
     let is_group = conv_opt.is_some_and(echo_storage::models::ConversacionSummary::es_grupo);
     let has_unread = conv_opt.is_some_and(|c| c.mensajes_no_leidos > 0);
     let my_role = state.my_role_in_conversacion(conv_id);
-    let metrics = state.responsive();
 
     let mut col = column![
         row![
@@ -738,9 +837,7 @@ fn render_conversation_context_menu<'a>(
 
     container(col)
         .padding(14)
-        .width(Length::Fixed(metrics.modal_width(330.0)))
-        .clip(true)
-        .style(popover_menu_style)
+        .width(Length::Fill)
         .into()
 }
 
@@ -749,7 +846,7 @@ fn render_message_context_menu<'a>(
     msg_id: &str,
 ) -> Element<'a, EchoUiMessage> {
     let Some(msg) = state.mensajes.iter().find(|m| m.id == msg_id) else {
-        return container(text("Mensaje no disponible").size(12)).into();
+        return container(text("Mensaje no disponible").size(12)).padding(14).into();
     };
     if msg.is_deleted_tombstone() {
         return container(
@@ -767,9 +864,7 @@ fn render_message_context_menu<'a>(
             .spacing(6),
         )
         .padding(14)
-        .width(Length::Fixed(state.responsive().modal_width(260.0)))
-        .clip(true)
-        .style(popover_menu_style)
+        .width(Length::Fill)
         .into();
     }
     let can_delete = state.can_delete_message_now(msg);
@@ -828,9 +923,7 @@ fn render_message_context_menu<'a>(
 
     container(col)
         .padding(14)
-        .width(Length::Fixed(state.responsive().modal_width(300.0)))
-        .clip(true)
-        .style(popover_menu_style)
+        .width(Length::Fill)
         .into()
 }
 
@@ -948,9 +1041,7 @@ fn render_user_context_menu<'a>(
 
     container(col)
         .padding(14)
-        .width(Length::Fixed(state.responsive().modal_width(310.0)))
-        .clip(true)
-        .style(popover_menu_style)
+        .width(Length::Fill)
         .into()
 }
 
@@ -1171,14 +1262,12 @@ fn render_call_participant_context_menu<'a>(
 
     container(col)
         .padding(14)
-        .width(Length::Fixed(state.responsive().modal_width(340.0)))
-        .clip(true)
-        .style(popover_menu_style)
+        .width(Length::Fill)
         .into()
 }
 
 fn render_image_context_menu<'a>(
-    state: &'a EchoUiState,
+    _state: &'a EchoUiState,
     file_path: &str,
     file_name: &str,
 ) -> Element<'a, EchoUiMessage> {
@@ -1230,9 +1319,7 @@ fn render_image_context_menu<'a>(
 
     container(col)
         .padding(14)
-        .width(Length::Fixed(state.responsive().modal_width(280.0)))
-        .clip(true)
-        .style(popover_menu_style)
+        .width(Length::Fill)
         .into()
 }
 
@@ -2448,16 +2535,12 @@ fn render_shared_availability_calendar<'a>(
                 let d = current_day;
                 current_day += 1;
                 let is_sel = d == state.modal_cal_day;
-                let day_slots = state.compute_day_hourly_breakdown_for_members(
+                let free_h = state.count_members_day_free_hours(
                     state.modal_cal_year,
                     state.modal_cal_month,
                     d,
                     members,
                 );
-                let free_h = day_slots
-                    .iter()
-                    .filter(|s| s.busy_members.is_empty())
-                    .count();
                 let cell_style = if is_sel {
                     primary_pill_button_style
                 } else if free_h >= 6 {
@@ -2536,7 +2619,7 @@ fn render_shared_availability_calendar<'a>(
                 .width(Length::Fill)
                 .clip(true)
                 .style(|t| {
-                    let st = emerald_pill_button_style(t, button::Status::Active);
+                    let st = emerald_pill_button_style(t, iced::widget::button::Status::Active);
                     container::Style {
                         background: st.background,
                         text_color: Some(st.text_color),
@@ -2624,7 +2707,10 @@ fn render_shared_availability_calendar<'a>(
     .into()
 }
 
-fn modal_subtle_btn_style_inactive(theme: &iced::Theme, status: button::Status) -> button::Style {
+fn modal_subtle_btn_style_inactive(
+    theme: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
     subtle_pill_button_style(false)(theme, status)
 }
 

@@ -30,6 +30,10 @@ use tracing::{info, warn};
 /// wire video packet is ready for E2EE P2P UDP transmission (zero UI-thread latency!).
 pub type EncodedPacketSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Callback queried by the screen encoder worker to check whether any remote peer is actively watching.
+/// When this returns `false`, hardware video encoding & upload are skipped completely to save GPU & bandwidth!
+pub type WatchersCheckFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Detected hardware webcam available on the host OS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebcamDeviceInfo {
@@ -245,9 +249,12 @@ pub struct ScreenCaptureHandle {
     running: Arc<AtomicBool>,
     latest_preview: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
     packet_sink: Arc<Mutex<Option<EncodedPacketSink>>>,
+    preview_sink: Arc<Mutex<Option<EncodedPacketSink>>>,
+    has_watchers: Arc<Mutex<Option<WatchersCheckFn>>>,
     measured_fps: Arc<AtomicU32>,
     preview_mode: Arc<AtomicU32>,
     force_keyframe: Arc<AtomicBool>,
+    force_remote_preview: Arc<AtomicBool>,
     backend_label: Arc<Mutex<String>>,
     encoded_dims: Arc<Mutex<(u32, u32)>>,
 }
@@ -256,9 +263,14 @@ impl ScreenCaptureHandle {
     /// Starts capturing the selected monitor using zero-copy GPU hardware acceleration (`DXGI + HW MFT`),
     /// honoring the user's exact monitor, resolution, FPS (`24..=120`), bitrate (`6..=32 Mbps`), and codec (`AV1`/`H.265 (HEVC)`/`H.264`/`CPU (Software)`).
     ///
+    /// Live hardware encoding & network transmission are gated by `has_watchers` so zero GPU/bandwidth
+    /// is wasted while nobody is actively watching, while `preview_sink` emits a lightweight JPEG preview
+    /// on start (and every 5 minutes) for remote peers' blurred opt-in tile.
+    ///
     /// # Errors
     ///
     /// Returns an error if the worker thread cannot be spawned.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         monitor_index: usize,
         target_w: u32,
@@ -267,14 +279,19 @@ impl ScreenCaptureHandle {
         bitrate_mbps: u32,
         preferred_codec: &str,
         initial_sink: Option<EncodedPacketSink>,
+        initial_preview_sink: Option<EncodedPacketSink>,
+        initial_watchers_check: Option<WatchersCheckFn>,
     ) -> Result<Self, String> {
         let running = Arc::new(AtomicBool::new(true));
         let latest_preview = Arc::new(Mutex::new(None));
         let packet_sink = Arc::new(Mutex::new(initial_sink));
+        let preview_sink = Arc::new(Mutex::new(initial_preview_sink));
+        let has_watchers = Arc::new(Mutex::new(initial_watchers_check));
         let clamped_fps = fps.clamp(24, 120);
         let measured_fps = Arc::new(AtomicU32::new(clamped_fps));
         let preview_mode = Arc::new(AtomicU32::new(PREVIEW_MODE_TILE));
         let force_keyframe = Arc::new(AtomicBool::new(true));
+        let force_remote_preview = Arc::new(AtomicBool::new(true));
         let codec_id = VideoCodecId::from_name(preferred_codec);
         let backend_label = Arc::new(Mutex::new(format!(
             "Iniciando ({})...",
@@ -285,9 +302,12 @@ impl ScreenCaptureHandle {
         let r_c = Arc::clone(&running);
         let p_c = Arc::clone(&latest_preview);
         let s_c = Arc::clone(&packet_sink);
+        let ps_c = Arc::clone(&preview_sink);
+        let w_c = Arc::clone(&has_watchers);
         let fps_c = Arc::clone(&measured_fps);
         let pm_c = Arc::clone(&preview_mode);
         let kf_c = Arc::clone(&force_keyframe);
+        let frp_c = Arc::clone(&force_remote_preview);
         let lbl_c = Arc::clone(&backend_label);
         let dims_c = Arc::clone(&encoded_dims);
 
@@ -304,9 +324,12 @@ impl ScreenCaptureHandle {
                     &r_c,
                     &p_c,
                     &s_c,
+                    &ps_c,
+                    &w_c,
                     &fps_c,
                     &pm_c,
                     &kf_c,
+                    &frp_c,
                     &lbl_c,
                     &dims_c,
                 );
@@ -317,9 +340,12 @@ impl ScreenCaptureHandle {
             running,
             latest_preview,
             packet_sink,
+            preview_sink,
+            has_watchers,
             measured_fps,
             preview_mode,
             force_keyframe,
+            force_remote_preview,
             backend_label,
             encoded_dims,
         })
@@ -343,9 +369,29 @@ impl ScreenCaptureHandle {
         self.force_keyframe.store(true, Ordering::Relaxed);
     }
 
-    /// Requests an immediate keyframe (IDR) on the next encoded frame (e.g. when a peer joins).
+    /// Attaches or detaches the lightweight remote preview thumbnail sink & active-watchers check.
+    pub fn set_preview_transport(
+        &self,
+        preview_sink: Option<EncodedPacketSink>,
+        watchers_check: Option<WatchersCheckFn>,
+    ) {
+        if let Ok(mut g) = self.preview_sink.lock() {
+            *g = preview_sink;
+        }
+        if let Ok(mut g) = self.has_watchers.lock() {
+            *g = watchers_check;
+        }
+        self.force_remote_preview.store(true, Ordering::Relaxed);
+    }
+
+    /// Requests an immediate keyframe (IDR) on the next encoded frame (e.g. when a peer starts watching).
     pub fn request_keyframe(&self) {
         self.force_keyframe.store(true, Ordering::Relaxed);
+    }
+
+    /// Requests an immediate lightweight preview JPEG refresh for newly joined call peers.
+    pub fn request_preview_refresh(&self) {
+        self.force_remote_preview.store(true, Ordering::Relaxed);
     }
 
     /// Takes the latest lightweight GPU-scaled local preview frame, if ready.
@@ -388,6 +434,28 @@ impl Drop for ScreenCaptureHandle {
     }
 }
 
+/// Encodes an RGBA preview frame into a crisp, lightweight JPEG thumbnail (`quality = 72`, ~35-70 KB)
+/// for broadcasting to call peers who have not yet clicked the Eye icon to watch live.
+fn encode_rgba_preview_jpeg(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut jpeg = Vec::with_capacity(48_000);
+    let mut cursor = Cursor::new(&mut jpeg);
+    let mut enc = JpegEncoder::new_with_quality(&mut cursor, 72);
+    enc.encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(jpeg)
+}
+
+const REMOTE_PREVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
 #[allow(clippy::too_many_arguments)]
 fn run_screen_share_worker(
     monitor_index: usize,
@@ -399,9 +467,12 @@ fn run_screen_share_worker(
     running: &AtomicBool,
     latest_preview: &Mutex<Option<(u32, u32, Vec<u8>)>>,
     packet_sink: &Mutex<Option<EncodedPacketSink>>,
+    preview_sink: &Mutex<Option<EncodedPacketSink>>,
+    has_watchers: &Mutex<Option<WatchersCheckFn>>,
     measured_fps: &AtomicU32,
     preview_mode: &AtomicU32,
     force_keyframe: &AtomicBool,
+    force_remote_preview: &AtomicBool,
     backend_label: &Mutex<String>,
     encoded_dims: &Mutex<(u32, u32)>,
 ) {
@@ -418,8 +489,11 @@ fn run_screen_share_worker(
             running,
             latest_preview,
             packet_sink,
+            preview_sink,
+            has_watchers,
             measured_fps,
             preview_mode,
+            force_remote_preview,
         );
         return;
     }
@@ -455,16 +529,30 @@ fn run_screen_share_worker(
             let mut fps_window = Instant::now();
             let mut frames_this_sec = 0_u32;
             let mut last_preview_at = Instant::now() - Duration::from_secs(1);
+            let mut last_remote_preview_at: Option<Instant> = None;
 
             while running.load(Ordering::Relaxed) {
                 if force_keyframe.swap(false, Ordering::Relaxed) {
                     hw_pipe.request_keyframe();
                 }
 
+                let watchers_active = has_watchers
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .is_some_and(|check| check());
+
+                let preview_sink_opt = preview_sink.lock().ok().and_then(|g| g.clone());
+                let want_remote_preview = preview_sink_opt.is_some()
+                    && (last_remote_preview_at.is_none()
+                        || force_remote_preview.load(Ordering::Relaxed)
+                        || last_remote_preview_at
+                            .is_some_and(|t| t.elapsed() >= REMOTE_PREVIEW_REFRESH_INTERVAL));
+
                 // Decide if Echo UI actually needs a local preview frame right now.
                 // When Echo is unfocused (e.g. a fullscreen game in foreground), preview_mode == OFF -> ZERO readback!
                 let pmode = preview_mode.load(Ordering::Relaxed);
-                let preview_req = match pmode {
+                let mut preview_req = match pmode {
                     PREVIEW_MODE_TILE => {
                         if last_preview_at.elapsed() >= Duration::from_millis(42) {
                             last_preview_at = Instant::now();
@@ -483,6 +571,12 @@ fn run_screen_share_worker(
                     }
                     _ => PreviewRequest::Off,
                 };
+                if want_remote_preview && matches!(preview_req, PreviewRequest::Off) {
+                    preview_req = PreviewRequest::Tile { max_w: 800 };
+                }
+
+                let sink_opt = packet_sink.lock().ok().and_then(|g| g.clone());
+                let encode_now = watchers_active && sink_opt.is_some();
 
                 // Wait just enough inside DXGI AcquireNextFrame without overshooting our frame deadline
                 let now = Instant::now();
@@ -490,15 +584,28 @@ fn run_screen_share_worker(
                     .checked_duration_since(now)
                     .map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(8).min(8));
 
-                if let Ok(step) = hw_pipe.capture_and_encode_step(wait_ms, true, preview_req) {
+                if let Ok(step) = hw_pipe.capture_and_encode_step(wait_ms, encode_now, preview_req)
+                {
                     if let Some(prev) = step.preview {
-                        if let Ok(mut g) = latest_preview.lock() {
-                            *g = Some((prev.width, prev.height, prev.rgba));
+                        if want_remote_preview {
+                            if let Some(ref psink) = preview_sink_opt {
+                                if let Some(jpeg) =
+                                    encode_rgba_preview_jpeg(prev.width, prev.height, &prev.rgba)
+                                {
+                                    psink(&jpeg);
+                                    last_remote_preview_at = Some(Instant::now());
+                                    force_remote_preview.store(false, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        if pmode != PREVIEW_MODE_OFF {
+                            if let Ok(mut g) = latest_preview.lock() {
+                                *g = Some((prev.width, prev.height, prev.rgba));
+                            }
                         }
                     }
 
                     if !step.encoded_packets.is_empty() {
-                        let sink_opt = packet_sink.lock().ok().and_then(|g| g.clone());
                         for pkt in step.encoded_packets {
                             frames_this_sec += 1;
                             if let Some(ref sink) = sink_opt {
@@ -506,11 +613,20 @@ fn run_screen_share_worker(
                                 sink(&wire);
                             }
                         }
+                    } else if !encode_now && step.desktop_updated {
+                        frames_this_sec += 1;
                     }
                 }
 
                 if fps_window.elapsed() >= Duration::from_secs(1) {
-                    measured_fps.store(frames_this_sec, Ordering::Relaxed);
+                    measured_fps.store(
+                        if encode_now {
+                            frames_this_sec
+                        } else {
+                            target_fps
+                        },
+                        Ordering::Relaxed,
+                    );
                     frames_this_sec = 0;
                     fps_window = Instant::now();
                 }
@@ -546,8 +662,11 @@ fn run_screen_share_worker(
                 running,
                 latest_preview,
                 packet_sink,
+                preview_sink,
+                has_watchers,
                 measured_fps,
                 preview_mode,
+                force_remote_preview,
             );
         }
     }
@@ -564,8 +683,11 @@ fn cpu_fallback_screen_loop(
     running: &AtomicBool,
     latest_preview: &Mutex<Option<(u32, u32, Vec<u8>)>>,
     packet_sink: &Mutex<Option<EncodedPacketSink>>,
+    preview_sink: &Mutex<Option<EncodedPacketSink>>,
+    has_watchers: &Mutex<Option<WatchersCheckFn>>,
     measured_fps: &AtomicU32,
     preview_mode: &AtomicU32,
+    force_remote_preview: &AtomicBool,
 ) {
     let Ok(mut monitors) = xcap::Monitor::all() else {
         return;
@@ -589,56 +711,93 @@ fn cpu_fallback_screen_loop(
 
     let mut fps_window = Instant::now();
     let mut frames_this_sec = 0_u32;
+    let mut last_remote_preview_at: Option<Instant> = None;
 
     while running.load(Ordering::Relaxed) {
         let tick = Instant::now();
-        if let Ok(raw_img) = monitor.capture_image() {
-            let (nw, nh) = raw_img.dimensions();
-            let final_rgba: RgbaImage = if nw == req_w && nh == req_h {
-                raw_img
-            } else {
-                DynamicImage::ImageRgba8(raw_img)
-                    .resize_exact(req_w, req_h, FilterType::Nearest)
-                    .to_rgba8()
-            };
+        let watchers_active = has_watchers
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|check| check());
+        let pmode = preview_mode.load(Ordering::Relaxed);
+        let preview_sink_opt = preview_sink.lock().ok().and_then(|g| g.clone());
+        let want_remote_preview = preview_sink_opt.is_some()
+            && (last_remote_preview_at.is_none()
+                || force_remote_preview.load(Ordering::Relaxed)
+                || last_remote_preview_at
+                    .is_some_and(|t| t.elapsed() >= REMOTE_PREVIEW_REFRESH_INTERVAL));
 
-            let (fw, fh) = final_rgba.dimensions();
-            let sink_opt = packet_sink.lock().ok().and_then(|g| g.clone());
-            if let Some(sink) = sink_opt {
-                let raw = final_rgba.as_raw();
-                let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
-                for px in raw.chunks_exact(4) {
-                    rgb.push(px[0]);
-                    rgb.push(px[1]);
-                    rgb.push(px[2]);
-                }
-                let mut jpeg = Vec::with_capacity(96_000);
-                let mut cursor = Cursor::new(&mut jpeg);
-                let mut enc = JpegEncoder::new_with_quality(&mut cursor, jpeg_q);
-                if enc.encode(&rgb, fw, fh, image::ExtendedColorType::Rgb8).is_ok() {
-                    let pkt = HwEncodedPacket {
-                        codec: VideoCodecId::Jpeg,
-                        width: fw,
-                        height: fh,
-                        is_keyframe: true,
-                        data: jpeg,
-                    };
-                    let wire = pack_wire_video_frame(&pkt);
-                    sink(&wire);
-                }
-            }
+        if watchers_active || pmode != PREVIEW_MODE_OFF || want_remote_preview {
+            if let Ok(raw_img) = monitor.capture_image() {
+                let (nw, nh) = raw_img.dimensions();
+                let final_rgba: RgbaImage = if nw == req_w && nh == req_h {
+                    raw_img
+                } else {
+                    DynamicImage::ImageRgba8(raw_img)
+                        .resize_exact(req_w, req_h, FilterType::Nearest)
+                        .to_rgba8()
+                };
 
-            if preview_mode.load(Ordering::Relaxed) != PREVIEW_MODE_OFF {
-                if let Ok(mut g) = latest_preview.lock() {
-                    *g = Some((fw, fh, final_rgba.into_raw()));
+                let (fw, fh) = final_rgba.dimensions();
+                if want_remote_preview {
+                    if let Some(ref psink) = preview_sink_opt {
+                        let preview_img = if fw > 800 {
+                            let ph = ((u64::from(fh) * 800) / u64::from(fw.max(1))) as u32;
+                            DynamicImage::ImageRgba8(final_rgba.clone())
+                                .resize_exact(800, ph.max(90), FilterType::Triangle)
+                                .to_rgba8()
+                        } else {
+                            final_rgba.clone()
+                        };
+                        let (pw, ph) = preview_img.dimensions();
+                        if let Some(jpeg) = encode_rgba_preview_jpeg(pw, ph, preview_img.as_raw()) {
+                            psink(&jpeg);
+                            last_remote_preview_at = Some(Instant::now());
+                            force_remote_preview.store(false, Ordering::Relaxed);
+                        }
+                    }
                 }
-            }
 
-            frames_this_sec += 1;
-            if fps_window.elapsed() >= Duration::from_secs(1) {
-                measured_fps.store(frames_this_sec, Ordering::Relaxed);
-                frames_this_sec = 0;
-                fps_window = Instant::now();
+                if watchers_active {
+                    let sink_opt = packet_sink.lock().ok().and_then(|g| g.clone());
+                    if let Some(sink) = sink_opt {
+                        let raw = final_rgba.as_raw();
+                        let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
+                        for px in raw.chunks_exact(4) {
+                            rgb.push(px[0]);
+                            rgb.push(px[1]);
+                            rgb.push(px[2]);
+                        }
+                        let mut jpeg = Vec::with_capacity(96_000);
+                        let mut cursor = Cursor::new(&mut jpeg);
+                        let mut enc = JpegEncoder::new_with_quality(&mut cursor, jpeg_q);
+                        if enc.encode(&rgb, fw, fh, image::ExtendedColorType::Rgb8).is_ok() {
+                            let pkt = HwEncodedPacket {
+                                codec: VideoCodecId::Jpeg,
+                                width: fw,
+                                height: fh,
+                                is_keyframe: true,
+                                data: jpeg,
+                            };
+                            let wire = pack_wire_video_frame(&pkt);
+                            sink(&wire);
+                        }
+                    }
+                }
+
+                if pmode != PREVIEW_MODE_OFF {
+                    if let Ok(mut g) = latest_preview.lock() {
+                        *g = Some((fw, fh, final_rgba.into_raw()));
+                    }
+                }
+
+                frames_this_sec += 1;
+                if fps_window.elapsed() >= Duration::from_secs(1) {
+                    measured_fps.store(frames_this_sec, Ordering::Relaxed);
+                    frames_this_sec = 0;
+                    fps_window = Instant::now();
+                }
             }
         }
         if let Some(rem) = interval.checked_sub(tick.elapsed()) {

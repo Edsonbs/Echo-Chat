@@ -5,8 +5,9 @@
 
 use chrono::{Datelike, NaiveDate};
 use iced::widget::{
-    button, column, container, horizontal_rule, row, scrollable, text, text_input, Space,
+    column, container, horizontal_rule, row, scrollable, text, text_input, Space,
 };
+use crate::tactile_button::button;
 use iced::{Alignment, Color, Element, Length};
 
 use crate::icons::Icon;
@@ -262,10 +263,15 @@ fn render_module2_monthly_calendar_and_busy_form(
         state.calendar_year
     );
 
+    let metrics = state.responsive();
     let month_nav = row![
-        text("CALENDARIO MENSUAL Y DÍAS OCUPADOS")
-            .size(11)
-            .color(ACCENT_HARMONIC_AMBER),
+        text(if metrics.ultra_compact_header {
+            "CALENDARIO MENSUAL"
+        } else {
+            "CALENDARIO MENSUAL Y DÍAS OCUPADOS"
+        })
+        .size(11)
+        .color(ACCENT_HARMONIC_AMBER),
         Space::with_width(Length::Fill),
         button(Icon::ChevronLeft.view(14.0, TEXT_PRIMARY))
             .padding([4, 8])
@@ -451,25 +457,23 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
     let is_selected = day == state.selected_calendar_day;
     let is_past = NaiveDate::from_ymd_opt(state.calendar_year, state.calendar_month, day)
         .is_some_and(|d| d < state.server_today);
-    let slots = state.compute_personal_day_hourly_breakdown(day);
-    let free_hours = slots.iter().filter(|s| s.busy_members.is_empty()).count();
-    let date_prefix = format!(
-        "{:04}-{:02}-{:02}",
-        state.calendar_year, state.calendar_month, day
-    );
-    let has_specific_event = state.fechas_ocupadas.iter().any(|f| {
-        if f.id_usuario != state.local_user.id {
-            return false;
-        }
-        let s = f.fecha_inicio.split_whitespace().next().unwrap_or("");
-        let e = f.fecha_fin.split_whitespace().next().unwrap_or(s);
-        date_prefix.as_str() >= s && date_prefix.as_str() <= e
-    });
+    let (free_hours, has_specific_event) = state.count_personal_day_free_hours(day);
+    let compact = state.responsive().ultra_compact_header;
 
     let status_text = if is_past {
-        "Pasado".to_owned()
+        if compact {
+            "—".to_owned()
+        } else {
+            "Pasado".to_owned()
+        }
     } else if free_hours > 0 {
-        format!("{free_hours}h libres")
+        if compact {
+            format!("{free_hours}h")
+        } else {
+            format!("{free_hours}h libres")
+        }
+    } else if compact {
+        "0h".to_owned()
     } else {
         "Ocupado".to_owned()
     };
@@ -525,7 +529,10 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
     .into()
 }
 
-fn subtle_pill_button_style_fn(theme: &iced::Theme, status: button::Status) -> button::Style {
+fn subtle_pill_button_style_fn(
+    theme: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
     subtle_pill_button_style(false)(theme, status)
 }
 

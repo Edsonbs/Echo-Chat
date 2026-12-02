@@ -202,6 +202,23 @@ pub enum ActiveCallDropdown {
     Camera,
 }
 
+impl ActiveCallDropdown {
+    /// Returns the fixed `0..7` index into `EchoUiState::call_dd_btn_ids`, or `None` for `None`.
+    #[must_use]
+    pub const fn slot_index(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Codec => Some(0),
+            Self::Resolution => Some(1),
+            Self::Fps => Some(2),
+            Self::Bitrate => Some(3),
+            Self::Microphone => Some(4),
+            Self::OutputDevice => Some(5),
+            Self::Camera => Some(6),
+        }
+    }
+}
+
 /// Per-participant spring-animated mosaic geometry and speaking feedback state.
 #[derive(Debug, Clone, Copy)]
 pub struct CallTileAnimState {
@@ -1127,6 +1144,93 @@ fn box_blur_rgba_separable(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, r
     }
 }
 
+/// Formats a call duration in seconds into a concise natural Spanish label (`"45 s"`, `"12 min 34 s"`, `"1 h 05 min"`).
+#[must_use]
+pub fn format_call_duration_human(total_secs: u64) -> String {
+    let s = total_secs.max(1);
+    let hours = s / 3600;
+    let mins = (s % 3600) / 60;
+    let secs = s % 60;
+    if hours > 0 {
+        format!("{hours} h {mins:02} min")
+    } else if mins > 0 {
+        format!("{mins} min {secs:02} s")
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// Builds a 4-level progressive Gaussian-like blur pyramid (`[light, medium, strong, 50% heavy]`)
+/// from a remote screen-share preview RGBA image off the UI thread so smooth unblur/re-blur
+/// animations run at 0% per-frame CPU cost even at 360–540+ Hz!
+#[must_use]
+pub fn build_screen_preview_blur_levels(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+) -> Option<[iced_image::Handle; 4]> {
+    if src_w < 8 || src_h < 8 || rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return None;
+    }
+    let img = image::RgbaImage::from_raw(src_w, src_h, rgba.to_vec())?;
+    let max_dim = 480_u32;
+    let (dw, dh) = if src_w > max_dim || src_h > max_dim {
+        let scale = f64::from(max_dim) / f64::from(src_w.max(src_h));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        (
+            (f64::from(src_w) * scale).round().max(16.0) as u32,
+            (f64::from(src_h) * scale).round().max(16.0) as u32,
+        )
+    } else {
+        (src_w, src_h)
+    };
+    let small = image::imageops::resize(&img, dw, dh, image::imageops::FilterType::Triangle);
+    let mut work = small.into_raw();
+    let mut tmp = vec![0_u8; work.len()];
+    let w = dw as usize;
+    let h = dh as usize;
+
+    // 4 progressive blur steps culminating in a lush ~50% frosted privacy blur
+    let mut handles: Vec<iced_image::Handle> = Vec::with_capacity(4);
+    for radius in [3_usize, 6_usize, 10_usize, 16_usize] {
+        box_blur_rgba_separable(&mut work, &mut tmp, w, h, radius);
+        box_blur_rgba_separable(&mut work, &mut tmp, w, h, radius);
+        handles.push(iced_image::Handle::from_rgba(dw, dh, work.clone()));
+    }
+    handles.try_into().ok()
+}
+
+/// Per-broadcaster lazy opt-in screen-share viewer state (blurred cover preview + 5-min refresh +
+/// smooth unblur/unzoom spring animation + independent stream audio mute).
+#[derive(Debug, Clone)]
+pub struct RemoteScreenTileState {
+    /// Whether the local user has opted in to watch this peer's live video + 640 kbps audio stream.
+    pub is_watching: bool,
+    /// Smooth spring (`0.0` = Cover zoom + 50% blur + Eye button -> `1.0` = Contain + crisp live stream).
+    pub watch_spring: DampedSpring,
+    /// Latest periodic (5-minute) low-bandwidth preview thumbnail.
+    pub preview_frame: Option<LiveVideoFrame>,
+    /// Precomputed 4-level blur pyramid for zero-cost 360+ Hz blur/unblur animation.
+    pub preview_blur_levels: Option<[iced_image::Handle; 4]>,
+    /// Monotonic preview counter ignoring stale background blur completions.
+    pub preview_seq: u64,
+    /// Whether the local user has muted this remote screen share's positional game/system audio.
+    pub audio_muted: bool,
+}
+
+impl Default for RemoteScreenTileState {
+    fn default() -> Self {
+        Self {
+            is_watching: false,
+            watch_spring: DampedSpring::new(0.0, SpringConfig::DROPDOWN_MORPH),
+            preview_frame: None,
+            preview_blur_levels: None,
+            preview_seq: 0,
+            audio_muted: false,
+        }
+    }
+}
+
 /// Formats a byte count into `B`, `KB`, or `MB`.
 #[must_use]
 pub fn format_file_size(bytes: u64) -> String {
@@ -1295,6 +1399,16 @@ pub struct EchoUiState {
     pub active_modal: ActiveModal,
     /// Active right-click floating context menu target.
     pub active_context_menu: Option<ContextMenuTarget>,
+    /// Visually rendered context menu target (persists briefly during smooth close morph animation).
+    pub context_menu_visual: Option<ContextMenuTarget>,
+    /// `true` while the right-click context menu is morphing back into its clicked element.
+    pub context_menu_closing: bool,
+    /// Measured screen bounds of the right-clicked chat card, message bubble, or cursor point.
+    pub context_menu_origin: Option<ModalOriginRect>,
+    /// Shared-element morph spring (`0.0` closed -> `1.0` open) for right-click context menus.
+    pub context_menu_spring: DampedSpring,
+    /// Monotonic sequence counter preventing stale context-menu bounds callbacks.
+    pub context_menu_seq: u64,
     /// Local downloaded avatar image cache (`server_url_path -> local_file_path`).
     pub avatar_cache: HashMap<String, PathBuf>,
     /// Pre-masked circular GPU avatar handles (`server_url_path -> circular RGBA Handle`).
@@ -1331,12 +1445,30 @@ pub struct EchoUiState {
     pub hovered_image_msg_id: Option<String>,
     /// Active fullscreen zoomable image lightbox overlay.
     pub image_lightbox: Option<ImageLightboxState>,
-    /// Whether the built-in categorized Emoji Picker popup is open above the composer.
+    /// Whether the built-in categorized Emoji Picker popup is logically open.
     pub emoji_picker_open: bool,
+    /// `true` while the Emoji Picker popover is morphing back into its trigger button.
+    pub emoji_picker_closing: bool,
+    /// Measured screen bounds of the composer emoji trigger button for shared-element hero-morph.
+    pub emoji_picker_origin: Option<ModalOriginRect>,
+    /// Shared-element morph spring (`0.0` button -> `1.0` emoji picker) matching call dropdowns.
+    pub emoji_picker_spring: DampedSpring,
+    /// Monotonic sequence counter preventing stale emoji button bounds callbacks.
+    pub emoji_picker_seq: u64,
+    /// Stable container ID for the composer emoji trigger button.
+    pub emoji_btn_id: container::Id,
     /// Active category index (`0..8`) in the Emoji Picker.
     pub emoji_category_idx: usize,
     /// Live search query inside the Emoji Picker.
     pub emoji_search_query: String,
+    /// Whether the expandable in-chat message search bar in the chat header is open.
+    pub chat_msg_search_open: bool,
+    /// Live message search query inside the currently active chat conversation.
+    pub chat_msg_search_query: String,
+    /// Smooth spring (`0.0` magnifier circle -> `1.0` expanded search pill) for the chat header search.
+    pub chat_msg_search_spring: DampedSpring,
+    /// Text input ID for auto-focusing the in-chat message search field on open.
+    pub chat_msg_search_input_id: text_input::Id,
     /// Draft profile inputs in `MyProfile` modal.
     pub profile_name_input: String,
     /// Draft `@id_publico` in `MyProfile` modal.
@@ -1502,6 +1634,10 @@ pub struct EchoUiState {
     pub window_width: f32,
     /// Current logical window height.
     pub window_height: f32,
+    /// Smoothly damped logical window width for organic responsive transitions while resizing.
+    pub smooth_window_w: DampedSpring,
+    /// Smoothly damped logical window height for organic responsive transitions while resizing.
+    pub smooth_window_h: DampedSpring,
     /// Current local wall-clock time for dynamic relative timestamps.
     pub now: DateTime<Local>,
     /// Chat feed scrollable widget ID.
@@ -1570,8 +1706,28 @@ pub struct EchoUiState {
     pub spatial_panel_spring: DampedSpring,
     /// Currently open styled dropdown popover in the bottom call control dock.
     pub active_call_dropdown: ActiveCallDropdown,
-    /// Pop animation spring (`0.0` closed -> `1.0` open) for the active call dropdown popover.
+    /// Visually rendered call dropdown (persists briefly during close morph animation).
+    pub call_dropdown_visual: ActiveCallDropdown,
+    /// `true` while the active call dropdown is morphing back into its trigger button.
+    pub call_dropdown_closing: bool,
+    /// Measured screen bounds of the trigger button that launched the call dropdown.
+    pub call_dropdown_origin: Option<ModalOriginRect>,
+    /// Monotonic sequence counter preventing stale dropdown bounds callbacks.
+    pub call_dropdown_seq: u64,
+    /// Stable container IDs for all 7 call dock dropdown trigger buttons (`Codec..Camera`).
+    pub call_dd_btn_ids: [container::Id; 7],
+    /// Shared-element morph spring (`0.0` button -> `1.0` popover) for the active call dropdown.
     pub call_dropdown_spring: DampedSpring,
+    /// Elastic sideways shift spring (`0.0` centered -> `1.0` shifted left with mini-bounce)
+    /// for the top navigation pill making room for the active-call pill.
+    pub call_pill_shift_spring: DampedSpring,
+    /// Gravitational drop spring (`0.0` above top edge -> `1.0` landed with mini-bounce)
+    /// for the floating active-call pill.
+    pub call_pill_drop_spring: DampedSpring,
+    /// Cached status text for the top call pill while animating out after hangup.
+    pub call_pill_last_status: String,
+    /// Cached title text for the top call pill while animating out after hangup.
+    pub call_pill_last_title: String,
     /// Per-participant animated mosaic tile springs & speaking echo-ring phase (`user_id -> state`).
     pub call_tile_anims: HashMap<String, CallTileAnimState>,
     /// Live real-time RMS speech energy (`0.0..=1.0`) per participant (`user_id -> energy`).
@@ -1602,8 +1758,10 @@ pub struct EchoUiState {
     pub local_screen_frame: Option<LiveVideoFrame>,
     /// Latest remote peers' webcam GPU texture handles (`user_id -> LiveVideoFrame`).
     pub remote_webcam_frames: HashMap<String, LiveVideoFrame>,
-    /// Latest remote peers' screen-share GPU texture handles (`user_id -> LiveVideoFrame`).
+    /// Latest remote peers' live screen-share GPU texture handles (`user_id -> LiveVideoFrame`).
     pub remote_screen_frames: HashMap<String, LiveVideoFrame>,
+    /// Per-broadcaster lazy opt-in stream state (5-min blurred preview, Eye watch animation, audio mute).
+    pub remote_screen_tiles: HashMap<String, RemoteScreenTileState>,
     /// 3D room identifier.
     pub spatial_room_id: RoomId,
     /// Acoustic parameters of the 3D Spatial Room.
@@ -1795,6 +1953,11 @@ impl EchoUiState {
             left_sidebar_open: true,
             active_modal: ActiveModal::None,
             active_context_menu: None,
+            context_menu_visual: None,
+            context_menu_closing: false,
+            context_menu_origin: None,
+            context_menu_spring: DampedSpring::new(0.0, SpringConfig::DROPDOWN_MORPH),
+            context_menu_seq: 0,
             avatar_cache: HashMap::new(),
             avatar_handles: HashMap::new(),
             avatar_dominant_colors: HashMap::new(),
@@ -1813,8 +1976,17 @@ impl EchoUiState {
             hovered_image_msg_id: None,
             image_lightbox: None,
             emoji_picker_open: false,
+            emoji_picker_closing: false,
+            emoji_picker_origin: None,
+            emoji_picker_spring: DampedSpring::new(0.0, SpringConfig::DROPDOWN_MORPH),
+            emoji_picker_seq: 0,
+            emoji_btn_id: container::Id::unique(),
             emoji_category_idx: 0,
             emoji_search_query: String::new(),
+            chat_msg_search_open: false,
+            chat_msg_search_query: String::new(),
+            chat_msg_search_spring: DampedSpring::new(0.0, SpringConfig::SNAPPY_DRAWER),
+            chat_msg_search_input_id: text_input::Id::unique(),
             profile_name_input: String::new(),
             profile_handle_input: String::new(),
             profile_email_input: String::new(),
@@ -1897,6 +2069,8 @@ impl EchoUiState {
             last_animation_instant: None,
             window_width: 1440.0,
             window_height: 900.0,
+            smooth_window_w: DampedSpring::new(1440.0, SpringConfig::LAYOUT_SMOOTH),
+            smooth_window_h: DampedSpring::new(900.0, SpringConfig::LAYOUT_SMOOTH),
             now,
             chat_scroll_id: scrollable::Id::unique(),
             chat_scroll_max_y: 0.0,
@@ -1934,7 +2108,16 @@ impl EchoUiState {
             spatial_panel_open: true,
             spatial_panel_spring: DampedSpring::new(1.0, SpringConfig::SIDEBAR_GLIDE),
             active_call_dropdown: ActiveCallDropdown::None,
-            call_dropdown_spring: DampedSpring::new(0.0, SpringConfig::MODAL_POP),
+            call_dropdown_visual: ActiveCallDropdown::None,
+            call_dropdown_closing: false,
+            call_dropdown_origin: None,
+            call_dropdown_seq: 0,
+            call_dd_btn_ids: std::array::from_fn(|_| container::Id::unique()),
+            call_dropdown_spring: DampedSpring::new(0.0, SpringConfig::DROPDOWN_MORPH),
+            call_pill_shift_spring: DampedSpring::new(0.0, SpringConfig::CALL_PILL_SHIFT),
+            call_pill_drop_spring: DampedSpring::new(0.0, SpringConfig::CALL_PILL_DROP),
+            call_pill_last_status: String::new(),
+            call_pill_last_title: String::new(),
             call_tile_anims: HashMap::new(),
             speaking_levels: HashMap::new(),
             call_pip: CallPipState::default(),
@@ -1951,6 +2134,7 @@ impl EchoUiState {
             local_screen_frame: None,
             remote_webcam_frames: HashMap::new(),
             remote_screen_frames: HashMap::new(),
+            remote_screen_tiles: HashMap::new(),
             spatial_room_id: RoomId::from_u128(500),
             room_acoustics: RoomAcoustics::default(),
             spatial_avatars: Vec::new(),
@@ -2086,6 +2270,9 @@ impl EchoUiState {
     /// Stores a downloaded avatar path, builds its anti-aliased circular GPU handle once,
     /// and extracts its dominant color for call mosaic tiles.
     pub fn cache_avatar_path(&mut self, url: String, local_path: PathBuf) {
+        if self.avatar_handles.len() >= 200 && !self.avatar_handles.contains_key(&url) {
+            self.avatar_handles.clear();
+        }
         if let Some(handle) = build_circular_avatar_handle(&local_path) {
             self.avatar_handles.insert(url.clone(), handle);
         }
@@ -2147,14 +2334,21 @@ impl EchoUiState {
             keys.push(local_key);
         }
 
-        // Also give active screen-share streams their own prominent tile inside the mosaic!
+        // Also give active screen-share streams (including lazy blurred previews!) their own tile!
         if self.local_screen_frame.is_some() {
             keys.push("__screen_local__".to_owned());
         }
-        let mut remote_screen_ids: Vec<String> =
+        let mut remote_screen_set: BTreeSet<String> =
             self.remote_screen_frames.keys().cloned().collect();
-        remote_screen_ids.sort();
-        for uid in remote_screen_ids {
+        for uid in self.remote_screen_tiles.keys() {
+            remote_screen_set.insert(uid.clone());
+        }
+        for av in &self.spatial_avatars {
+            if av.is_sharing_screen && av.user_id != self.local_user.id {
+                remote_screen_set.insert(av.user_id.clone());
+            }
+        }
+        for uid in remote_screen_set {
             keys.push(format!("__screen_{uid}__"));
         }
 
@@ -2263,6 +2457,10 @@ impl EchoUiState {
         self.fechas_ocupadas.clear();
         self.active_modal = ActiveModal::None;
         self.active_context_menu = None;
+        self.context_menu_visual = None;
+        self.context_menu_closing = false;
+        self.context_menu_origin = None;
+        self.context_menu_spring = DampedSpring::new(0.0, SpringConfig::DROPDOWN_MORPH);
         self.active_pane = ActiveWorkspacePane::ChatFeed;
         self.nav_pill_spring = DampedSpring::new(0.0, SpringConfig::NAV_PILL_GLIDE);
         self.nav_pill_alpha_spring = DampedSpring::new(1.0, SpringConfig::NAV_PILL_GLIDE);
@@ -2307,6 +2505,7 @@ impl EchoUiState {
         self.local_screen_frame = None;
         self.remote_webcam_frames.clear();
         self.remote_screen_frames.clear();
+        self.remote_screen_tiles.clear();
         self.spatial_avatars.clear();
         self.call_started_at = None;
         self.locally_muted_peers.clear();
@@ -2450,12 +2649,12 @@ impl EchoUiState {
             .sum()
     }
 
-    /// Computes live responsive layout metrics from the current window size and sidebar spring.
+    /// Computes live responsive layout metrics from the smoothly damped window size and sidebar spring.
     #[must_use]
     pub fn responsive(&self) -> ResponsiveMetrics {
         ResponsiveMetrics::compute(
-            self.window_width,
-            self.window_height,
+            self.smooth_window_w.value(),
+            self.smooth_window_h.value(),
             self.sidebar_spring.value(),
         )
     }
@@ -2477,16 +2676,118 @@ impl EchoUiState {
             || !self.monitor_switch_spring.is_at_rest()
             || !self.spatial_panel_spring.is_at_rest()
             || !self.call_dropdown_spring.is_at_rest()
+            || !self.emoji_picker_spring.is_at_rest()
+            || !self.chat_msg_search_spring.is_at_rest()
+            || !self.context_menu_spring.is_at_rest()
+            || !self.call_pill_shift_spring.is_at_rest()
+            || !self.call_pill_drop_spring.is_at_rest()
+            || !self.smooth_window_w.is_at_rest()
+            || !self.smooth_window_h.is_at_rest()
             || (self.call_fullscreen_video.is_some() && self.call_pip.is_animating())
             || (self.active_pane == ActiveWorkspacePane::SpatialRoom3D
-                && self
+                && (self
                     .call_tile_anims
                     .values()
-                    .any(CallTileAnimState::is_animating))
+                    .any(CallTileAnimState::is_animating)
+                    || self
+                        .remote_screen_tiles
+                        .values()
+                        .any(|t| !t.watch_spring.is_at_rest())))
             || self
                 .sending_flight
                 .as_ref()
                 .is_some_and(|flight| !flight.spring.is_at_rest())
+    }
+
+    /// Returns the conversation ID currently targeted by an open (or closing) right-click context menu.
+    #[must_use]
+    pub fn context_menu_highlighted_conv_id(&self) -> Option<&str> {
+        let target = self
+            .context_menu_visual
+            .as_ref()
+            .or(self.active_context_menu.as_ref())?;
+        if self.context_menu_spring.value() <= 0.01 && self.context_menu_closing {
+            return None;
+        }
+        match target {
+            ContextMenuTarget::Conversation(cid) => Some(cid.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the message ID currently targeted by an open (or closing) right-click context menu.
+    #[must_use]
+    pub fn context_menu_highlighted_msg_id(&self) -> Option<&str> {
+        let target = self
+            .context_menu_visual
+            .as_ref()
+            .or(self.active_context_menu.as_ref())?;
+        if self.context_menu_spring.value() <= 0.01 && self.context_menu_closing {
+            return None;
+        }
+        match target {
+            ContextMenuTarget::Message(mid) => Some(mid.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when the floating active-call pill dock should keep animating (either live
+    /// or while the green call pill exits and the top nav pill finishes its elastic return bounce).
+    #[must_use]
+    pub fn call_pill_should_render(&self) -> bool {
+        matches!(
+            self.call_phase,
+            CallSessionPhase::Active { .. } | CallSessionPhase::OutgoingRinging { .. }
+        ) || !self.call_pill_drop_spring.is_at_rest()
+            || !self.call_pill_shift_spring.is_at_rest()
+    }
+
+    /// Synchronizes the gravitational drop and sideways shift springs of the top call pill
+    /// whenever `call_phase` changes (call started, accepted, ended, or rejected).
+    pub fn sync_call_pill_springs(&mut self) {
+        match &self.call_phase {
+            CallSessionPhase::Active { title, .. } => {
+                self.call_pill_last_status = "En llamada".to_owned();
+                self.call_pill_last_title.clone_from(title);
+                if self.call_pill_shift_spring.target() < 0.5 {
+                    self.call_pill_shift_spring =
+                        DampedSpring::new(self.call_pill_shift_spring.value(), SpringConfig::CALL_PILL_SHIFT);
+                    self.call_pill_shift_spring.set_target(1.0);
+                    self.call_pill_drop_spring =
+                        DampedSpring::new(self.call_pill_drop_spring.value(), SpringConfig::CALL_PILL_DROP);
+                    self.call_pill_drop_spring.set_target(1.0);
+                    self.last_animation_instant = None;
+                }
+            }
+            CallSessionPhase::OutgoingRinging { target_title, .. } => {
+                self.call_pill_last_status = "Llamando...".to_owned();
+                self.call_pill_last_title.clone_from(target_title);
+                if self.call_pill_shift_spring.target() < 0.5 {
+                    self.call_pill_shift_spring =
+                        DampedSpring::new(self.call_pill_shift_spring.value(), SpringConfig::CALL_PILL_SHIFT);
+                    self.call_pill_shift_spring.set_target(1.0);
+                    self.call_pill_drop_spring =
+                        DampedSpring::new(self.call_pill_drop_spring.value(), SpringConfig::CALL_PILL_DROP);
+                    self.call_pill_drop_spring.set_target(1.0);
+                    self.last_animation_instant = None;
+                }
+            }
+            CallSessionPhase::Idle | CallSessionPhase::IncomingRinging { .. } => {
+                if self.call_pill_shift_spring.target() > 0.5 {
+                    self.call_pill_shift_spring =
+                        DampedSpring::new(self.call_pill_shift_spring.value(), SpringConfig::CALL_PILL_SHIFT);
+                    self.call_pill_shift_spring.set_target(0.0);
+                    self.call_pill_drop_spring.set_target(0.0);
+                    self.last_animation_instant = None;
+                }
+            }
+        }
+    }
+
+    /// Returns the measured container ID for a bottom-dock call dropdown trigger button.
+    #[must_use]
+    pub fn call_dropdown_btn_id(&self, dd: ActiveCallDropdown) -> Option<container::Id> {
+        dd.slot_index().map(|idx| self.call_dd_btn_ids[idx].clone())
     }
 
     /// Returns the local user's permission role tier ([`RolGrupoNivel`]) in the active conversation.
@@ -2602,7 +2903,116 @@ impl EchoUiState {
         }
     }
 
-    /// Computes the personal hourly breakdown (`08:00` to `23:00`) ONLY for the local user.
+    /// Zero-allocation fast path returning `(free_hours_out_of_24, has_specific_event)` for the
+    /// local user on `day` of the active calendar month (avoids ~1,500 heap allocations/frame).
+    #[must_use]
+    pub fn count_personal_day_free_hours(&self, day: u32) -> (usize, bool) {
+        let year = self.calendar_year;
+        let month = self.calendar_month;
+        let uid = self.local_user.id.as_str();
+        let day_code = Self::day_of_week_code(year, month, day);
+        let date_prefix = format!("{year:04}-{month:02}-{day:02}");
+        let mut busy_mask = 0_u32;
+
+        for h in self
+            .horarios_semanales
+            .iter()
+            .filter(|h| h.id_usuario == uid)
+        {
+            if h.includes_day(day_code) {
+                let h_start = parse_hhmm_to_minutes(&h.hora_inicio);
+                let h_end = parse_hhmm_to_minutes(&h.hora_fin);
+                for hour in 0..24_u32 {
+                    if hour * 60 < h_end && (hour + 1) * 60 > h_start {
+                        busy_mask |= 1_u32 << hour;
+                    }
+                }
+            }
+        }
+
+        let mut has_specific = false;
+        for f in self.fechas_ocupadas.iter().filter(|f| f.id_usuario == uid) {
+            let s = f.fecha_inicio.split_whitespace().next().unwrap_or("");
+            let e = f.fecha_fin.split_whitespace().next().unwrap_or(s);
+            if date_prefix.as_str() >= s && date_prefix.as_str() <= e {
+                has_specific = true;
+                for hour in 0..24_u32 {
+                    if (busy_mask & (1_u32 << hour)) == 0
+                        && busy_block_overlaps_date_slot(
+                            &f.fecha_inicio,
+                            &f.fecha_fin,
+                            &date_prefix,
+                            hour * 60,
+                            (hour + 1) * 60,
+                        )
+                    {
+                        busy_mask |= 1_u32 << hour;
+                    }
+                }
+            }
+        }
+
+        let free_hours = 24_usize.saturating_sub(busy_mask.count_ones() as usize);
+        (free_hours, has_specific)
+    }
+
+    /// Zero-allocation fast path counting how many of the 24 hours on `(year, month, day)` are
+    /// simultaneously free for all `members` (used by the shared availability calendar grid).
+    #[must_use]
+    pub fn count_members_day_free_hours(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+        members: &[(&str, &str)],
+    ) -> usize {
+        let day_code = Self::day_of_week_code(year, month, day);
+        let date_prefix = format!("{year:04}-{month:02}-{day:02}");
+        let mut busy_mask = 0_u32;
+
+        for &(uid, _) in members {
+            if busy_mask == 0x00FF_FFFF {
+                return 0;
+            }
+            for h in self
+                .horarios_semanales
+                .iter()
+                .filter(|h| h.id_usuario == uid)
+            {
+                if h.includes_day(day_code) {
+                    let h_start = parse_hhmm_to_minutes(&h.hora_inicio);
+                    let h_end = parse_hhmm_to_minutes(&h.hora_fin);
+                    for hour in 0..24_u32 {
+                        if hour * 60 < h_end && (hour + 1) * 60 > h_start {
+                            busy_mask |= 1_u32 << hour;
+                        }
+                    }
+                }
+            }
+            for f in self.fechas_ocupadas.iter().filter(|f| f.id_usuario == uid) {
+                let s = f.fecha_inicio.split_whitespace().next().unwrap_or("");
+                let e = f.fecha_fin.split_whitespace().next().unwrap_or(s);
+                if date_prefix.as_str() >= s && date_prefix.as_str() <= e {
+                    for hour in 0..24_u32 {
+                        if (busy_mask & (1_u32 << hour)) == 0
+                            && busy_block_overlaps_date_slot(
+                                &f.fecha_inicio,
+                                &f.fecha_fin,
+                                &date_prefix,
+                                hour * 60,
+                                (hour + 1) * 60,
+                            )
+                        {
+                            busy_mask |= 1_u32 << hour;
+                        }
+                    }
+                }
+            }
+        }
+        24_usize.saturating_sub((busy_mask & 0x00FF_FFFF).count_ones() as usize)
+    }
+
+    /// Computes the personal hourly breakdown (`00:00` to `24:00`) ONLY for the local user.
     #[must_use]
     pub fn compute_personal_day_hourly_breakdown(&self, day: u32) -> Vec<HourlySlotBreakdown> {
         let members = [(self.local_user.id.as_str(), self.local_user.nombre.as_str())];

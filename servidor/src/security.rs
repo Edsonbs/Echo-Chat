@@ -261,6 +261,59 @@ pub fn is_safe_storage_filename(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
 }
 
+/// Constant-time byte slice equality check (mitigates timing side-channels on 2FA verification hashes).
+#[must_use]
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Validates a 64-character lowercase/uppercase hex string (SHA-256 digest or X25519 public key).
+#[must_use]
+pub fn is_valid_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates an avatar/group photo field so modified clients CANNOT inject arbitrary external URLs
+/// (blocks SSRF, IP-grabbing tracking pixels, and path traversal).
+/// Accepts only: empty string, `#RRGGBB` hex color, or `/api/v1/avatars/av_<safe>.png`.
+pub fn validate_safe_avatar_or_color(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+    {
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(fname) = trimmed.strip_prefix("/api/v1/avatars/") {
+        if fname.starts_with("av_") && fname.ends_with(".png") && is_safe_storage_filename(fname) {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err("Foto o color inválido: solo se permiten colores #RRGGBB o avatares subidos al servidor.")
+}
+
+/// Validates a presence status identifier against the static catalog.
+pub fn validate_status_id(status: &str) -> Result<&'static str, &'static str> {
+    match status.trim() {
+        "est_online" => Ok("est_online"),
+        "est_spatial" => Ok("est_spatial"),
+        "est_idle" => Ok("est_idle"),
+        "est_dnd" => Ok("est_dnd"),
+        "est_offline" => Ok("est_offline"),
+        _ => Err("Estado de presencia inválido."),
+    }
+}
+
 /// Validates uploaded avatar bytes via real image decoding, center-crops to square,
 /// resizes to max `256x256` RGBA, and re-encodes as clean PNG (neutralizing polyglots & EXIF leaks).
 pub fn sanitize_avatar_image(raw_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {

@@ -19,9 +19,10 @@ use crate::models::{
 };
 use crate::schema::{run_schema_migrations, seed_static_catalogs, SERVER_SCHEMA_DDL};
 use crate::security::{
-    dummy_password_check, generate_session_token, generate_verification_code, hash_password,
-    hash_token, is_valid_timeout_duration, validate_display_name, validate_handle,
-    validate_password, validate_popular_email, MAX_DELETE_MESSAGE_SECS, MAX_MESSAGE_LEN,
+    constant_time_eq_bytes, dummy_password_check, generate_session_token,
+    generate_verification_code, hash_password, hash_token, is_valid_timeout_duration,
+    validate_display_name, validate_handle, validate_password, validate_popular_email,
+    validate_safe_avatar_or_color, validate_status_id, MAX_DELETE_MESSAGE_SECS, MAX_MESSAGE_LEN,
     SESSION_LIFETIME_DAYS, VERIFICATION_CODE_TTL_SECS,
 };
 
@@ -114,7 +115,8 @@ impl ServerDb {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA cache_size = -16000;
-             PRAGMA temp_store = MEMORY;",
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 67108864;",
         )
         .map_err(|e| format!("failed to configure SQLite PRAGMAs: {e}"))?;
         conn.execute_batch(SERVER_SCHEMA_DDL)
@@ -122,6 +124,15 @@ impl ServerDb {
         run_schema_migrations(&conn);
         seed_static_catalogs(&conn)
             .map_err(|e| format!("failed to seed static lookup catalogs: {e}"))?;
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let _ = conn.execute(
+            "DELETE FROM CODIGOS_VERIFICACION WHERE expira_en <= ?1",
+            params![now_str],
+        );
+        let _ = conn.execute(
+            "DELETE FROM SESIONES WHERE revocado = 1 OR expira_en <= ?1",
+            params![now_str],
+        );
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -159,11 +170,10 @@ impl ServerDb {
         let clean_bio = descripcion
             .map(|b| b.trim().chars().take(240).collect::<String>())
             .filter(|b| !b.is_empty());
-        let avatar = url_foto_perfil
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 160)
-            .unwrap_or("#6366F1")
-            .to_owned();
+        let avatar = match url_foto_perfil.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => validate_safe_avatar_or_color(raw).map_err(ApiError::bad_request)?,
+            None => "#6366F1".to_owned(),
+        };
 
         let pw_hash = hash_password(contrasena).map_err(ApiError::internal)?;
         let payload = PendingRegisterPayload {
@@ -379,7 +389,7 @@ impl ServerDb {
         }
 
         let provided_hash = hash_token(&format!("{clean_id}:{clean_code}"));
-        if provided_hash != expected_hash {
+        if !constant_time_eq_bytes(provided_hash.as_bytes(), expected_hash.as_bytes()) {
             let _ = conn.execute(
                 "UPDATE CODIGOS_VERIFICACION SET intentos = intentos + 1 WHERE id = ?1",
                 params![clean_id],
@@ -586,8 +596,10 @@ impl ServerDb {
         let clean_name = validate_display_name(nombre).map_err(ApiError::bad_request)?;
         let clean_handle = validate_handle(id_publico).map_err(ApiError::bad_request)?;
         let clean_email = validate_popular_email(correo).map_err(ApiError::bad_request)?;
+        let clean_status = validate_status_id(estado_id).map_err(ApiError::bad_request)?;
         let clean_bio: String = descripcion.trim().chars().take(240).collect();
-        let clean_photo: String = url_foto_perfil.trim().chars().take(160).collect();
+        let clean_photo =
+            validate_safe_avatar_or_color(url_foto_perfil).map_err(ApiError::bad_request)?;
         let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
         let conn = self.lock_conn()?;
@@ -615,7 +627,7 @@ impl ServerDb {
                 clean_handle,
                 clean_email,
                 clean_bio,
-                estado_id,
+                clean_status,
                 clean_photo,
                 now_str,
                 actor_id
@@ -673,11 +685,12 @@ impl ServerDb {
     }
 
     pub fn update_usuario_estado(&self, actor_id: &str, estado_id: &str) -> DbResult<()> {
+        let clean_status = validate_status_id(estado_id).map_err(ApiError::bad_request)?;
         let conn = self.lock_conn()?;
         let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         conn.execute(
             "UPDATE USUARIOS SET estado = ?1, ultima_conexion = ?2 WHERE id = ?3",
-            params![estado_id, now_str, actor_id],
+            params![clean_status, now_str, actor_id],
         )
         .map_err(|_| ApiError::bad_request("Estado inválido."))?;
         Ok(())
@@ -856,8 +869,13 @@ impl ServerDb {
                 .find(|uid| uid.as_str() != actor_id)
                 .ok_or_else(|| ApiError::bad_request("Debes elegir un contacto para el chat 1 a 1."))?;
 
-            // Verify target user exists
+            // Verify target user exists AND is an accepted friend (prevents unsolicited DM spam via modified client)
             let _ = query_usuario_by_id(&conn, other_id)?;
+            if !are_friends(&conn, actor_id, other_id) {
+                return Err(ApiError::forbidden(
+                    "Solo puedes iniciar un chat directo con usuarios que sean tus amigos.",
+                ));
+            }
 
             let existing: Option<String> = conn
                 .query_row(
@@ -908,7 +926,13 @@ impl ServerDb {
 
         let mut unique_members = vec![actor_id.to_owned()];
         for uid in participant_ids {
-            if !unique_members.contains(uid) && query_usuario_by_id(&conn, uid).is_ok() {
+            if unique_members.len() >= 100 {
+                break;
+            }
+            if !unique_members.contains(uid)
+                && are_friends(&conn, actor_id, uid)
+                && query_usuario_by_id(&conn, uid).is_ok()
+            {
                 unique_members.push(uid.clone());
             }
         }
@@ -992,7 +1016,11 @@ impl ServerDb {
 
         let rows = stmt
             .query_map(params![conversacion_id], |row| {
-                let usuario = map_usuario_row(row)?;
+                let mut usuario = map_usuario_row(row)?;
+                // Never leak other users' private email addresses
+                if usuario.id != actor_id {
+                    usuario.correo.clear();
+                }
                 Ok(ParticipanteDto {
                     usuario,
                     fecha_union: row.get(10)?,
@@ -1016,6 +1044,18 @@ impl ServerDb {
         url_foto: &str,
     ) -> DbResult<()> {
         let conn = self.lock_conn()?;
+        let is_group: bool = conn
+            .query_row(
+                "SELECT id_propietario IS NOT NULL FROM CONVERSACION WHERE id = ?1",
+                params![conversacion_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !is_group {
+            return Err(ApiError::forbidden(
+                "Solo se pueden editar propiedades de conversaciones de grupo.",
+            ));
+        }
         let role = resolve_group_role(&conn, conversacion_id, actor_id)?;
         if role != "rol_owner" && role != "rol_admin" {
             return Err(ApiError::forbidden(
@@ -1028,12 +1068,14 @@ impl ServerDb {
                 "El nombre del grupo no puede estar vacío.",
             ));
         }
+        let clean_photo =
+            validate_safe_avatar_or_color(url_foto).map_err(ApiError::bad_request)?;
         conn.execute(
             "UPDATE CONVERSACION SET nombre = ?1, descripcion = ?2, url_foto = ?3 WHERE id = ?4",
             params![
                 clean_name,
                 descripcion.trim().chars().take(240).collect::<String>(),
-                url_foto.trim().chars().take(160).collect::<String>(),
+                clean_photo,
                 conversacion_id
             ],
         )
@@ -1055,6 +1097,23 @@ impl ServerDb {
             ));
         }
         let _ = query_usuario_by_id(&conn, target_user_id)?;
+        if !are_friends(&conn, actor_id, target_user_id) {
+            return Err(ApiError::forbidden(
+                "Solo puedes añadir a un grupo a usuarios que sean tus amigos.",
+            ));
+        }
+        let member_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM PARTICIPANTES WHERE id_conversacion = ?1",
+                params![conversacion_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if member_count >= 100 {
+            return Err(ApiError::bad_request(
+                "El grupo ha alcanzado el límite máximo de 100 miembros.",
+            ));
+        }
         let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let tx = conn
             .transaction()
@@ -1388,6 +1447,26 @@ impl ServerDb {
             }
         }
 
+        // If the message embeds an attachment descriptor (`ATTACHMENT|...`), verify the referenced
+        // attachment ID actually belongs to THIS conversation (prevents cross-conversation attachment spoofing).
+        if trimmed.starts_with("ATTACHMENT|") {
+            let Some(aid) = extract_attachment_id_from_content(trimmed) else {
+                return Err(ApiError::bad_request("Referencia de adjunto inválida."));
+            };
+            let att_conv: Option<String> = conn
+                .query_row(
+                    "SELECT id_conversacion FROM ADJUNTOS WHERE archivo_id = ?1",
+                    params![aid],
+                    |r| r.get(0),
+                )
+                .ok();
+            if att_conv.as_deref() != Some(conversacion_id) {
+                return Err(ApiError::forbidden(
+                    "El adjunto referenciado no pertenece a esta conversación.",
+                ));
+            }
+        }
+
         let msg_id = format!("msg_{}", Uuid::now_v7().simple());
         let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
@@ -1451,6 +1530,80 @@ impl ServerDb {
                 },
             )
             .map_err(|_| ApiError::internal("Error recuperando mensaje guardado."))?;
+
+        Ok(dto)
+    }
+
+    /// Persists an authoritative server-generated call duration log entry (`CALL_LOG|<secs>|<peak>`)
+    /// into `MENSAJES` when a multi-participant call ends (drops from `>= 2` to `<= 1`).
+    pub fn insert_call_log_message(
+        &self,
+        actor_id: &str,
+        conversacion_id: &str,
+        duration_secs: u64,
+        peak_participants: usize,
+    ) -> DbResult<MensajeDto> {
+        let conn = self.lock_conn()?;
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO TIPO_MENSAJE (id, nombre, descripcion)
+             VALUES ('tipo_llamada', 'Llamada', 'Registro automático de duración de llamada')",
+            [],
+        );
+
+        let author_id = if ensure_participant(&conn, conversacion_id, actor_id).is_ok() {
+            actor_id.to_owned()
+        } else {
+            conn.query_row(
+                "SELECT id_usuario FROM PARTICIPANTES WHERE id_conversacion = ?1 LIMIT 1",
+                params![conversacion_id],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|_| ApiError::not_found("Conversación sin participantes."))?
+        };
+
+        let msg_id = format!("msg_{}", Uuid::now_v7().simple());
+        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let body = format!("CALL_LOG|{}|{}", duration_secs.max(1), peak_participants.max(2));
+
+        conn.execute(
+            "INSERT INTO MENSAJES (id, id_autor, id_conversacion, contenido, fecha_envio, id_mensaje_respondido, id_tipo_mensaje)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'tipo_llamada')",
+            params![msg_id, author_id, conversacion_id, body, now_str],
+        )
+        .map_err(|_| ApiError::internal("Error guardando registro de llamada."))?;
+
+        let dto = conn
+            .query_row(
+                "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
+                        m.contenido, m.fecha_envio, m.id_mensaje_respondido,
+                        ur.nombre, mr.contenido, m.id_tipo_mensaje, tm.nombre
+                   FROM MENSAJES m
+                   JOIN USUARIOS u ON u.id = m.id_autor
+                   JOIN TIPO_MENSAJE tm ON tm.id = m.id_tipo_mensaje
+                   LEFT JOIN MENSAJES mr ON mr.id = m.id_mensaje_respondido
+                   LEFT JOIN USUARIOS ur ON ur.id = mr.id_autor
+                  WHERE m.id = ?1",
+                params![msg_id],
+                |row| {
+                    let body_val: String = row.get(5)?;
+                    Ok(MensajeDto {
+                        id: row.get(0)?,
+                        id_autor: row.get(1)?,
+                        autor_nombre: row.get(2)?,
+                        autor_id_publico: row.get(3)?,
+                        id_conversacion: row.get(4)?,
+                        contenido: body_val,
+                        fecha_envio: row.get(6)?,
+                        id_mensaje_respondido: row.get(7)?,
+                        respuesta_autor_nombre: row.get(8)?,
+                        respuesta_contenido_preview: row.get(9)?,
+                        id_tipo_mensaje: row.get(10)?,
+                        tipo_mensaje_nombre: row.get(11)?,
+                        etiquetas_cluster: Vec::new(),
+                    })
+                },
+            )
+            .map_err(|_| ApiError::internal("Error recuperando registro de llamada."))?;
 
         Ok(dto)
     }
@@ -1992,6 +2145,18 @@ impl ServerDb {
         }
         let id = format!("hor_{}", Uuid::now_v7().simple());
         let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM HORARIOS_SEMANALES WHERE id_usuario = ?1",
+                params![actor_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if count >= 40 {
+            return Err(ApiError::bad_request(
+                "Has alcanzado el límite máximo de 40 horarios recurrentes.",
+            ));
+        }
         conn.execute(
             "INSERT INTO HORARIOS_SEMANALES (id, id_usuario, nombre_horario, dias_semana, hora_inicio, hora_fin)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2299,14 +2464,32 @@ fn query_amigos(conn: &Connection, user_id: &str) -> DbResult<Vec<AmigoDto>> {
         .map_err(|_| ApiError::internal("Error leyendo amigos."))?;
     let rows = stmt
         .query_map(params![user_id], |row| {
+            let mut amigo = map_usuario_row(row)?;
+            // Protect friends' private email addresses from being exposed in client sync payloads
+            amigo.correo.clear();
             Ok(AmigoDto {
-                amigo: map_usuario_row(row)?,
+                amigo,
                 fecha_inicio: row.get(10)?,
             })
         })
         .map_err(|_| ApiError::internal("Error mapeando amigos."))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|_| ApiError::internal("Error recolectando amigos."))
+}
+
+fn are_friends(conn: &Connection, u1: &str, u2: &str) -> bool {
+    if u1 == u2 {
+        return true;
+    }
+    conn.query_row(
+        "SELECT 1 FROM AMIGOS
+          WHERE (id_usuario_1 = ?1 AND id_usuario_2 = ?2)
+             OR (id_usuario_1 = ?2 AND id_usuario_2 = ?1)
+          LIMIT 1",
+        params![u1, u2],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
 }
 
 fn query_solicitudes_pendientes(conn: &Connection, user_id: &str) -> DbResult<Vec<SolicitudDto>> {

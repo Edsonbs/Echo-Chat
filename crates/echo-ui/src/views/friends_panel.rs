@@ -3,8 +3,9 @@
 //! Full management of incoming requests, outgoing requests, friend directory, and direct chat creation.
 
 use iced::widget::{
-    button, column, container, horizontal_rule, row, scrollable, text, text_input, Space,
+    column, container, horizontal_rule, row, scrollable, text, text_input, Space,
 };
+use crate::tactile_button::button;
 use iced::{Alignment, Color, Element, Length};
 
 use crate::icons::Icon;
