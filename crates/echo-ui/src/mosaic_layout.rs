@@ -290,15 +290,26 @@ where
                 .zip(tree.children.iter())
                 .zip(layout.children())
             {
-                child.as_widget().draw(
-                    child_tree,
-                    renderer,
-                    theme,
-                    style,
-                    child_layout,
-                    cursor,
-                    &clip_rect,
-                );
+                // Clip every individual tile strictly to its own animated bounds so zoomed
+                // cover previews (e.g. 16:9 blurred screen shares in narrower tiles) can NEVER
+                // bleed outside their tile rectangle over other participants!
+                let Some(tile_clip) = child_layout.bounds().intersection(&clip_rect) else {
+                    continue;
+                };
+                if tile_clip.width < 1.0 || tile_clip.height < 1.0 {
+                    continue;
+                }
+                renderer.with_layer(tile_clip, |renderer| {
+                    child.as_widget().draw(
+                        child_tree,
+                        renderer,
+                        theme,
+                        style,
+                        child_layout,
+                        cursor,
+                        &tile_clip,
+                    );
+                });
             }
         });
     }

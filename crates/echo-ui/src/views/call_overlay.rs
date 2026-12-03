@@ -2,16 +2,17 @@
 
 use iced::widget::{column, container, row, text, Space};
 use crate::tactile_button::button;
-use iced::{Alignment, Color, Element, Length};
+use iced::{Alignment, Element, Length};
 
 use crate::icons::Icon;
 use crate::message::EchoUiMessage;
 use crate::state::{CallSessionPhase, EchoUiState};
 use crate::theme::{
-    avatar_circle_style, danger_pill_button_style, emerald_pill_button_style, modal_backdrop_style,
+    danger_pill_button_style, emerald_pill_button_style, modal_backdrop_style,
     modal_card_style, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC, ACCENT_RESONANCE_CYAN, TEXT_MUTED,
     TEXT_PRIMARY,
 };
+use crate::views::render_user_avatar;
 
 /// Renders the incoming call ringing dialog (while harmonic ringtone plays) or outgoing ringing overlay.
 #[must_use]
@@ -20,6 +21,7 @@ pub fn render_call_ringing_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
 
     match &state.call_phase {
         CallSessionPhase::IncomingRinging {
+            caller_id,
             caller_name,
             caller_avatar,
             with_video,
@@ -32,6 +34,13 @@ pub fn render_call_ringing_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
                 .take(2)
                 .collect::<String>()
                 .to_uppercase();
+            let resolved_avatar = caller_avatar.as_deref().or_else(|| {
+                state
+                    .todos_usuarios
+                    .iter()
+                    .find(|u| u.id == *caller_id)
+                    .and_then(|u| u.url_foto_perfil.as_deref())
+            });
 
             let call_label = if *with_video {
                 format!("Videollamada entrante ({audio_mode} P2P cifrada)")
@@ -41,13 +50,7 @@ pub fn render_call_ringing_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
 
             let card = container(
                 column![
-                    container(text(initials).size(24).color(Color::WHITE))
-                        .width(Length::Fixed(72.0))
-                        .height(Length::Fixed(72.0))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .clip(true)
-                        .style(avatar_circle_style(caller_avatar.as_deref())),
+                    render_user_avatar(state, resolved_avatar, initials, 72.0, 24),
                     text(caller_name).size(20).color(TEXT_PRIMARY),
                     text(call_label).size(13).color(ACCENT_RESONANCE_CYAN),
                     text("Puedes unirte con micrófono y elegir tu cámara (o sin cámara) al entrar.")

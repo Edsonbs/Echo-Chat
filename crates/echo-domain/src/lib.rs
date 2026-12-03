@@ -265,6 +265,20 @@ mod tests {
         assert!(cue.azimuth_radians > 1.5 && cue.azimuth_radians < 1.6);
         assert!(cue.itd_seconds > 0.0);
         assert!(cue.gain_attenuation < 1.0 && cue.gain_attenuation > 0.1);
+
+        // Even at maximum corner-to-corner 3D radar separation (~21.2 m), voice must stay clearly audible
+        let far_corner = Position3D::try_new(room_id, 15.0, 0.0, 15.0)?;
+        let far_cue = compute_binaural_cue(
+            listener,
+            ListenerOrientation::default(),
+            far_corner,
+            RoomAcoustics::default(),
+        );
+        assert!(
+            far_cue.gain_attenuation >= 0.35 && far_cue.gain_attenuation < cue.gain_attenuation,
+            "far 3D corner should feel distant yet remain clearly audible (got {})",
+            far_cue.gain_attenuation
+        );
         Ok(())
     }
 

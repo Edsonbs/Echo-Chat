@@ -380,21 +380,22 @@ impl EchoApiClient {
         Self::parse_json_response(resp).await
     }
 
-    /// Uploads a profile avatar image from disk and returns its server URL.
+    /// Uploads pre-normalized avatar image bytes and returns its server URL.
     ///
     /// # Errors
     ///
-    /// Returns an error if file reading or upload fails.
-    pub async fn upload_avatar(&self, path: &Path) -> Result<UploadAvatarResponse, String> {
+    /// Returns an error if authentication or upload fails.
+    pub async fn upload_avatar_bytes(
+        &self,
+        bytes: Vec<u8>,
+        file_name: &str,
+    ) -> Result<UploadAvatarResponse, String> {
         let auth = self.auth_header()?;
-        let bytes = tokio::fs::read(path)
-            .await
-            .map_err(|e| format!("No se pudo leer la imagen: {e}"))?;
-        let fname = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("avatar.png")
-            .to_owned();
+        let fname = if file_name.trim().is_empty() {
+            "avatar.png".to_owned()
+        } else {
+            file_name.to_owned()
+        };
         let part = Part::bytes(bytes).file_name(fname);
         let form = Form::new().part("file", part);
         let url = format!("{}/api/v1/avatars", self.base_url);
@@ -407,6 +408,22 @@ impl EchoApiClient {
             .await
             .map_err(|e| format!("Error subiendo foto de perfil: {e}"))?;
         Self::parse_json_response(resp).await
+    }
+
+    /// Uploads a profile avatar image from disk and returns its server URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if file reading or upload fails.
+    pub async fn upload_avatar(&self, path: &Path) -> Result<UploadAvatarResponse, String> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| format!("No se pudo leer la imagen: {e}"))?;
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("avatar.png");
+        self.upload_avatar_bytes(bytes, fname).await
     }
 
     /// Downloads an avatar or attachment image/file from the server into bytes.

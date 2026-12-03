@@ -1,8 +1,7 @@
 //! Redesigned Echo Glass Call Interface:
 //! - Minimal top bar with spring-animated 2D / 3D pill switch & collapsible 3D Spatial Room toggle
 //! - Dynamic Discord-style spring-animated participant mosaic (`AnimatedMosaicLayout`) with:
-//!   - Dominant avatar-photo background color smoothly transitioning to Echo's bluish tone when speaking
-//!   - Ultra-subtle expanding "echo" ring just outside the circular profile photo while speaking
+//!   - Steady dark-adapted tile surface with a crisp green speaking border strictly around the circular avatar
 //!   - Full-bleed rounded webcam cover tiles with bottom-left name pill & 1-click fullscreen expansion
 //!   - Smooth drop-in from above when new participants join while existing tiles resize & reflow
 //! - Collapsible 3D Spatial POV Radar & Participant column (half-width, smooth `SIDEBAR_GLIDE` spring)
@@ -22,7 +21,7 @@ use crate::icons::Icon;
 use crate::message::{
     ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage, EditableResolutionAxis,
 };
-use crate::mosaic_layout::AnimatedMosaicLayout;
+use crate::mosaic_layout::{compute_mosaic_grid_slots, AnimatedMosaicLayout};
 use crate::physics_widgets::{
     CollapsibleBottomSlide, EdgeHoverZone, EdgeSlideAnchor, EdgeSlideOverlay, MorphPopover,
     MorphPopoverAlign,
@@ -39,9 +38,10 @@ use crate::theme::{
     floating_island_style, ghost_text_button_style, icon_circle_button_style, lerp_color,
     primary_pill_button_style, resonance_card_style, subtle_pill_button_style, subtle_rule_style,
     CallActionTone, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER,
-    ACCENT_RESONANCE_CYAN, AURA_INDIGO, CALL_SPEAKING_TILE_BLUE, INDIGO_400, ISLAND_SURFACE,
+    ACCENT_RESONANCE_CYAN, AURA_INDIGO, INDIGO_400, ISLAND_SURFACE,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_ZINC_500, TOP_NAV_SURFACE, UNREAD_PURPLE_BRIGHT,
 };
+use crate::views::render_user_avatar;
 
 /// Renders the redesigned Call Workspace (`2D` animated mosaic, optional collapsible `3D` POV stage,
 /// and grouped Echo Glass bottom dock that can smoothly hide/show with a bounce to maximize stage space).
@@ -163,16 +163,19 @@ pub fn render_spatial_room_view(state: &EchoUiState) -> Element<'_, EchoUiMessag
         );
     }
 
-    container(
-        stack![main_column, bottom_chevron_overlay]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true)
-    .style(floating_island_style)
-    .into()
+    let mut layers = stack![main_column, bottom_chevron_overlay]
+        .width(Length::Fill)
+        .height(Length::Fill);
+    if let Some(stats_hud) = render_stream_stats_overlay(state, None) {
+        layers = layers.push(stats_hud);
+    }
+
+    container(layers)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(floating_island_style)
+        .into()
 }
 
 // =============================================================================
@@ -478,6 +481,27 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
 
     right_group = right_group.push(
         button(
+            container(Icon::Sliders.view(
+                14.0,
+                if state.show_stream_stats_overlay {
+                    ACCENT_EMERALD_SYNC
+                } else {
+                    TEXT_MUTED
+                },
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(34.0))
+        .height(Length::Fixed(34.0))
+        .padding(0)
+        .style(icon_circle_button_style(state.show_stream_stats_overlay))
+        .on_press(EchoUiMessage::ToggleStreamStatsOverlay),
+    )
+    .push(
+        button(
             container(Icon::Refresh.view(14.0, TEXT_MUTED))
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -614,8 +638,44 @@ fn render_call_center_stage(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
 
 #[allow(clippy::too_many_lines)]
 fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
-    let mut items: Vec<(Rectangle, Element<'_, EchoUiMessage>)> = Vec::new();
-    let total_tiles = state.call_tile_anims.len().max(1);
+    let mut remote_screen_ids: Vec<String> = Vec::new();
+    for uid in state.remote_screen_tiles.keys() {
+        if !remote_screen_ids.contains(uid) {
+            remote_screen_ids.push(uid.clone());
+        }
+    }
+    for uid in state.remote_screen_frames.keys() {
+        if !remote_screen_ids.contains(uid) {
+            remote_screen_ids.push(uid.clone());
+        }
+    }
+    for peer in &state.spatial_avatars {
+        if peer.user_id != state.local_user.id
+            && peer.is_sharing_screen
+            && !remote_screen_ids.contains(&peer.user_id)
+        {
+            remote_screen_ids.push(peer.user_id.clone());
+        }
+    }
+    remote_screen_ids.sort();
+
+    let participant_count = state.spatial_avatars.len().max(1);
+    let local_screen_count = usize::from(state.local_screen_frame.is_some());
+    let expected_total = participant_count + local_screen_count + remote_screen_ids.len();
+    let fallback_slots = compute_mosaic_grid_slots(expected_total, state.mosaic_stage_aspect());
+    let fallback_anim = |slot_idx: usize| {
+        let rect = fallback_slots.get(slot_idx).copied().unwrap_or(Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        });
+        CallTileAnimState::settled(rect)
+    };
+
+    let mut items: Vec<(Rectangle, Element<'_, EchoUiMessage>)> = Vec::with_capacity(expected_total);
+    let total_tiles = state.call_tile_anims.len().max(expected_total).max(1);
+    let mut slot_cursor = 0_usize;
 
     if state.spatial_avatars.is_empty() {
         // Sleek idle self-preview tile ready to start a call
@@ -628,14 +688,8 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
             .call_tile_anims
             .get(local_key)
             .copied()
-            .unwrap_or_else(|| {
-                CallTileAnimState::settled(Rectangle {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1.0,
-                    height: 1.0,
-                })
-            });
+            .unwrap_or_else(|| fallback_anim(slot_cursor));
+        slot_cursor += 1;
         let display_name = if state.local_user.nombre.trim().is_empty() {
             "Tú".to_owned()
         } else {
@@ -664,14 +718,8 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
                 .call_tile_anims
                 .get(&peer.user_id)
                 .copied()
-                .unwrap_or_else(|| {
-                    CallTileAnimState::settled(Rectangle {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 1.0,
-                        height: 1.0,
-                    })
-                });
+                .unwrap_or_else(|| fallback_anim(slot_cursor));
+            slot_cursor += 1;
             let (cam_frame, cam_target) = if is_local {
                 (
                     state.local_webcam_frame.as_ref(),
@@ -690,7 +738,12 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
                     .as_deref()
                     .or(Some(peer.color_hex.as_str()))
             } else {
-                Some(peer.color_hex.as_str())
+                state
+                    .todos_usuarios
+                    .iter()
+                    .find(|u| u.id == peer.user_id)
+                    .and_then(|u| u.url_foto_perfil.as_deref())
+                    .or(Some(peer.color_hex.as_str()))
             };
             let clean_name = peer.nombre.trim_end_matches(" (Tú)");
             let is_deafened = if is_local {
@@ -725,14 +778,8 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
             .call_tile_anims
             .get("__screen_local__")
             .copied()
-            .unwrap_or_else(|| {
-                CallTileAnimState::settled(Rectangle {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1.0,
-                    height: 1.0,
-                })
-            });
+            .unwrap_or_else(|| fallback_anim(slot_cursor));
+        slot_cursor += 1;
         let live_fps = state
             .screen_capture
             .as_ref()
@@ -744,40 +791,14 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
         ));
     }
 
-    let mut remote_screen_ids: Vec<String> = Vec::new();
-    for uid in state.remote_screen_tiles.keys() {
-        if !remote_screen_ids.contains(uid) {
-            remote_screen_ids.push(uid.clone());
-        }
-    }
-    for uid in state.remote_screen_frames.keys() {
-        if !remote_screen_ids.contains(uid) {
-            remote_screen_ids.push(uid.clone());
-        }
-    }
-    for peer in &state.spatial_avatars {
-        if peer.user_id != state.local_user.id
-            && peer.is_sharing_screen
-            && !remote_screen_ids.contains(&peer.user_id)
-        {
-            remote_screen_ids.push(peer.user_id.clone());
-        }
-    }
-    remote_screen_ids.sort();
     for uid in remote_screen_ids {
         let key = format!("__screen_{uid}__");
         let anim = state
             .call_tile_anims
             .get(&key)
             .copied()
-            .unwrap_or_else(|| {
-                CallTileAnimState::settled(Rectangle {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1.0,
-                    height: 1.0,
-                })
-            });
+            .unwrap_or_else(|| fallback_anim(slot_cursor));
+        slot_cursor += 1;
         let peer_name = state
             .spatial_avatars
             .iter()
@@ -825,7 +846,7 @@ fn build_participant_tile<'a>(
     handle: &str,
     display_name: &str,
     avatar_ref: Option<&str>,
-    is_local: bool,
+    _is_local: bool,
     is_muted: bool,
     is_deafened: bool,
     is_locally_muted: bool,
@@ -835,7 +856,7 @@ fn build_participant_tile<'a>(
     total_tiles: usize,
 ) -> Element<'a, EchoUiMessage> {
     let speaking_t = anim.speaking.value().clamp(0.0, 1.0);
-    let right_click_msg = (!is_local).then(|| {
+    let right_click_msg = (!user_id.is_empty()).then(|| {
         EchoUiMessage::OpenContextMenu(ContextMenuTarget::CallParticipant {
             user_id: user_id.to_owned(),
             handle: handle.to_owned(),
@@ -907,7 +928,7 @@ fn build_participant_tile<'a>(
         return area.into();
     }
 
-    // 2. VOICE / AVATAR MODE: Dominant photo color -> Echo bluish speaking tint + subtle expanding echo ring
+    // 2. VOICE / AVATAR MODE: Steady dark-adapted surface + crisp green avatar border when speaking
     let base_color = state.resolve_tile_base_color(avatar_ref);
     let avatar_handle = state.resolve_circular_avatar_handle(avatar_ref).cloned();
     let initials: String = display_name
@@ -937,7 +958,6 @@ fn build_participant_tile<'a>(
         },
         display_name: display_name.to_owned(),
         speaking_t,
-        echo_phase: anim.echo_phase,
         is_muted,
         is_deafened,
         compact_density: total_tiles >= 5,
@@ -997,17 +1017,22 @@ fn build_screen_share_mosaic_tile<'a>(
     label: &str,
     target: CallFullscreenTarget,
 ) -> Element<'a, EchoUiMessage> {
-    let screen_canvas = Canvas::new(RoundedVideoTileCanvas {
-        frame: Some(frame),
-        blur_levels: None,
-        cover_to_contain_t: 1.0,
-        blur_amount: 0.0,
-        is_screen_share: true,
-        speaking_t: 0.0,
-        corner_radius: 20.0,
-    })
+    let screen_canvas = container(
+        Canvas::new(RoundedVideoTileCanvas {
+            frame: Some(frame),
+            blur_levels: None,
+            cover_to_contain_t: 1.0,
+            blur_amount: 0.0,
+            is_screen_share: true,
+            speaking_t: 0.0,
+            corner_radius: 20.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .clip(true);
 
     let live_pill = container(
         row![
@@ -1064,17 +1089,22 @@ fn build_remote_screen_share_mosaic_tile<'a>(
     let t = watch_t.clamp(0.0, 1.0);
     let blur_amount = (1.0 - t).clamp(0.0, 1.0);
 
-    let screen_canvas = Canvas::new(RoundedVideoTileCanvas {
-        frame,
-        blur_levels,
-        cover_to_contain_t: t,
-        blur_amount,
-        is_screen_share: true,
-        speaking_t: 0.0,
-        corner_radius: 20.0,
-    })
+    let screen_canvas = container(
+        Canvas::new(RoundedVideoTileCanvas {
+            frame,
+            blur_levels,
+            cover_to_contain_t: t,
+            blur_amount,
+            is_screen_share: true,
+            speaking_t: 0.0,
+            corner_radius: 20.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .clip(true);
 
     let uid = user_id.to_owned();
     let live_pill = container(
@@ -1343,18 +1373,19 @@ fn render_3d_spatial_side_panel(state: &EchoUiState) -> Element<'_, EchoUiMessag
             .take(2)
             .collect();
 
+        let peer_avatar = state
+            .todos_usuarios
+            .iter()
+            .find(|u| u.id == peer.user_id)
+            .and_then(|u| u.url_foto_perfil.as_deref())
+            .or(Some(peer.color_hex.as_str()));
+
         peers_col = peers_col.push(
             mouse_area(
                 container(
                     column![
                         row![
-                            container(text(initials).size(10).color(Color::WHITE))
-                                .width(Length::Fixed(26.0))
-                                .height(Length::Fixed(26.0))
-                                .align_x(Alignment::Center)
-                                .align_y(Alignment::Center)
-                                .clip(true)
-                                .style(avatar_circle_style(Some(&peer.color_hex))),
+                            render_user_avatar(state, peer_avatar, initials, 26.0, 10),
                             Space::with_width(8),
                             column![
                                 text(&peer.nombre).size(12).color(TEXT_PRIMARY),
@@ -2059,7 +2090,45 @@ pub fn render_active_call_dropdown_overlay(
             ActiveCallDropdown::Microphone => {
                 let (in_sr, in_bits) = state.active_input_audio_fmt;
                 let in_kbps = (u64::from(in_sr) * u64::from(in_bits)) / 1024;
+                let local_uid = state.local_user.id.clone();
+                let mic_pct = state.mic_volume_pct;
                 let mut col = column![].spacing(4);
+                col = col.push(
+                    container(
+                        column![
+                            row![
+                                Icon::Mic.view(12.0, ACCENT_EMERALD_SYNC),
+                                Space::with_width(6),
+                                text("Volumen de mi micrófono").size(11).color(TEXT_PRIMARY),
+                                Space::with_width(Length::Fill),
+                                text(format!("{mic_pct:.0}%"))
+                                    .size(11)
+                                    .color(ACCENT_RESONANCE_CYAN),
+                            ]
+                            .align_y(Alignment::Center),
+                            slider(0.0..=200.0, mic_pct, move |v| {
+                                EchoUiMessage::SetParticipantVolume {
+                                    user_id: local_uid.clone(),
+                                    volume_pct: v,
+                                }
+                            })
+                            .step(1.0_f32),
+                            row![
+                                text("0%").size(9).color(TEXT_ZINC_500),
+                                Space::with_width(Length::Fill),
+                                text("100%").size(9).color(TEXT_ZINC_500),
+                                Space::with_width(Length::Fill),
+                                text("200%").size(9).color(ACCENT_EMERALD_SYNC),
+                            ],
+                        ]
+                        .spacing(4),
+                    )
+                    .padding([7, 9])
+                    .width(Length::Fill)
+                    .clip(true)
+                    .style(call_dock_group_style),
+                );
+                col = col.push(horizontal_rule(1).style(subtle_rule_style));
                 col = col.push(dropdown_option_row(
                     "Predeterminado del sistema",
                     Some("Sigue automáticamente a Windows"),
@@ -2393,7 +2462,6 @@ struct VoiceParticipantTileCanvas {
     initials: String,
     display_name: String,
     speaking_t: f32,
-    echo_phase: f32,
     is_muted: bool,
     is_deafened: bool,
     compact_density: bool,
@@ -2420,18 +2488,14 @@ impl canvas::Program<EchoUiMessage> for VoiceParticipantTileCanvas {
         };
         let tile_path = rounded_rect_path(tile_rect, radius);
 
-        // Smooth transition from user's dominant photo color -> Echo's signature bluish speaking surface
-        let bg = lerp_color(self.base_color, CALL_SPEAKING_TILE_BLUE, self.speaking_t);
+        // Keep the tile rectangle background & border strictly steady (NEVER shift to purple when speaking)
+        let bg = self.base_color;
         frame.fill(&tile_path, bg);
 
-        let idle_border = composite_over(bg, Color::WHITE, 0.10);
-        let speak_border = composite_over(CALL_SPEAKING_TILE_BLUE, AURA_INDIGO, 0.55);
-        let border_col = lerp_color(idle_border, speak_border, self.speaking_t);
+        let tile_border = composite_over(bg, Color::WHITE, 0.10);
         frame.stroke(
             &tile_path,
-            Stroke::default()
-                .with_width(1.0 + 0.6 * self.speaking_t)
-                .with_color(border_col),
+            Stroke::default().with_width(1.0).with_color(tile_border),
         );
 
         // Responsive circular avatar centered gracefully slightly above vertical midpoint
@@ -2444,30 +2508,6 @@ impl canvas::Program<EchoUiMessage> for VoiceParticipantTileCanvas {
         let cx = bounds.width * 0.5;
         let cy = bounds.height * 0.5 - 12.0;
         let center = Point::new(cx, cy);
-
-        // Ultra-subtle expanding "echo" wave ring (~2mm..~8px beyond photo edge, nearly invisible!)
-        if self.speaking_t > 0.03 {
-            let wave_r = avatar_r + 2.0 + self.echo_phase * 7.5;
-            let wave_alpha =
-                (1.0 - self.echo_phase).powf(1.65) * 0.24 * self.speaking_t;
-            if wave_alpha > 0.005 {
-                let echo_ring = Path::circle(center, wave_r);
-                frame.stroke(
-                    &echo_ring,
-                    Stroke::default()
-                        .with_width(1.25)
-                        .with_color(Color::from_rgba(0.56, 0.62, 1.0, wave_alpha)),
-                );
-            }
-            // Delicate resting halo hugging the avatar rim while speaking
-            let rim = Path::circle(center, avatar_r + 2.0);
-            frame.stroke(
-                &rim,
-                Stroke::default()
-                    .with_width(1.2)
-                    .with_color(Color::from_rgba(0.506, 0.549, 0.973, 0.32 * self.speaking_t)),
-            );
-        }
 
         // Draw circular profile photo or crisp initials circle
         if let Some(ref handle) = self.avatar_handle {
@@ -2493,13 +2533,23 @@ impl canvas::Program<EchoUiMessage> for VoiceParticipantTileCanvas {
             });
         }
 
-        // Subtle avatar rim stroke
-        let rim_circle = Path::circle(center, avatar_r);
+        // Speaking indicator: highlight ONLY the circular border of the user's profile picture in vivid green
+        // whenever microphone audio is detected (gated off while muted), and keep a subtle neutral rim otherwise.
+        let speak = if self.is_muted {
+            0.0
+        } else {
+            self.speaking_t.clamp(0.0, 1.0)
+        };
+        let idle_rim = Color::from_rgba(1.0, 1.0, 1.0, 0.16);
+        let speaking_green = Color::from_rgb(0.133, 0.773, 0.369);
+        let rim_color = lerp_color(idle_rim, speaking_green, speak);
+        let rim_width = 1.0 + 2.4 * speak;
+        let rim_circle = Path::circle(center, avatar_r + 0.8 * speak);
         frame.stroke(
             &rim_circle,
             Stroke::default()
-                .with_width(1.0)
-                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
+                .with_width(rim_width)
+                .with_color(rim_color),
         );
 
         // User name centered cleanly right below the circular profile photo
@@ -2623,7 +2673,7 @@ impl canvas::Program<EchoUiMessage> for RoundedVideoTileCanvas<'_> {
             Color::BLACK
         } else {
             let idle_border = Color::from_rgba(1.0, 1.0, 1.0, 0.14);
-            let speak_border = composite_over(CALL_SPEAKING_TILE_BLUE, AURA_INDIGO, 0.72);
+            let speak_border = Color::from_rgb(0.133, 0.773, 0.369);
             lerp_color(idle_border, speak_border, self.speaking_t)
         };
         let border_path = rounded_rect_path(
@@ -2985,4 +3035,228 @@ fn parse_hex_accent(hex: &str) -> Color {
         }
     }
     AURA_INDIGO
+}
+
+/// Optional real-time technical telemetry HUD ("Stats for Nerds") for Call Room & Fullscreen viewer.
+/// Shows exact aligned resolution, capture/encode/decode FPS, encode time (ms), real & peak Mbps,
+/// packet loss %, NACK/PLI counters, and Hardware GPU vs. Software CPU decode status.
+#[must_use]
+pub fn render_stream_stats_overlay<'a>(
+    state: &'a EchoUiState,
+    focus_remote_uid: Option<&'a str>,
+) -> Option<Element<'a, EchoUiMessage>> {
+    if !state.show_stream_stats_overlay {
+        return None;
+    }
+
+    let net = state
+        .p2p
+        .as_ref()
+        .map(|p| p.screen_telemetry())
+        .unwrap_or_default();
+
+    let stat_line = |label: &'static str, value: String, color: Color| -> Element<'a, EchoUiMessage> {
+        row![
+            text(label).size(11).color(TEXT_MUTED),
+            Space::with_width(Length::Fill),
+            text(value).size(11).color(color),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    };
+
+    let mut body = column![
+        row![
+            Icon::Sliders.view(12.0, ACCENT_RESONANCE_CYAN),
+            Space::with_width(6),
+            text("Estadísticas técnicas").size(12).color(Color::WHITE),
+            Space::with_width(Length::Fill),
+            button(
+                container(Icon::Close.view(11.0, TEXT_MUTED))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .padding(0)
+            .style(icon_circle_button_style(false))
+            .on_press(EchoUiMessage::ToggleStreamStatsOverlay),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    ]
+    .spacing(5)
+    .width(Length::Fill);
+
+    // 1. Outbound local screen share stats
+    if let Some(ref scr) = state.screen_capture {
+        let t = scr.telemetry();
+        let enc_color = if t.avg_encode_ms <= 5.0 {
+            ACCENT_EMERALD_SYNC
+        } else if t.avg_encode_ms <= 10.0 {
+            ACCENT_HARMONIC_AMBER
+        } else {
+            ACCENT_CRIMSON
+        };
+        body = body
+            .push(Space::with_height(2))
+            .push(text("EMISIÓN (TU PANTALLA)").size(10).color(ACCENT_RESONANCE_CYAN))
+            .push(stat_line("Motor", truncate_label(&t.backend_label, 34), TEXT_PRIMARY))
+            .push(stat_line(
+                "Resolución exacta",
+                format!("{}×{}", t.encoded_width, t.encoded_height),
+                Color::WHITE,
+            ))
+            .push(stat_line(
+                "FPS captura / codif.",
+                format!("{} / {} FPS", t.capture_fps, t.encoded_fps),
+                ACCENT_EMERALD_SYNC,
+            ))
+            .push(stat_line(
+                "Codificación media",
+                format!("{:.2} ms", t.avg_encode_ms),
+                enc_color,
+            ))
+            .push(stat_line(
+                "Bitrate actual / pico",
+                format!("{:.1} / {:.1} Mbps", net.tx_bitrate_mbps, net.tx_peak_bitrate_mbps),
+                Color::WHITE,
+            ))
+            .push(stat_line(
+                "NACK reenv. / PLI rec.",
+                format!("{} / {}", net.tx_nack_retransmits, net.tx_plis_received),
+                TEXT_PRIMARY,
+            ));
+    }
+
+    // 2. Inbound remote screen share stats
+    let all_dec = state.remote_video_decoder.all_stream_telemetry();
+    let active_remote_entry = if let Some(uid) = focus_remote_uid {
+        all_dec.get(uid).map(|d| (uid.to_owned(), d.clone()))
+    } else {
+        state
+            .remote_screen_tiles
+            .iter()
+            .find(|(_, tile)| tile.is_watching)
+            .and_then(|(uid, _)| all_dec.get(uid).map(|d| (uid.clone(), d.clone())))
+    };
+
+    if let Some((_uid, dec)) = active_remote_entry {
+        let loss_color = if net.packet_loss_pct < 0.5 {
+            ACCENT_EMERALD_SYNC
+        } else if net.packet_loss_pct < 2.5 {
+            ACCENT_HARMONIC_AMBER
+        } else {
+            ACCENT_CRIMSON
+        };
+        let dec_mode_label = if dec.is_hardware_decode {
+            "Hardware GPU (D3D11)".to_owned()
+        } else {
+            "Software CPU".to_owned()
+        };
+        let dec_mode_color = if dec.is_hardware_decode {
+            ACCENT_EMERALD_SYNC
+        } else {
+            ACCENT_HARMONIC_AMBER
+        };
+        body = body
+            .push(Space::with_height(4))
+            .push(text("RECEPCIÓN (STREAM REMOTO)").size(10).color(INDIGO_400))
+            .push(stat_line(
+                "Códec / Resolución",
+                format!("{} • {}×{}", dec.codec_name, dec.width, dec.height),
+                Color::WHITE,
+            ))
+            .push(stat_line("Decodificación", dec_mode_label, dec_mode_color))
+            .push(stat_line(
+                "FPS decodificados",
+                format!("{} FPS", dec.decoded_fps),
+                ACCENT_EMERALD_SYNC,
+            ))
+            .push(stat_line(
+                "Bitrate actual / pico",
+                format!("{:.1} / {:.1} Mbps", net.rx_bitrate_mbps, net.rx_peak_bitrate_mbps),
+                Color::WHITE,
+            ))
+            .push(stat_line(
+                "Pérdida de paquetes",
+                format!("{:.2}%", net.packet_loss_pct),
+                loss_color,
+            ))
+            .push(stat_line(
+                "NACK env. / PLI ped.",
+                format!("{} / {}", net.rx_nacks_sent, net.rx_plis_sent),
+                TEXT_PRIMARY,
+            ));
+    }
+
+    // 3. Hardware capability summary when neither streaming nor watching yet
+    if state.screen_capture.is_none() && all_dec.is_empty() {
+        let gpu = if state.device_config.gpu_nombre.trim().is_empty() {
+            "GPU detectando..."
+        } else {
+            state.device_config.gpu_nombre.as_str()
+        };
+        let dec_mask = echo_media::capture::local_decoder_capability_mask();
+        let mut dec_caps = Vec::new();
+        if (dec_mask & echo_media::capture::CODEC_CAP_AV1) != 0 {
+            dec_caps.push("AV1");
+        }
+        if (dec_mask & echo_media::capture::CODEC_CAP_HEVC) != 0 {
+            dec_caps.push("HEVC");
+        }
+        if (dec_mask & echo_media::capture::CODEC_CAP_H264) != 0 {
+            dec_caps.push("H.264");
+        }
+        body = body
+            .push(Space::with_height(2))
+            .push(stat_line("GPU local", truncate_label(gpu, 28), Color::WHITE))
+            .push(stat_line(
+                "Decodif. HW GPU",
+                dec_caps.join(" · "),
+                ACCENT_EMERALD_SYNC,
+            ))
+            .push(stat_line(
+                "Estado",
+                "Inicia o abre un directo para ver métricas".to_owned(),
+                TEXT_MUTED,
+            ));
+    }
+
+    let card = container(body)
+        .padding([10, 12])
+        .width(Length::Fixed(305.0))
+        .style(|_theme| iced::widget::container::Style {
+            background: Some(iced::Background::Color(Color::from_rgba(
+                0.04, 0.048, 0.075, 0.88,
+            ))),
+            text_color: Some(TEXT_PRIMARY),
+            border: iced::Border {
+                radius: 12.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.50),
+                offset: iced::Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
+            },
+        });
+
+    let top_pad = if focus_remote_uid.is_some() { 14 } else { 58 };
+    Some(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: top_pad as f32,
+                right: 16.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .into(),
+    )
 }

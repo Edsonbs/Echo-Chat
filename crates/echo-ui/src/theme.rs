@@ -402,25 +402,35 @@ pub fn own_message_card_style(_theme: &Theme) -> container::Style {
 }
 
 /// Animated outgoing bubble style smoothly morphing from the composer pill (`t = 0.0`)
-/// into the settled indigo outgoing message bubble (`t = 1.0`) with crisp opaque borders.
+/// into the settled indigo outgoing message bubble (`t = 1.0`) with silky S-curve color,
+/// radius, border, and arc-peaked shadow transitions.
 pub fn sending_flight_bubble_style(t: f32) -> impl Fn(&Theme) -> container::Style {
-    let color_t = (t * 1.25).clamp(0.0, 1.0);
-    let bg = lerp_color(ZINC_900, OWN_MESSAGE_BUBBLE, color_t);
-    let border_col = lerp_color(CARD_BORDER, OWN_MESSAGE_BORDER, color_t);
-    let radius = (22.0 - 4.0 * color_t).clamp(18.0, 22.0);
-    let lift = (1.0 - color_t).clamp(0.0, 1.0);
+    let k = t.clamp(0.0, 1.0);
+    let ease = k * k * (3.0 - 2.0 * k);
+    let bg_rgb = lerp_color(ZINC_900, OWN_MESSAGE_BUBBLE, ease);
+    let bg_alpha = (0.18 + 0.82 * (k / 0.22).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let border_rgb = lerp_color(CARD_BORDER, OWN_MESSAGE_BORDER, ease);
+    let border_alpha = (k / 0.28).clamp(0.0, 1.0);
+    let radius = (22.0 - 4.0 * ease).clamp(18.0, 22.0);
+    let arc_lift = (k * std::f32::consts::PI).sin().clamp(0.0, 1.0);
     move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(bg)),
+        background: Some(Background::Color(Color {
+            a: bg_alpha,
+            ..bg_rgb
+        })),
         text_color: Some(TEXT_PRIMARY),
         border: Border {
-            color: border_col,
+            color: Color {
+                a: border_alpha,
+                ..border_rgb
+            },
             width: 1.0,
             radius: radius.into(),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.36 * lift),
-            offset: Vector::new(0.0, 6.0 * lift),
-            blur_radius: 18.0 * lift,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.34 * arc_lift),
+            offset: Vector::new(0.0, 8.0 * arc_lift),
+            blur_radius: 22.0 * arc_lift,
         },
     }
 }
@@ -968,7 +978,7 @@ pub fn subtle_pill_button_style(
     }
 }
 
-/// Emerald pill button for `Aceptar` actions (`radius: 10px`).
+/// Emerald pill button for `Aceptar` actions and 100%-free calendar days (`radius: 10px`).
 #[must_use]
 pub fn emerald_pill_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let alpha = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
@@ -982,6 +992,27 @@ pub fn emerald_pill_button_style(_theme: &Theme, status: button::Status) -> butt
         text_color: ACCENT_EMERALD_SYNC,
         border: Border {
             color: ACCENT_EMERALD_SYNC,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Amber/yellow pill button for partially-busy calendar days (`radius: 10px`).
+#[must_use]
+pub fn amber_pill_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let alpha = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        0.30
+    } else {
+        0.18
+    };
+    let bg = composite_over(ZINC_900, ACCENT_HARMONIC_AMBER, alpha);
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: ACCENT_HARMONIC_AMBER,
+        border: Border {
+            color: ACCENT_HARMONIC_AMBER,
             width: 1.0,
             radius: 10.0.into(),
         },

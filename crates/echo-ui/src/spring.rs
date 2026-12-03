@@ -79,10 +79,18 @@ impl SpringConfig {
         rest_epsilon: 0.001,
     };
 
-    /// Snappy critically-damped glide for Discord-style mosaic tile drop-ins, resizes, and reflows.
+    /// Smooth critically-damped glide for existing call mosaic tiles resizing & repositioning to make room.
     pub const MOSAIC_TILE: Self = Self {
-        angular_frequency: 19.5,
-        damping_ratio: 0.93,
+        angular_frequency: 17.5,
+        damping_ratio: 0.88,
+        rest_epsilon: 0.000_8,
+    };
+
+    /// Under-damped gravitational drop-in with crisp mini-bounce for newly arriving call
+    /// participants and freshly started screen-share tiles dropping from above into the mosaic.
+    pub const MOSAIC_TILE_DROP: Self = Self {
+        angular_frequency: 17.5,
+        damping_ratio: 0.62,
         rest_epsilon: 0.000_8,
     };
 

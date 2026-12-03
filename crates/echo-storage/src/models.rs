@@ -143,12 +143,16 @@ pub struct SolicitudDetail {
     pub id_publico_solicitante: String,
     /// Requester bio (`USUARIOS.descripcion`).
     pub descripcion_solicitante: Option<String>,
+    /// Requester profile photo URL or color (`USUARIOS.url_foto_perfil`).
+    pub url_foto_solicitante: Option<String>,
     /// Target user ID (`id_solicitado`).
     pub id_solicitado: String,
     /// Target user display name (`USUARIOS.nombre`).
     pub nombre_solicitado: String,
     /// Target user public tag (`USUARIOS.id_publico`).
     pub id_publico_solicitado: String,
+    /// Target profile photo URL or color (`USUARIOS.url_foto_perfil`).
+    pub url_foto_solicitado: Option<String>,
     /// Timestamp when the request was sent (`fecha_envio`).
     pub fecha_envio: String,
 }
@@ -498,28 +502,81 @@ impl ConfiguracionDispositivoRecord {
             heights.push(720);
         }
 
+        let align = self.codec_alignment();
         let ratio = self.aspect_ratio();
-        heights
-            .into_iter()
-            .map(|h| {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let w = if h == native_h {
+        let mut presets: Vec<(u32, u32, String)> = Vec::new();
+        for h in heights {
+            let (w, ah) = Self::align_resolution_with_aspect(
+                if h == native_h {
                     native_w
                 } else {
-                    ((f64::from(h) * ratio).round() as u32).min(native_w)
-                };
-                let label = if h == native_h {
-                    format!("{w}x{h} (Nativa)")
-                } else {
-                    format!("{w}x{h}")
-                };
-                (w, h, label)
-            })
-            .collect()
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        ((f64::from(h) * ratio).round() as u32).min(native_w)
+                    }
+                },
+                h,
+                native_w,
+                native_h,
+                align,
+            );
+            if presets.iter().any(|(pw, ph, _)| *pw == w && *ph == ah) {
+                continue;
+            }
+            let label = if h == native_h {
+                format!("{w}x{ah} (Nativa)")
+            } else {
+                format!("{w}x{ah}")
+            };
+            presets.push((w, ah, label));
+        }
+        presets
+    }
+
+    /// Returns the required hardware macroblock/superblock alignment for the currently selected codec:
+    /// `64` for AV1 (AMD VCN4 superblocks) and `16` for H.264 / H.265 (HEVC).
+    #[must_use]
+    pub fn codec_alignment(&self) -> u32 {
+        if self.codec_preferido.to_ascii_uppercase().contains("AV1") {
+            64
+        } else {
+            16
+        }
+    }
+
+    /// Rounds `(req_w, req_h)` to exact multiples of `align` (16 or 64) while preserving
+    /// `max_w / max_h` aspect ratio and staying within `[640x360 ..= max_w x max_h]`.
+    #[must_use]
+    fn align_resolution_with_aspect(
+        req_w: u32,
+        req_h: u32,
+        max_w: u32,
+        max_h: u32,
+        align: u32,
+    ) -> (u32, u32) {
+        let align_dim = |val: u32, cap: u32, min_val: u32| -> u32 {
+            let cap_aligned = (cap / align) * align;
+            let min_aligned = min_val.div_ceil(align) * align;
+            let rounded = ((val + (align / 2)) / align) * align;
+            let upper = cap_aligned.max(min_aligned);
+            rounded.clamp(min_aligned, upper)
+        };
+        let ah = align_dim(req_h, max_h, 720.min(max_h));
+        let ratio = f64::from(max_w) / f64::from(max_h.max(1));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let aspect_w = (f64::from(ah) * ratio).round() as u32;
+        let base_w = if req_w.abs_diff(aspect_w) <= align {
+            aspect_w
+        } else {
+            req_w
+        };
+        let aw = align_dim(base_w, max_w, 640);
+        (aw, ah)
     }
 
     /// Calculates `(width, height, was_clamped)` when the user edits the Vertical (Height) axis.
-    /// Strictly enforces `720 <= height <= monitor_alto_nativo` (never above the selected monitor's native resolution).
+    /// Strictly enforces `720 <= height <= monitor_alto_nativo` and rounds both axes to exact
+    /// multiples of 16 (or 64 for AV1) preserving the monitor aspect ratio.
     #[must_use]
     pub fn compute_from_height(&self, requested_height: u32) -> (u32, u32, bool) {
         let max_h = self.monitor_alto_nativo.max(720);
@@ -527,28 +584,38 @@ impl ConfiguracionDispositivoRecord {
         let clamped = requested_height < 720 || requested_height > max_h;
         let h = requested_height.clamp(720, max_h);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let w = if h == max_h {
+        let raw_w = if h == max_h {
             max_w
         } else {
             ((f64::from(h) * self.aspect_ratio()).round() as u32).min(max_w)
         };
-        (w, h, clamped)
+        let (aw, ah) = Self::align_resolution_with_aspect(
+            raw_w,
+            h,
+            max_w,
+            max_h,
+            self.codec_alignment(),
+        );
+        (aw, ah, clamped)
     }
 
     /// Calculates `(width, height, was_clamped)` when the user edits the Horizontal (Width) axis.
-    /// Strictly enforces `720p <= resolution <= native` of the currently selected monitor.
+    /// Strictly enforces `720p <= resolution <= native` and rounds both axes to exact
+    /// multiples of 16 (or 64 for AV1) preserving the monitor aspect ratio.
     #[must_use]
     pub fn compute_from_width(&self, requested_width: u32) -> (u32, u32, bool) {
         let max_h = self.monitor_alto_nativo.max(720);
         let max_w = self.monitor_ancho_nativo.max(1280);
         let ratio = self.aspect_ratio();
+        let align = self.codec_alignment();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let raw_h = (f64::from(requested_width) / ratio).round() as u32;
         if raw_h < 720 {
             let (min_w, min_h, _) = self.compute_from_height(720);
             (min_w, min_h, true)
         } else if requested_width > max_w || raw_h > max_h {
-            (max_w, max_h, true)
+            let (aw, ah) = Self::align_resolution_with_aspect(max_w, max_h, max_w, max_h, align);
+            (aw, ah, true)
         } else {
             let h = raw_h.clamp(720, max_h);
             let w = if h == max_h {
@@ -556,7 +623,8 @@ impl ConfiguracionDispositivoRecord {
             } else {
                 requested_width.min(max_w)
             };
-            (w, h, false)
+            let (aw, ah) = Self::align_resolution_with_aspect(w, h, max_w, max_h, align);
+            (aw, ah, false)
         }
     }
 

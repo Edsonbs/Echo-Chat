@@ -126,6 +126,15 @@ pub enum EchoUiMessage {
     /// Looks up a user by `USUARIOS.id` in `./echo_chat.db` and opens their User Profile modal.
     InspectUserById(String),
 
+    /// Opens a user's Profile modal with a pixel-exact shared-element hero-morph from their row
+    /// inside `"Vínculos y Solicitudes"`.
+    InspectFriendListUser {
+        /// User UUID clicked in the list.
+        user_id: String,
+        /// Which section of `"Vínculos y Solicitudes"` the row belongs to.
+        section: crate::state::FriendMorphSection,
+    },
+
     /// Selects a conversation (`CONVERSACION.id`) and reloads its messages & participants from SQLite.
     SelectConversacion(String),
 
@@ -523,8 +532,11 @@ pub enum EchoUiMessage {
     PickProfileAvatarFile,
     /// Callback when a new profile photo is picked in "Mi Perfil".
     ProfileAvatarFilePicked(Option<PathBuf>),
-    /// Callback when an avatar image finishes downloading into the local cache.
-    AvatarCached(String, PathBuf),
+    /// Callback when a new profile photo finishes uploading to `/api/v1/avatars`,
+    /// carrying `(server_avatar_url, clean_png_bytes)` for immediate local caching.
+    ProfileAvatarUploaded(Result<(String, Vec<u8>), String>),
+    /// Callback when an avatar image finishes downloading into the local cache (`None` if download failed).
+    AvatarCached(String, Option<PathBuf>),
     /// Callback when a remote chat attachment finishes downloading into the local cache.
     AttachmentCached(String, PathBuf),
 
@@ -537,10 +549,27 @@ pub enum EchoUiMessage {
     ActiveConvLoaded(String, Result<(Vec<MensajeDto>, Vec<ParticipanteDto>), String>),
     /// Callback after sending a message over the network.
     MessageSentResult(Result<MensajeDto, String>),
+    /// Callback confirming an optimistically inserted text message sent over the network.
+    OptimisticMessageSent {
+        /// Temporary client-side message ID inserted immediately on Enter.
+        optimistic_id: String,
+        /// Conversation ID where the message was sent.
+        conv_id: String,
+        /// Original caption so it can be restored if the send fails.
+        fallback_caption: String,
+        /// Server response.
+        res: Result<MensajeDto, String>,
+    },
+    /// Exact window-space bounds of the composer text input for the active send-flight animation.
+    SendFlightSrcBoundsReady(u64, Option<iced::Rectangle>),
+    /// Exact window-space bounds of the destination outgoing message bubble for the active send-flight animation.
+    SendFlightDstBoundsReady(u64, Option<iced::Rectangle>),
     /// Callback after mutating server state (friends, groups, schedules, profile).
     NetworkActionResult(Result<Option<String>, String>),
     /// Callback after inspecting a remote user profile.
     UserInspectedResult(Result<UsuarioDto, String>),
+    /// Background profile refresh after a locally-cached profile modal already launched its hero-morph.
+    UserInspectedRefreshResult(Result<UsuarioDto, String>),
     /// Periodic 30 Hz realtime tick draining WebSocket packets, P2P audio/video frames, and local capture.
     PollRealtimeTick,
 
@@ -813,6 +842,8 @@ pub enum EchoUiMessage {
     SetCallFullscreenTopEdgeHover(bool),
     /// Toggles True OS Monitor Fullscreen (100% monitor, zero title bar / window chrome).
     ToggleCallOsFullscreen,
+    /// Toggles the optional real-time technical telemetry overlay ("Stats for Nerds") in Call / Fullscreen views.
+    ToggleStreamStatsOverlay,
     /// Callback reporting whether the window was maximized right before entering True OS Monitor Fullscreen.
     EnterCallOsFullscreenChecked(bool),
     /// Shows or hides the Call Room bottom controls dock (`Retransmisión`, `Audio`, `Cámara`, `Controles`) with smooth bounce.

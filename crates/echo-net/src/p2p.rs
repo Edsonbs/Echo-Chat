@@ -1,18 +1,22 @@
 //! Direct Peer-to-Peer (P2P) UDP Media Transport with RFC 5389 STUN NAT traversal,
-//! UDP Hole Punching, and End-to-End Encryption (**X25519 ECDH + ChaCha20-Poly1305 AEAD**).
+//! UDP Hole Punching, 8 MB/4 MB OS socket buffers (`SO_RCVBUF`/`SO_SNDBUF`), leaky-bucket
+//! packet pacing, sliding-window frame reassembly, active NACK fast retransmission + PLI
+//! keyframe recovery, hardware decoder capability negotiation, live network telemetry,
+//! and End-to-End Encryption (**X25519 ECDH + ChaCha20-Poly1305 AEAD**).
 //!
 //! Zero audio, webcam, or screen-share bytes EVER pass through the signaling server!
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tracing::{debug, info};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -30,13 +34,57 @@ pub const PKT_AUDIO_HIFI: u8 = 0x05;
 pub const PKT_SCREEN_AUDIO: u8 = 0x06;
 /// P2P lightweight screen-share preview thumbnail chunk (broadcast on start & every 5 min to all peers).
 pub const PKT_SCREEN_PREVIEW: u8 = 0x07;
-/// P2P opt-in screen-share watch toggle (`[1]` = start watching, `[0]` = stop watching to save bandwidth).
+/// P2P opt-in screen-share watch toggle (`[watching, decoder_caps_mask]`).
 pub const PKT_SCREEN_WATCH: u8 = 0x08;
+/// P2P Picture Loss Indication / decoder codec fallback request (`[failed_codec_wire_id]`).
+pub const PKT_SCREEN_PLI: u8 = 0x09;
+/// P2P Negative Acknowledgement requesting fast retransmission of specific missing UDP chunks
+/// (`[frame_id: u32 le][count: u8][chunk_idx_0: u16 le]...`).
+pub const PKT_SCREEN_NACK: u8 = 0x0A;
 
-/// Maximum unencrypted chunk payload per UDP datagram (safe below standard 1472-byte MTU).
-const MAX_VIDEO_CHUNK_BYTES: usize = 1_340;
+/// Maximum unencrypted video chunk payload per UDP datagram (MTU-safe even over PPPoE/VPN).
+const MAX_VIDEO_CHUNK_BYTES: usize = 1_200;
 /// Maximum unencrypted audio bytes per UDP datagram (strictly MTU-safe).
-const MAX_AUDIO_DATAGRAM_BYTES: usize = 1_260;
+const MAX_AUDIO_DATAGRAM_BYTES: usize = 1_200;
+/// Target OS UDP receive socket buffer (8 MB — prevents kernel drops on 1440p/Ultrawide IDR keyframes).
+const UDP_RECV_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+/// Target OS UDP send socket buffer (4 MB — absorbs high-bitrate IDR bursts cleanly).
+const UDP_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// PLI cooldown so the broadcaster's hardware encoder is never flooded by repeated IDR requests.
+const PLI_COOLDOWN: Duration = Duration::from_millis(500);
+/// Maximum missing chunk indices packed into a single NACK datagram.
+const MAX_NACK_CHUNKS_PER_REQ: usize = 16;
+
+/// Direct zero-hop callback invoked on `echo-p2p-rx` as soon as a complete, gap-checked
+/// screen-share video frame arrives (bypasses UI-thread polling latency completely!).
+pub type ScreenFrameRxSink = Arc<dyn Fn(String, Vec<u8>) + Send + Sync>;
+
+/// Direct zero-hop callback invoked on `echo-p2p-rx` when a remote viewer requests an immediate
+/// IDR keyframe (`PKT_SCREEN_PLI`) or codec step-down.
+pub type ScreenPliRxSink = Arc<dyn Fn() + Send + Sync>;
+
+/// Live real-time P2P screen-share transport telemetry (powers the optional "Stats for Nerds" overlay).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct P2pScreenTelemetry {
+    /// Instantaneous outgoing screen-share bitrate (Mbps, 1-second rolling window).
+    pub tx_bitrate_mbps: f32,
+    /// Peak outgoing screen-share bitrate observed during this session (Mbps).
+    pub tx_peak_bitrate_mbps: f32,
+    /// Instantaneous incoming screen-share bitrate (Mbps, 1-second rolling window).
+    pub rx_bitrate_mbps: f32,
+    /// Peak incoming screen-share bitrate observed during this session (Mbps).
+    pub rx_peak_bitrate_mbps: f32,
+    /// Rolling packet loss percentage on incoming screen-share UDP chunks (`0.0..=100.0`).
+    pub packet_loss_pct: f32,
+    /// Total missing chunks rapidly retransmitted via NACK as broadcaster.
+    pub tx_nack_retransmits: u64,
+    /// Total NACK fast-retransmission requests sent as viewer.
+    pub rx_nacks_sent: u64,
+    /// Total PLI keyframe requests received as broadcaster.
+    pub tx_plis_received: u64,
+    /// Total PLI keyframe requests sent as viewer.
+    pub rx_plis_sent: u64,
+}
 
 /// Decoded media packet received directly from a remote P2P peer.
 #[derive(Debug, Clone)]
@@ -85,51 +133,375 @@ pub enum P2pIncomingMedia {
         /// `true` if the peer is actively watching our stream; `false` if they stopped watching.
         watching: bool,
     },
+    /// Notification that a remote viewer requested an immediate IDR keyframe (PLI recovery).
+    ScreenPliRequested {
+        /// Remote viewer user ID.
+        user_id: String,
+    },
 }
 
-struct PeerCryptoState {
+/// Read-mostly TX peer routing & cipher state (`RwLock` avoids blocking TX behind RX reassembly!).
+#[derive(Clone)]
+struct PeerTxState {
     user_id: String,
+    remote_pubkey_hex: String,
     cipher: ChaCha20Poly1305,
     candidate_addrs: Vec<SocketAddr>,
     verified_addr: Option<SocketAddr>,
-    webcam_reassembly: FrameReassembler,
-    screen_reassembly: FrameReassembler,
-    preview_reassembly: FrameReassembler,
 }
 
-#[derive(Default)]
-struct FrameReassembler {
-    active_frame_id: u32,
+/// RX-side per-peer state (reassemblers + PLI throttle).
+struct PeerRxState {
+    user_id: String,
+    cipher: ChaCha20Poly1305,
+    verified_addr: Option<SocketAddr>,
+    webcam_reassembly: SlidingFrameReassembler,
+    screen_reassembly: SlidingFrameReassembler,
+    preview_reassembly: SlidingFrameReassembler,
+    last_pli_sent: Option<Instant>,
+}
+
+struct InFlightFrame {
     total_chunks: u16,
-    chunks: HashMap<u16, Vec<u8>>,
+    received_count: u16,
+    highest_chunk_seen: u16,
+    chunks: Vec<Option<Vec<u8>>>,
+    first_seen: Instant,
+    last_nack_at: Option<Instant>,
 }
 
-impl FrameReassembler {
-    fn push_chunk(&mut self, frame_id: u32, chunk_idx: u16, total: u16, data: &[u8]) -> Option<Vec<u8>> {
-        if total == 0 || total > 3_072 || chunk_idx >= total {
-            return None;
-        }
-        if frame_id != self.active_frame_id {
-            self.active_frame_id = frame_id;
-            self.total_chunks = total;
-            self.chunks.clear();
-        }
-        self.chunks.insert(chunk_idx, data.to_vec());
-        if self.chunks.len() == usize::from(self.total_chunks) {
-            let mut full = Vec::new();
-            for i in 0..self.total_chunks {
-                if let Some(part) = self.chunks.get(&i) {
-                    full.extend_from_slice(part);
-                } else {
-                    return None;
-                }
-            }
-            self.chunks.clear();
-            Some(full)
-        } else {
-            None
+/// Result of pushing one UDP chunk into `SlidingFrameReassembler`.
+struct ReassemblyStep {
+    complete_frame: Option<Vec<u8>>,
+    needs_pli: bool,
+    nack_request: Option<(u32, Vec<u16>)>,
+    lost_chunks_delta: u64,
+}
+
+/// Multi-slot sliding-window UDP frame reassembler tolerant to packet reordering across
+/// consecutive frames, with active NACK fast-retransmission detection & PLI IDR keyframe gating.
+struct SlidingFrameReassembler {
+    inter_frame_gated: bool,
+    frames: BTreeMap<u32, InFlightFrame>,
+    last_emitted_id: Option<u32>,
+    awaiting_keyframe: bool,
+}
+
+impl SlidingFrameReassembler {
+    fn new(inter_frame_gated: bool) -> Self {
+        Self {
+            inter_frame_gated,
+            frames: BTreeMap::new(),
+            last_emitted_id: None,
+            awaiting_keyframe: inter_frame_gated,
         }
     }
+
+    fn reset_wait_for_keyframe(&mut self) {
+        self.frames.clear();
+        self.last_emitted_id = None;
+        self.awaiting_keyframe = self.inter_frame_gated;
+    }
+
+    fn push_chunk(
+        &mut self,
+        frame_id: u32,
+        chunk_idx: u16,
+        total: u16,
+        data: &[u8],
+    ) -> ReassemblyStep {
+        let empty = ReassemblyStep {
+            complete_frame: None,
+            needs_pli: false,
+            nack_request: None,
+            lost_chunks_delta: 0,
+        };
+        if total == 0 || total > 3_500 || chunk_idx >= total {
+            return empty;
+        }
+
+        // Ignore stale frames already emitted
+        if let Some(last) = self.last_emitted_id {
+            if frame_id <= last && last.wrapping_sub(frame_id) < 10_000 {
+                return empty;
+            }
+        }
+
+        let now = Instant::now();
+        let mut dropped_incomplete = false;
+        let mut lost_chunks_delta = 0_u64;
+
+        // Evict stale incomplete frames (> 110 ms old or > 5 frames behind incoming frame_id;
+        // gives NACK ~2-3 RTTs to recover lost chunks cleanly before falling back to PLI!)
+        let stale_cutoff = frame_id.saturating_sub(5);
+        let stale_ids: Vec<u32> = self
+            .frames
+            .iter()
+            .filter(|(&fid, f)| {
+                fid < stale_cutoff || now.duration_since(f.first_seen) > Duration::from_millis(110)
+            })
+            .map(|(&fid, _)| fid)
+            .collect();
+        for sid in stale_ids {
+            if let Some(evicted) = self.frames.remove(&sid) {
+                lost_chunks_delta +=
+                    u64::from(evicted.total_chunks.saturating_sub(evicted.received_count));
+                dropped_incomplete = true;
+            }
+        }
+
+        // Keep map bounded to at most 6 in-flight frames
+        while self.frames.len() >= 6 && !self.frames.contains_key(&frame_id) {
+            if let Some(oldest_key) = self.frames.keys().next().copied() {
+                if let Some(evicted) = self.frames.remove(&oldest_key) {
+                    lost_chunks_delta +=
+                        u64::from(evicted.total_chunks.saturating_sub(evicted.received_count));
+                    dropped_incomplete = true;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let entry = self.frames.entry(frame_id).or_insert_with(|| InFlightFrame {
+            total_chunks: total,
+            received_count: 0,
+            highest_chunk_seen: 0,
+            chunks: vec![None; usize::from(total)],
+            first_seen: now,
+            last_nack_at: None,
+        });
+
+        if entry.total_chunks != total {
+            return ReassemblyStep {
+                complete_frame: None,
+                needs_pli: dropped_incomplete && self.inter_frame_gated,
+                nack_request: None,
+                lost_chunks_delta,
+            };
+        }
+
+        let idx = usize::from(chunk_idx);
+        if entry.chunks[idx].is_none() {
+            entry.chunks[idx] = Some(data.to_vec());
+            entry.received_count = entry.received_count.saturating_add(1);
+            if chunk_idx > entry.highest_chunk_seen {
+                entry.highest_chunk_seen = chunk_idx;
+            }
+        }
+
+        if dropped_incomplete && self.inter_frame_gated {
+            self.awaiting_keyframe = true;
+        }
+
+        if entry.received_count == entry.total_chunks {
+            if let Some(done) = self.frames.remove(&frame_id) {
+                let total_bytes: usize = done
+                    .chunks
+                    .iter()
+                    .filter_map(|c| c.as_ref().map(Vec::len))
+                    .sum();
+                let mut full = Vec::with_capacity(total_bytes);
+                for part in done.chunks.into_iter().flatten() {
+                    full.extend_from_slice(&part);
+                }
+
+                // Check whether any older incomplete frame is still waiting for NACK recovery
+                let has_older_incomplete = self.frames.keys().any(|&fid| fid < frame_id);
+                let is_kf = is_wire_video_keyframe(&full);
+
+                if is_kf {
+                    // Clean IDR keyframe overrides any older incomplete frames immediately!
+                    let older_ids: Vec<u32> = self
+                        .frames
+                        .keys()
+                        .copied()
+                        .filter(|&fid| fid < frame_id)
+                        .collect();
+                    for oid in older_ids {
+                        if let Some(ev) = self.frames.remove(&oid) {
+                            lost_chunks_delta +=
+                                u64::from(ev.total_chunks.saturating_sub(ev.received_count));
+                        }
+                    }
+                    self.awaiting_keyframe = false;
+                    self.last_emitted_id = Some(frame_id);
+                    return ReassemblyStep {
+                        complete_frame: Some(full),
+                        needs_pli: false,
+                        nack_request: None,
+                        lost_chunks_delta,
+                    };
+                }
+
+                // Drop any older incomplete frames strictly preceding this P-frame
+                let older_ids: Vec<u32> = self
+                    .frames
+                    .keys()
+                    .copied()
+                    .filter(|&fid| fid < frame_id)
+                    .collect();
+                for oid in older_ids {
+                    if let Some(ev) = self.frames.remove(&oid) {
+                        lost_chunks_delta +=
+                            u64::from(ev.total_chunks.saturating_sub(ev.received_count));
+                        dropped_incomplete = true;
+                    }
+                }
+
+                let has_gap = self
+                    .last_emitted_id
+                    .is_some_and(|last| frame_id != last.wrapping_add(1));
+
+                if self.inter_frame_gated
+                    && (self.awaiting_keyframe || has_gap || dropped_incomplete || has_older_incomplete)
+                {
+                    self.awaiting_keyframe = true;
+                    self.last_emitted_id = Some(frame_id);
+                    return ReassemblyStep {
+                        complete_frame: None,
+                        needs_pli: true,
+                        nack_request: None,
+                        lost_chunks_delta,
+                    };
+                }
+
+                self.last_emitted_id = Some(frame_id);
+                return ReassemblyStep {
+                    complete_frame: Some(full),
+                    needs_pli: false,
+                    nack_request: None,
+                    lost_chunks_delta,
+                };
+            }
+        }
+
+        // Active NACK fast-retransmission probe for screen-share streams:
+        // 1) If an older frame (< frame_id) is still missing <= 16 chunks, NACK its missing chunks!
+        // 2) Or if the current frame has a hole at least 2 chunks behind `highest_chunk_seen`, NACK it!
+        let mut nack_request: Option<(u32, Vec<u16>)> = None;
+        if self.inter_frame_gated {
+            // Prioritize oldest incomplete frame first
+            for (&fid, f) in &mut self.frames {
+                let can_nack = f
+                    .last_nack_at
+                    .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(22));
+                if !can_nack {
+                    continue;
+                }
+                let scan_limit = if fid < frame_id {
+                    f.total_chunks
+                } else {
+                    // Tolerate 1-packet natural UDP reordering before NACKing holes in the current frame
+                    f.highest_chunk_seen.saturating_sub(1)
+                };
+                if scan_limit == 0 {
+                    continue;
+                }
+                let mut missing = Vec::new();
+                for ci in 0..scan_limit {
+                    if f.chunks[usize::from(ci)].is_none() {
+                        missing.push(ci);
+                        if missing.len() >= MAX_NACK_CHUNKS_PER_REQ {
+                            break;
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    f.last_nack_at = Some(now);
+                    nack_request = Some((fid, missing));
+                    break;
+                }
+            }
+        }
+
+        let needs_pli = self.inter_frame_gated && (dropped_incomplete || self.awaiting_keyframe);
+        ReassemblyStep {
+            complete_frame: None,
+            needs_pli,
+            nack_request,
+            lost_chunks_delta,
+        }
+    }
+}
+
+/// Checks our compact 7-byte Echo video header (`0xEC`, `codec`, `flags`, ...) or JPEG SOI (`0xFF 0xD8`).
+fn is_wire_video_keyframe(bytes: &[u8]) -> bool {
+    if bytes.len() >= 8 && bytes[0] == 0xEC {
+        return (bytes[2] & 1) != 0;
+    }
+    bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8
+}
+
+fn create_high_throughput_udp_socket() -> Result<UdpSocket, String> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| format!("No se pudo crear socket UDP P2P: {e}"))?;
+    let _ = sock.set_recv_buffer_size(UDP_RECV_BUFFER_BYTES);
+    let _ = sock.set_send_buffer_size(UDP_SEND_BUFFER_BYTES);
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    sock.bind(&SockAddr::from(bind_addr))
+        .map_err(|e| format!("No se pudo enlazar socket UDP P2P: {e}"))?;
+    let udp: UdpSocket = sock.into();
+    let _ = udp.set_read_timeout(Some(Duration::from_millis(25)));
+    Ok(udp)
+}
+
+/// Rolling 1-second bitrate & packet-loss telemetry accumulator.
+struct TelemetryState {
+    window_start: Instant,
+    tx_bytes_window: u64,
+    rx_bytes_window: u64,
+    rx_chunks_ok_window: u64,
+    rx_chunks_lost_window: u64,
+    snapshot: P2pScreenTelemetry,
+}
+
+impl Default for TelemetryState {
+    fn default() -> Self {
+        Self {
+            window_start: Instant::now(),
+            tx_bytes_window: 0,
+            rx_bytes_window: 0,
+            rx_chunks_ok_window: 0,
+            rx_chunks_lost_window: 0,
+            snapshot: P2pScreenTelemetry::default(),
+        }
+    }
+}
+
+impl TelemetryState {
+    fn maybe_roll_window(&mut self) {
+        let elapsed = self.window_start.elapsed().as_secs_f32();
+        if elapsed >= 1.0 {
+            let tx_mbps = (self.tx_bytes_window as f32 * 8.0) / (elapsed * 1_000_000.0);
+            let rx_mbps = (self.rx_bytes_window as f32 * 8.0) / (elapsed * 1_000_000.0);
+            self.snapshot.tx_bitrate_mbps = tx_mbps;
+            if tx_mbps > self.snapshot.tx_peak_bitrate_mbps {
+                self.snapshot.tx_peak_bitrate_mbps = tx_mbps;
+            }
+            self.snapshot.rx_bitrate_mbps = rx_mbps;
+            if rx_mbps > self.snapshot.rx_peak_bitrate_mbps {
+                self.snapshot.rx_peak_bitrate_mbps = rx_mbps;
+            }
+            let total_chunks = self.rx_chunks_ok_window + self.rx_chunks_lost_window;
+            self.snapshot.packet_loss_pct = if total_chunks > 0 {
+                ((self.rx_chunks_lost_window as f32 / total_chunks as f32) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            self.tx_bytes_window = 0;
+            self.rx_bytes_window = 0;
+            self.rx_chunks_ok_window = 0;
+            self.rx_chunks_lost_window = 0;
+            self.window_start = Instant::now();
+        }
+    }
+}
+
+/// Cached transmitted screen-share frame chunks for instant NACK fast retransmission.
+struct CachedTxFrame {
+    total_chunks: u16,
+    chunks: Vec<Vec<u8>>,
 }
 
 /// Active direct P2P UDP media transport session for a voice/video/screen-share call.
@@ -142,11 +514,24 @@ pub struct P2pMediaSession {
     pub public_addr: Option<String>,
     /// Local LAN `ip:port` for ultra-low-latency direct LAN peering.
     pub local_addr: Option<String>,
-    peers: Arc<Mutex<HashMap<String, PeerCryptoState>>>,
-    /// Remote peer user IDs currently watching OUR local screen share (only these receive video + 640 kbps audio!).
-    screen_watchers: Arc<Mutex<HashSet<String>>>,
+    /// Read-mostly TX peer table (shared read lock during high-rate UDP sending!).
+    peers_tx: Arc<RwLock<HashMap<String, PeerTxState>>>,
+    /// RX peer decryption & reassembly state (owned primarily by `echo-p2p-rx`).
+    peers_rx: Arc<Mutex<HashMap<String, PeerRxState>>>,
+    /// Ring cache of the last 6 sent screen-share frames for instant NACK chunk retransmission.
+    tx_screen_cache: Arc<Mutex<BTreeMap<u32, CachedTxFrame>>>,
+    /// Remote peer user IDs currently watching OUR local screen share -> their hardware decoder capability mask.
+    screen_watchers: Arc<Mutex<HashMap<String, u8>>>,
     /// Remote broadcaster user IDs whose screen share WE are currently watching (re-synced via keepalive).
     watching_broadcasters: Arc<Mutex<HashSet<String>>>,
+    /// Local hardware decoder capability bitmask sent inside `PKT_SCREEN_WATCH`.
+    local_decoder_caps: AtomicU8,
+    /// Optional direct zero-hop callback for completed remote screen-share video frames.
+    screen_rx_sink: Arc<RwLock<Option<ScreenFrameRxSink>>>,
+    /// Optional direct zero-hop callback when a remote viewer sends PLI (immediate IDR keyframe!).
+    screen_pli_sink: Arc<RwLock<Option<ScreenPliRxSink>>>,
+    /// Real-time screen-share bitrate, loss %, NACK, and PLI telemetry.
+    telemetry: Arc<Mutex<TelemetryState>>,
     incoming: Arc<Mutex<Vec<P2pIncomingMedia>>>,
     running: Arc<AtomicBool>,
     nonce_counter: AtomicU64,
@@ -154,16 +539,14 @@ pub struct P2pMediaSession {
 }
 
 impl P2pMediaSession {
-    /// Binds an ephemeral local UDP socket, runs a fast STUN discovery probe (non-fatal if offline),
+    /// Binds an ephemeral local UDP socket with 8 MB RX / 4 MB TX buffers, runs a fast STUN probe,
     /// generates an ephemeral X25519 keypair, and starts the background P2P receiver thread.
     ///
     /// # Errors
     ///
     /// Returns an error if binding a local UDP socket fails.
     pub fn start() -> Result<Arc<Self>, String> {
-        let socket = UdpSocket::bind("0.0.0.0:0")
-            .map_err(|e| format!("No se pudo abrir socket UDP P2P: {e}"))?;
-        let _ = socket.set_read_timeout(Some(Duration::from_millis(40)));
+        let socket = create_high_throughput_udp_socket()?;
         let bound_port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
 
         let local_ip = discover_local_lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -177,7 +560,9 @@ impl P2pMediaSession {
         info!(
             local = ?local_addr,
             public = ?public_addr,
-            "Initialized direct E2EE P2P UDP media transport"
+            rx_buf_mb = UDP_RECV_BUFFER_BYTES / (1024 * 1024),
+            tx_buf_mb = UDP_SEND_BUFFER_BYTES / (1024 * 1024),
+            "Initialized high-throughput E2EE P2P UDP media transport (NACK + PLI + Leaky-Bucket)"
         );
 
         let session = Arc::new(Self {
@@ -186,9 +571,15 @@ impl P2pMediaSession {
             public_key_hex,
             public_addr,
             local_addr,
-            peers: Arc::new(Mutex::new(HashMap::new())),
-            screen_watchers: Arc::new(Mutex::new(HashSet::new())),
+            peers_tx: Arc::new(RwLock::new(HashMap::new())),
+            peers_rx: Arc::new(Mutex::new(HashMap::new())),
+            tx_screen_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            screen_watchers: Arc::new(Mutex::new(HashMap::new())),
             watching_broadcasters: Arc::new(Mutex::new(HashSet::new())),
+            local_decoder_caps: AtomicU8::new(0x01),
+            screen_rx_sink: Arc::new(RwLock::new(None)),
+            screen_pli_sink: Arc::new(RwLock::new(None)),
+            telemetry: Arc::new(Mutex::new(TelemetryState::default())),
             incoming: Arc::new(Mutex::new(Vec::new())),
             running: Arc::new(AtomicBool::new(true)),
             nonce_counter: AtomicU64::new(1),
@@ -204,8 +595,43 @@ impl P2pMediaSession {
         Ok(session)
     }
 
-    /// Registers or updates a remote peer's verified STUN/LAN endpoints and X25519 public key,
-    /// immediately deriving their ChaCha20-Poly1305 AEAD key and sending UDP hole-punch packets.
+    /// Returns a live snapshot of screen-share network telemetry (bitrates, packet loss %, NACKs, PLIs).
+    #[must_use]
+    pub fn screen_telemetry(&self) -> P2pScreenTelemetry {
+        let Ok(mut g) = self.telemetry.lock() else {
+            return P2pScreenTelemetry::default();
+        };
+        g.maybe_roll_window();
+        g.snapshot
+    }
+
+    /// Configures this client's probed hardware decoder capability bitmask (`CODEC_CAP_*`)
+    /// so broadcasters automatically negotiate a hardware-decodable codec for us (e.g. HEVC on RTX 2060).
+    pub fn set_local_decoder_caps(&self, caps_mask: u8) {
+        self.local_decoder_caps
+            .store(caps_mask | 0x01, Ordering::Relaxed);
+    }
+
+    /// Registers a direct zero-hop callback for incoming completed screen-share video frames.
+    pub fn set_screen_frame_rx_sink(&self, sink: Option<ScreenFrameRxSink>) {
+        if let Ok(mut g) = self.screen_rx_sink.write() {
+            *g = sink;
+        }
+    }
+
+    /// Registers a direct zero-hop callback invoked immediately when a viewer requests an IDR keyframe.
+    pub fn set_screen_pli_sink(&self, sink: Option<ScreenPliRxSink>) {
+        if let Ok(mut g) = self.screen_pli_sink.write() {
+            *g = sink;
+        }
+    }
+
+    /// Registers or updates a remote peer's verified STUN/LAN endpoints and X25519 public key.
+    ///
+    /// Idempotent for identical `remote_pubkey_hex`: if the peer is already registered with the
+    /// same ephemeral key (e.g. from a reconnect or retry `P2pOffer`), merges any new candidate
+    /// addresses and sends a keepalive punch WITHOUT wiping `verified_addr` or active video reassemblers!
+    /// If the peer reconnected with a brand-new keypair, cleanly replaces both TX and RX cipher state.
     pub fn register_peer(
         &self,
         user_id: &str,
@@ -213,15 +639,11 @@ impl P2pMediaSession {
         local_addr: Option<&str>,
         remote_pubkey_hex: &str,
     ) {
-        let Ok(raw_pub) = hex::decode(remote_pubkey_hex.trim()) else {
+        let trimmed_hex = remote_pubkey_hex.trim();
+        let Ok(raw_pub) = hex::decode(trimmed_hex) else {
             return;
         };
         let Ok(pub_bytes): Result<[u8; 32], _> = raw_pub.try_into() else {
-            return;
-        };
-        let remote_pub = PublicKey::from(pub_bytes);
-        let shared = self.local_secret.diffie_hellman(&remote_pub);
-        let Ok(cipher) = ChaCha20Poly1305::new_from_slice(shared.as_bytes()) else {
             return;
         };
 
@@ -239,28 +661,82 @@ impl P2pMediaSession {
             }
         }
 
-        if let Ok(mut guard) = self.peers.lock() {
+        // Fast idempotent path: same X25519 key -> preserve verified UDP route & live video streams
+        if let Ok(mut guard) = self.peers_tx.write() {
+            if let Some(existing) = guard.get_mut(user_id) {
+                if existing.remote_pubkey_hex.eq_ignore_ascii_case(trimmed_hex) {
+                    for sa in candidates {
+                        if !existing.candidate_addrs.contains(&sa) {
+                            existing.candidate_addrs.push(sa);
+                        }
+                    }
+                    drop(guard);
+                    self.broadcast_encrypted(PKT_KEEPALIVE, b"echo-punch");
+                    return;
+                }
+            }
+        }
+
+        let remote_pub = PublicKey::from(pub_bytes);
+        let shared = self.local_secret.diffie_hellman(&remote_pub);
+        let Ok(cipher_tx) = ChaCha20Poly1305::new_from_slice(shared.as_bytes()) else {
+            return;
+        };
+        let Ok(cipher_rx) = ChaCha20Poly1305::new_from_slice(shared.as_bytes()) else {
+            return;
+        };
+
+        if let Ok(mut guard) = self.peers_tx.write() {
             guard.insert(
                 user_id.to_owned(),
-                PeerCryptoState {
+                PeerTxState {
                     user_id: user_id.to_owned(),
-                    cipher,
+                    remote_pubkey_hex: trimmed_hex.to_owned(),
+                    cipher: cipher_tx,
                     candidate_addrs: candidates,
                     verified_addr: None,
-                    webcam_reassembly: FrameReassembler::default(),
-                    screen_reassembly: FrameReassembler::default(),
-                    preview_reassembly: FrameReassembler::default(),
+                },
+            );
+        }
+        if let Ok(mut guard) = self.peers_rx.lock() {
+            guard.insert(
+                user_id.to_owned(),
+                PeerRxState {
+                    user_id: user_id.to_owned(),
+                    cipher: cipher_rx,
+                    verified_addr: None,
+                    webcam_reassembly: SlidingFrameReassembler::new(false),
+                    screen_reassembly: SlidingFrameReassembler::new(true),
+                    preview_reassembly: SlidingFrameReassembler::new(false),
+                    last_pli_sent: None,
                 },
             );
         }
 
-        // Send immediate UDP hole-punch keepalives to open NAT pinholes
+        self.broadcast_encrypted(PKT_KEEPALIVE, b"echo-punch");
+    }
+
+    /// Returns `true` if `user_id` has an active bidirectional verified UDP endpoint in this P2P session.
+    #[must_use]
+    pub fn has_verified_peer(&self, user_id: &str) -> bool {
+        self.peers_tx
+            .read()
+            .ok()
+            .and_then(|g| g.get(user_id).map(|p| p.verified_addr.is_some()))
+            .unwrap_or(false)
+    }
+
+    /// Sends an immediate encrypted UDP hole-punching keepalive to all registered peers.
+    pub fn punch_keepalive(&self) {
         self.broadcast_encrypted(PKT_KEEPALIVE, b"echo-punch");
     }
 
     /// Removes a peer who hung up from the P2P mesh.
     pub fn remove_peer(&self, user_id: &str) {
-        if let Ok(mut guard) = self.peers.lock() {
+        if let Ok(mut guard) = self.peers_tx.write() {
+            guard.remove(user_id);
+        }
+        if let Ok(mut guard) = self.peers_rx.lock() {
             guard.remove(user_id);
         }
         if let Ok(mut w) = self.screen_watchers.lock() {
@@ -277,14 +753,41 @@ impl P2pMediaSession {
         self.screen_watchers.lock().is_ok_and(|g| !g.is_empty())
     }
 
-    /// Clears all local screen-share watchers (e.g. when stopping local screen sharing).
+    /// Returns the intersection (bitwise AND) of hardware decoder capability flags across ALL
+    /// remote peers currently watching our screen share (`0xFF` when nobody is watching yet).
+    #[must_use]
+    pub fn common_watcher_codec_caps(&self) -> u8 {
+        let Ok(guard) = self.screen_watchers.lock() else {
+            return 0xFF;
+        };
+        if guard.is_empty() {
+            return 0xFF;
+        }
+        let mut common = 0xFF_u8;
+        for &caps in guard.values() {
+            common &= caps | 0x01;
+        }
+        common | 0x01
+    }
+
+    /// Clears all local screen-share watchers and cached TX frames when stopping local screen sharing.
     pub fn clear_screen_watchers(&self) {
         if let Ok(mut w) = self.screen_watchers.lock() {
             w.clear();
         }
+        self.clear_tx_screen_cache();
     }
 
-    /// Tells `broadcaster_id` whether we want to receive their live screen-share video & 640 kbps audio.
+    /// Clears only the 6-frame TX NACK retransmission cache (e.g. after live encoder reconfiguration)
+    /// so stale chunks from a previous encoder instance are never retransmitted into the new stream.
+    pub fn clear_tx_screen_cache(&self) {
+        if let Ok(mut c) = self.tx_screen_cache.lock() {
+            c.clear();
+        }
+    }
+
+    /// Tells `broadcaster_id` whether we want to receive their live screen-share video & audio,
+    /// advertising our local hardware decoder capabilities so AV1-incompatible GPUs receive HEVC/H.264.
     pub fn set_watching_remote_screen(&self, broadcaster_id: &str, watching: bool) {
         if let Ok(mut wb) = self.watching_broadcasters.lock() {
             if watching {
@@ -293,10 +796,153 @@ impl P2pMediaSession {
                 wb.remove(broadcaster_id);
             }
         }
-        let flag = [u8::from(watching)];
-        // Send twice for immediate UDP reliability (the 2s keepalive also re-syncs watched streams).
-        self.send_encrypted_to_one(broadcaster_id, PKT_SCREEN_WATCH, &flag);
-        self.send_encrypted_to_one(broadcaster_id, PKT_SCREEN_WATCH, &flag);
+        if watching {
+            if let Ok(mut rx) = self.peers_rx.lock() {
+                if let Some(peer) = rx.get_mut(broadcaster_id) {
+                    peer.screen_reassembly.reset_wait_for_keyframe();
+                }
+            }
+        }
+        let caps = self.local_decoder_caps.load(Ordering::Relaxed);
+        let payload = [u8::from(watching), caps];
+        self.send_encrypted_to_one(broadcaster_id, PKT_SCREEN_WATCH, &payload);
+        self.send_encrypted_to_one(broadcaster_id, PKT_SCREEN_WATCH, &payload);
+    }
+
+    /// Sends an immediate Picture Loss Indication (`PKT_SCREEN_PLI`) to `broadcaster_id`.
+    ///
+    /// When `failed_codec_wire_id` identifies an unsupported/failing codec (`3 = AV1`, `2 = HEVC`),
+    /// also clears that capability bit from `self.local_decoder_caps` and immediately broadcasts
+    /// the updated `PKT_SCREEN_WATCH` mask so the 2 s keepalive NEVER reverts the broadcaster back
+    /// to the failing codec (eliminating AV1/HEVC ping-pong loops!).
+    pub fn send_screen_pli(&self, broadcaster_id: &str, failed_codec_wire_id: u8) {
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.snapshot.rx_plis_sent = t.snapshot.rx_plis_sent.saturating_add(1);
+        }
+        let downgraded_mask = match failed_codec_wire_id {
+            3 => {
+                // Permanently clear CODEC_CAP_AV1 (0x04), always retaining H.264 (0x01)
+                let prev = self.local_decoder_caps.fetch_and(!0x04, Ordering::Relaxed);
+                let next = (prev & !0x04) | 0x01;
+                self.local_decoder_caps.store(next, Ordering::Relaxed);
+                Some(next)
+            }
+            2 => {
+                // Permanently clear CODEC_CAP_HEVC (0x02) & AV1 (0x04), falling back to universal H.264 (0x01)
+                self.local_decoder_caps.store(0x01, Ordering::Relaxed);
+                Some(0x01)
+            }
+            _ => None,
+        };
+        let body = [failed_codec_wire_id];
+        self.send_encrypted_to_one(broadcaster_id, PKT_SCREEN_PLI, &body);
+        if let Some(new_caps) = downgraded_mask {
+            let still_watching = self
+                .watching_broadcasters
+                .lock()
+                .is_ok_and(|wb| wb.contains(broadcaster_id));
+            if still_watching {
+                let watch_payload = [1_u8, new_caps];
+                self.send_encrypted_to_one(broadcaster_id, PKT_SCREEN_WATCH, &watch_payload);
+            }
+        }
+    }
+
+    /// Sends a fast NACK (`PKT_SCREEN_NACK`) requesting retransmission of ONLY specific missing chunks.
+    fn send_screen_nack(&self, broadcaster_id: &str, frame_id: u32, missing_chunks: &[u16]) {
+        let count = missing_chunks.len().min(MAX_NACK_CHUNKS_PER_REQ);
+        if count == 0 {
+            return;
+        }
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.snapshot.rx_nacks_sent = t.snapshot.rx_nacks_sent.saturating_add(1);
+        }
+        let mut body = Vec::with_capacity(5 + count * 2);
+        body.extend_from_slice(&frame_id.to_le_bytes());
+        body.push(u8::try_from(count).unwrap_or(1));
+        for &ci in &missing_chunks[..count] {
+            body.extend_from_slice(&ci.to_le_bytes());
+        }
+        self.send_encrypted_to_one(broadcaster_id, PKT_SCREEN_NACK, &body);
+    }
+
+    /// Handles an incoming `PKT_SCREEN_NACK` by immediately retransmitting ONLY the requested chunks
+    /// from the 6-frame TX cache; falls back to requesting a fresh IDR if the frame already aged out.
+    fn handle_incoming_nack(&self, requester_uid: &str, frame_id: u32, chunk_indices: &[u16]) -> bool {
+        let chunks_to_resend: Option<(u16, Vec<(u16, Vec<u8>)>)> = {
+            let Ok(cache) = self.tx_screen_cache.lock() else {
+                return true;
+            };
+            cache.get(&frame_id).map(|entry| {
+                let mut parts = Vec::with_capacity(chunk_indices.len());
+                for &ci in chunk_indices {
+                    if let Some(bytes) = entry.chunks.get(usize::from(ci)) {
+                        parts.push((ci, bytes.clone()));
+                    }
+                }
+                (entry.total_chunks, parts)
+            })
+        };
+
+        let Some((total_u16, parts)) = chunks_to_resend else {
+            // Frame aged out of 6-frame ring -> trigger clean IDR keyframe instead
+            return true;
+        };
+        if parts.is_empty() {
+            return false;
+        }
+
+        let peer_opt = self
+            .peers_tx
+            .read()
+            .ok()
+            .and_then(|g| g.get(requester_uid).cloned());
+        let Some(peer) = peer_opt else {
+            return false;
+        };
+
+        let mut plaintext = Vec::with_capacity(9 + MAX_VIDEO_CHUNK_BYTES);
+        let mut datagram = Vec::with_capacity(12 + 9 + MAX_VIDEO_CHUNK_BYTES + 16);
+        let mut resent_count = 0_u64;
+        let mut resent_bytes = 0_u64;
+
+        for (ci, chunk_bytes) in parts {
+            plaintext.clear();
+            plaintext.push(PKT_SCREEN_CHUNK);
+            plaintext.extend_from_slice(&frame_id.to_le_bytes());
+            plaintext.extend_from_slice(&ci.to_le_bytes());
+            plaintext.extend_from_slice(&total_u16.to_le_bytes());
+            plaintext.extend_from_slice(&chunk_bytes);
+
+            let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+            let mut nonce_bytes = [0_u8; 12];
+            nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
+            let nonce = Nonce::from_slice(&nonce_bytes);
+
+            if let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext.as_ref()) {
+                datagram.clear();
+                datagram.extend_from_slice(&nonce_bytes);
+                datagram.extend_from_slice(&ciphertext);
+                if let Some(verified) = peer.verified_addr {
+                    let _ = self.socket.send_to(&datagram, verified);
+                } else {
+                    for &addr in &peer.candidate_addrs {
+                        let _ = self.socket.send_to(&datagram, addr);
+                    }
+                }
+                resent_count += 1;
+                resent_bytes += datagram.len() as u64;
+            }
+        }
+
+        if resent_count > 0 {
+            if let Ok(mut t) = self.telemetry.lock() {
+                t.snapshot.tx_nack_retransmits =
+                    t.snapshot.tx_nack_retransmits.saturating_add(resent_count);
+                t.tx_bytes_window = t.tx_bytes_window.saturating_add(resent_bytes);
+            }
+        }
+        false
     }
 
     /// Encrypts and sends a universal ~640 kbps spatial screen-share audio packet ONLY to peers
@@ -305,15 +951,14 @@ impl P2pMediaSession {
         if packet.is_empty() || packet.len() > MAX_VIDEO_CHUNK_BYTES {
             return;
         }
-        let watchers = match self.screen_watchers.lock() {
-            Ok(g) if !g.is_empty() => g.clone(),
+        let watchers: HashSet<String> = match self.screen_watchers.lock() {
+            Ok(g) if !g.is_empty() => g.keys().cloned().collect(),
             _ => return,
         };
         self.send_encrypted_filtered(PKT_SCREEN_AUDIO, packet, Some(&watchers));
     }
 
-    /// Broadcasts a lightweight screen-share preview JPEG thumbnail to ALL connected peers
-    /// so they can see a blurred preview before deciding whether to click the Eye button.
+    /// Broadcasts a lightweight screen-share preview JPEG thumbnail to ALL connected peers.
     pub fn send_screen_preview(&self, jpeg_bytes: &[u8]) {
         if jpeg_bytes.is_empty() || jpeg_bytes.len() > 600_000 || !self.has_peers() {
             return;
@@ -335,15 +980,14 @@ impl P2pMediaSession {
             payload.extend_from_slice(&total_u16.to_le_bytes());
             payload.extend_from_slice(chunk);
             self.broadcast_encrypted(PKT_SCREEN_PREVIEW, &payload);
-            if idx % 16 == 15 {
+            if idx % 12 == 11 {
                 std::thread::yield_now();
             }
         }
     }
 
     /// Encrypts and sends mono studio Hi-Fi PCM audio at the exact chosen `sample_rate_hz`
-    /// (`44100`, `48000`, `96000`, `192000`) and `bit_depth` (`8`, `16`, `24`, `32`) directly P2P.
-    /// Automatically chunks into MTU-safe UDP datagrams so zero fragmentation or drops occur.
+    /// and `bit_depth` directly P2P.
     pub fn send_audio_hifi(&self, sample_rate_hz: u32, bit_depth: u32, samples: &[f32]) {
         if samples.is_empty() || !self.has_peers() {
             return;
@@ -407,20 +1051,18 @@ impl P2pMediaSession {
     /// Returns `true` if at least one remote peer is currently registered in this P2P call.
     #[must_use]
     pub fn has_peers(&self) -> bool {
-        self.peers.lock().is_ok_and(|g| !g.is_empty())
+        self.peers_tx.read().is_ok_and(|g| !g.is_empty())
     }
 
-    /// Splits a hardware-coded (AV1/HEVC/H.264) or webcam JPEG video frame into encrypted MTU-safe UDP chunks.
-    ///
-    /// For screen shares (`is_screen == true`), packets are transmitted **strictly to peers who opted in**
-    /// via `PKT_SCREEN_WATCH`, consuming zero upload bandwidth when nobody is actively watching.
+    /// Splits a hardware-coded (AV1/HEVC/H.264) or webcam JPEG video frame into encrypted MTU-safe
+    /// UDP chunks with **Leaky-Bucket pacing** and caches screen chunks for instant NACK retransmission.
     pub fn send_video_jpeg(&self, is_screen: bool, frame_bytes: &[u8]) {
         if frame_bytes.is_empty() || frame_bytes.len() > 3_500_000 || !self.has_peers() {
             return;
         }
-        let target_filter = if is_screen {
-            let watchers = match self.screen_watchers.lock() {
-                Ok(g) if !g.is_empty() => g.clone(),
+        let target_filter: Option<HashSet<String>> = if is_screen {
+            let watchers: HashSet<String> = match self.screen_watchers.lock() {
+                Ok(g) if !g.is_empty() => g.keys().cloned().collect(),
                 _ => return,
             };
             Some(watchers)
@@ -435,23 +1077,110 @@ impl P2pMediaSession {
         #[allow(clippy::cast_possible_truncation)]
         let frame_id = self.frame_counter.fetch_add(1, Ordering::Relaxed) as u32;
         let chunks: Vec<&[u8]> = frame_bytes.chunks(MAX_VIDEO_CHUNK_BYTES).collect();
-        let Ok(total_u16) = u16::try_from(chunks.len()) else {
+        let total_chunks = chunks.len();
+        let Ok(total_u16) = u16::try_from(total_chunks) else {
             return;
         };
+
+        if is_screen {
+            // Store chunks in the 6-frame TX cache so incoming NACKs retransmit in < 1 ms!
+            if let Ok(mut cache) = self.tx_screen_cache.lock() {
+                cache.insert(
+                    frame_id,
+                    CachedTxFrame {
+                        total_chunks: total_u16,
+                        chunks: chunks.iter().map(|c| (*c).to_vec()).collect(),
+                    },
+                );
+                while cache.len() > 6 {
+                    if let Some(oldest) = cache.keys().next().copied() {
+                        cache.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let targets: Vec<PeerTxState> = {
+            let Ok(guard) = self.peers_tx.read() else {
+                return;
+            };
+            guard
+                .values()
+                .filter(|p| {
+                    target_filter
+                        .as_ref()
+                        .map_or(true, |f| f.contains(&p.user_id))
+                })
+                .cloned()
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+
+        // True Leaky-Bucket schedule: smoothly meters large frames (especially IDR keyframes)
+        // across up to 4.5 ms (~28 µs/chunk) so router/NIC queues never suffer micro-burst tail drops.
+        let spread_us: u64 = if total_chunks > 12 {
+            ((total_chunks as u64) * 28).min(4_500)
+        } else {
+            0
+        };
+        let tx_start = Instant::now();
+
+        let mut plaintext = Vec::with_capacity(9 + MAX_VIDEO_CHUNK_BYTES);
+        let mut datagram = Vec::with_capacity(12 + 9 + MAX_VIDEO_CHUNK_BYTES + 16);
+        let mut total_wire_bytes = 0_u64;
 
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let Ok(idx_u16) = u16::try_from(idx) else {
                 break;
             };
-            let mut payload = Vec::with_capacity(8 + chunk.len());
-            payload.extend_from_slice(&frame_id.to_le_bytes());
-            payload.extend_from_slice(&idx_u16.to_le_bytes());
-            payload.extend_from_slice(&total_u16.to_le_bytes());
-            payload.extend_from_slice(chunk);
-            self.send_encrypted_filtered(kind, &payload, target_filter.as_ref());
-            // Gentle pacing on large multi-hundred-chunk frames so OS UDP buffers never overflow
-            if idx % 32 == 31 {
-                std::thread::yield_now();
+
+            if spread_us > 0 && idx > 0 {
+                let due_us = (idx as u64).saturating_mul(spread_us) / (total_chunks as u64).max(1);
+                let due = Duration::from_micros(due_us);
+                while tx_start.elapsed() < due {
+                    std::thread::yield_now();
+                }
+            }
+
+            plaintext.clear();
+            plaintext.push(kind);
+            plaintext.extend_from_slice(&frame_id.to_le_bytes());
+            plaintext.extend_from_slice(&idx_u16.to_le_bytes());
+            plaintext.extend_from_slice(&total_u16.to_le_bytes());
+            plaintext.extend_from_slice(chunk);
+
+            let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+            let mut nonce_bytes = [0_u8; 12];
+            nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
+            let nonce = Nonce::from_slice(&nonce_bytes);
+
+            for peer in &targets {
+                let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext.as_ref()) else {
+                    continue;
+                };
+                datagram.clear();
+                datagram.extend_from_slice(&nonce_bytes);
+                datagram.extend_from_slice(&ciphertext);
+
+                if let Some(verified) = peer.verified_addr {
+                    let _ = self.socket.send_to(&datagram, verified);
+                } else {
+                    for &addr in &peer.candidate_addrs {
+                        let _ = self.socket.send_to(&datagram, addr);
+                    }
+                }
+                total_wire_bytes += datagram.len() as u64;
+            }
+        }
+
+        if is_screen && total_wire_bytes > 0 {
+            if let Ok(mut t) = self.telemetry.lock() {
+                t.tx_bytes_window = t.tx_bytes_window.saturating_add(total_wire_bytes);
+                t.maybe_roll_window();
             }
         }
     }
@@ -495,7 +1224,7 @@ impl P2pMediaSession {
         nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let Ok(guard) = self.peers.lock() else {
+        let Ok(guard) = self.peers_tx.read() else {
             return;
         };
         for peer in guard.values() {
@@ -521,6 +1250,20 @@ impl P2pMediaSession {
         }
     }
 
+    fn update_peer_verified_addr(&self, user_id: &str, src_addr: SocketAddr) {
+        let needs_tx_update = self.peers_tx.read().is_ok_and(|g| {
+            g.get(user_id)
+                .is_some_and(|p| p.verified_addr != Some(src_addr))
+        });
+        if needs_tx_update {
+            if let Ok(mut g) = self.peers_tx.write() {
+                if let Some(p) = g.get_mut(user_id) {
+                    p.verified_addr = Some(src_addr);
+                }
+            }
+        }
+    }
+
     fn receive_loop(&self) {
         let mut buf = vec![0_u8; 2_048];
         let mut last_punch = Instant::now();
@@ -528,12 +1271,12 @@ impl P2pMediaSession {
         while self.running.load(Ordering::Relaxed) {
             if last_punch.elapsed() >= Duration::from_secs(2) {
                 self.broadcast_encrypted(PKT_KEEPALIVE, b"echo-ka");
-                // Re-confirm active watch subscriptions every 2s so UDP loss can never desync watch state
                 if let Ok(wb) = self.watching_broadcasters.lock() {
                     let list: Vec<String> = wb.iter().cloned().collect();
                     drop(wb);
+                    let caps = self.local_decoder_caps.load(Ordering::Relaxed);
                     for broadcaster_id in list {
-                        self.send_encrypted_to_one(&broadcaster_id, PKT_SCREEN_WATCH, &[1]);
+                        self.send_encrypted_to_one(&broadcaster_id, PKT_SCREEN_WATCH, &[1, caps]);
                     }
                 }
                 last_punch = Instant::now();
@@ -549,155 +1292,325 @@ impl P2pMediaSession {
             let ciphertext = &buf[12..len];
 
             let mut decoded_event: Option<P2pIncomingMedia> = None;
+            let mut direct_screen_frame: Option<(String, Vec<u8>)> = None;
+            let mut send_pli_to: Option<String> = None;
+            let mut send_nack: Option<(String, u32, Vec<u16>)> = None;
+            let mut incoming_nack: Option<(String, u32, Vec<u16>)> = None;
+            let mut trigger_local_pli = false;
+            let mut verified_uid: Option<String> = None;
+            let mut rx_screen_bytes_delta = 0_u64;
+            let mut rx_chunks_ok_delta = 0_u64;
+            let mut rx_chunks_lost_delta = 0_u64;
+            let mut rx_pli_received_delta = 0_u64;
 
-            if let Ok(mut peers) = self.peers.lock() {
-                for peer in peers.values_mut() {
-                    if let Ok(plain) = peer.cipher.decrypt(nonce, ciphertext) {
-                        peer.verified_addr = Some(src_addr);
-                        if plain.is_empty() {
+            if let Ok(mut peers) = self.peers_rx.lock() {
+                let matched_uid = peers
+                    .values()
+                    .find(|p| p.verified_addr == Some(src_addr))
+                    .map(|p| p.user_id.clone());
+
+                let decrypted: Option<(String, Vec<u8>)> = if let Some(uid) = matched_uid {
+                    peers.get(&uid).and_then(|p| {
+                        p.cipher
+                            .decrypt(nonce, ciphertext)
+                            .ok()
+                            .map(|plain| (uid, plain))
+                    })
+                } else {
+                    let mut found = None;
+                    for peer in peers.values() {
+                        if let Ok(plain) = peer.cipher.decrypt(nonce, ciphertext) {
+                            found = Some((peer.user_id.clone(), plain));
                             break;
                         }
-                        match plain[0] {
-                            PKT_AUDIO_PCM => {
-                                let pcm_bytes = &plain[1..];
-                                let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
-                                for chunk in pcm_bytes.chunks_exact(2) {
-                                    let val = i16::from_le_bytes([chunk[0], chunk[1]]);
-                                    samples.push(f32::from(val) / 32_767.0);
-                                }
-                                decoded_event = Some(P2pIncomingMedia::AudioPcm {
-                                    user_id: peer.user_id.clone(),
-                                    sample_rate_hz: 16_000,
-                                    samples,
-                                });
-                            }
-                            PKT_AUDIO_HIFI if plain.len() > 6 => {
-                                let sample_rate_hz = u32::from_le_bytes([
-                                    plain[1], plain[2], plain[3], plain[4],
-                                ])
-                                .clamp(8_000, 192_000);
-                                let bits = plain[5];
-                                let pcm_bytes = &plain[6..];
-                                let mut samples = Vec::new();
-                                match bits {
-                                    8 => {
-                                        samples.reserve(pcm_bytes.len());
-                                        for &b in pcm_bytes {
-                                            let val = i8::from_le_bytes([b]);
-                                            samples.push(f32::from(val) / 127.0);
-                                        }
+                    }
+                    found
+                };
+
+                if let Some((uid, plain)) = decrypted {
+                    if let Some(peer) = peers.get_mut(&uid) {
+                        if peer.verified_addr != Some(src_addr) {
+                            peer.verified_addr = Some(src_addr);
+                            verified_uid = Some(uid.clone());
+                        }
+                        if !plain.is_empty() {
+                            match plain[0] {
+                                PKT_AUDIO_PCM => {
+                                    let pcm_bytes = &plain[1..];
+                                    let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
+                                    for chunk in pcm_bytes.chunks_exact(2) {
+                                        let val = i16::from_le_bytes([chunk[0], chunk[1]]);
+                                        samples.push(f32::from(val) / 32_767.0);
                                     }
-                                    16 => {
-                                        samples.reserve(pcm_bytes.len() / 2);
-                                        for c in pcm_bytes.chunks_exact(2) {
-                                            let val = i16::from_le_bytes([c[0], c[1]]);
-                                            samples.push(f32::from(val) / 32_768.0);
-                                        }
-                                    }
-                                    24 => {
-                                        samples.reserve(pcm_bytes.len() / 3);
-                                        for c in pcm_bytes.chunks_exact(3) {
-                                            let sign = if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
-                                            let val = i32::from_le_bytes([c[0], c[1], c[2], sign]);
-                                            #[allow(clippy::cast_precision_loss)]
-                                            samples.push(val as f32 / 8_388_608.0);
-                                        }
-                                    }
-                                    32 => {
-                                        samples.reserve(pcm_bytes.len() / 4);
-                                        for c in pcm_bytes.chunks_exact(4) {
-                                            let val = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                                            if val.is_finite() {
-                                                samples.push(val.clamp(-1.0, 1.0));
-                                            }
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                                if !samples.is_empty() {
                                     decoded_event = Some(P2pIncomingMedia::AudioPcm {
-                                        user_id: peer.user_id.clone(),
-                                        sample_rate_hz,
+                                        user_id: uid,
+                                        sample_rate_hz: 16_000,
                                         samples,
                                     });
                                 }
-                            }
-                            PKT_SCREEN_AUDIO if plain.len() > 8 => {
-                                decoded_event = Some(P2pIncomingMedia::ScreenAudio {
-                                    user_id: peer.user_id.clone(),
-                                    packet: plain[1..].to_vec(),
-                                });
-                            }
-                            PKT_SCREEN_WATCH if plain.len() >= 2 => {
-                                let watching = plain[1] != 0;
-                                let changed = if let Ok(mut w) = self.screen_watchers.lock() {
-                                    if watching {
-                                        w.insert(peer.user_id.clone())
-                                    } else {
-                                        w.remove(&peer.user_id)
+                                PKT_AUDIO_HIFI if plain.len() > 6 => {
+                                    let sample_rate_hz = u32::from_le_bytes([
+                                        plain[1], plain[2], plain[3], plain[4],
+                                    ])
+                                    .clamp(8_000, 192_000);
+                                    let bits = plain[5];
+                                    let pcm_bytes = &plain[6..];
+                                    let mut samples = Vec::new();
+                                    match bits {
+                                        8 => {
+                                            samples.reserve(pcm_bytes.len());
+                                            for &b in pcm_bytes {
+                                                let val = i8::from_le_bytes([b]);
+                                                samples.push(f32::from(val) / 127.0);
+                                            }
+                                        }
+                                        16 => {
+                                            samples.reserve(pcm_bytes.len() / 2);
+                                            for c in pcm_bytes.chunks_exact(2) {
+                                                let val = i16::from_le_bytes([c[0], c[1]]);
+                                                samples.push(f32::from(val) / 32_768.0);
+                                            }
+                                        }
+                                        24 => {
+                                            samples.reserve(pcm_bytes.len() / 3);
+                                            for c in pcm_bytes.chunks_exact(3) {
+                                                let sign =
+                                                    if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                                                let val =
+                                                    i32::from_le_bytes([c[0], c[1], c[2], sign]);
+                                                #[allow(clippy::cast_precision_loss)]
+                                                samples.push(val as f32 / 8_388_608.0);
+                                            }
+                                        }
+                                        32 => {
+                                            samples.reserve(pcm_bytes.len() / 4);
+                                            for c in pcm_bytes.chunks_exact(4) {
+                                                let val =
+                                                    f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                                                if val.is_finite() {
+                                                    samples.push(val.clamp(-1.0, 1.0));
+                                                }
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                } else {
-                                    false
-                                };
-                                if changed {
-                                    info!(
-                                        peer = %peer.user_id,
-                                        watching,
-                                        "Remote peer screen-share watch subscription updated"
-                                    );
-                                    decoded_event = Some(P2pIncomingMedia::ScreenWatchChanged {
-                                        user_id: peer.user_id.clone(),
-                                        watching,
+                                    if !samples.is_empty() {
+                                        decoded_event = Some(P2pIncomingMedia::AudioPcm {
+                                            user_id: uid,
+                                            sample_rate_hz,
+                                            samples,
+                                        });
+                                    }
+                                }
+                                PKT_SCREEN_AUDIO if plain.len() > 8 => {
+                                    decoded_event = Some(P2pIncomingMedia::ScreenAudio {
+                                        user_id: uid,
+                                        packet: plain[1..].to_vec(),
                                     });
                                 }
-                            }
-                            PKT_WEBCAM_CHUNK | PKT_SCREEN_CHUNK | PKT_SCREEN_PREVIEW
-                                if plain.len() > 9 =>
-                            {
-                                let frame_id = u32::from_le_bytes([
-                                    plain[1], plain[2], plain[3], plain[4],
-                                ]);
-                                let chunk_idx = u16::from_le_bytes([plain[5], plain[6]]);
-                                let total = u16::from_le_bytes([plain[7], plain[8]]);
-                                let chunk_data = &plain[9..];
-                                let pkt_kind = plain[0];
-                                let reassembler = match pkt_kind {
-                                    PKT_SCREEN_CHUNK => &mut peer.screen_reassembly,
-                                    PKT_SCREEN_PREVIEW => &mut peer.preview_reassembly,
-                                    _ => &mut peer.webcam_reassembly,
-                                };
-                                if let Some(jpeg) =
-                                    reassembler.push_chunk(frame_id, chunk_idx, total, chunk_data)
+                                PKT_SCREEN_WATCH if plain.len() >= 2 => {
+                                    let watching = plain[1] != 0;
+                                    let caps = if plain.len() >= 3 {
+                                        plain[2] | 0x01
+                                    } else {
+                                        0x01
+                                    };
+                                    let changed = if let Ok(mut w) = self.screen_watchers.lock() {
+                                        if watching {
+                                            let prev = w.insert(uid.clone(), caps);
+                                            prev.is_none() || prev != Some(caps)
+                                        } else {
+                                            w.remove(&uid).is_some()
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if changed {
+                                        info!(
+                                            peer = %uid,
+                                            watching,
+                                            decoder_caps = format!("0x{caps:02x}"),
+                                            "Remote peer screen-share watch & decoder caps updated"
+                                        );
+                                        if watching {
+                                            trigger_local_pli = true;
+                                        }
+                                        decoded_event = Some(P2pIncomingMedia::ScreenWatchChanged {
+                                            user_id: uid,
+                                            watching,
+                                        });
+                                    }
+                                }
+                                PKT_SCREEN_PLI => {
+                                    rx_pli_received_delta = 1;
+                                    let failed_codec = if plain.len() >= 2 { plain[1] } else { 0 };
+                                    if failed_codec == 3 {
+                                        if let Ok(mut w) = self.screen_watchers.lock() {
+                                            if let Some(mask) = w.get_mut(&uid) {
+                                                *mask = (*mask & !0x04) | 0x01;
+                                            }
+                                        }
+                                    } else if failed_codec == 2 {
+                                        if let Ok(mut w) = self.screen_watchers.lock() {
+                                            if let Some(mask) = w.get_mut(&uid) {
+                                                *mask = 0x01;
+                                            }
+                                        }
+                                    }
+                                    trigger_local_pli = true;
+                                    decoded_event =
+                                        Some(P2pIncomingMedia::ScreenPliRequested { user_id: uid });
+                                }
+                                PKT_SCREEN_NACK if plain.len() >= 8 => {
+                                    let frame_id = u32::from_le_bytes([
+                                        plain[1], plain[2], plain[3], plain[4],
+                                    ]);
+                                    let count = usize::from(plain[5]).min(MAX_NACK_CHUNKS_PER_REQ);
+                                    let mut indices = Vec::with_capacity(count);
+                                    for i in 0..count {
+                                        let off = 6 + i * 2;
+                                        if off + 2 <= plain.len() {
+                                            indices.push(u16::from_le_bytes([
+                                                plain[off],
+                                                plain[off + 1],
+                                            ]));
+                                        }
+                                    }
+                                    if !indices.is_empty() {
+                                        incoming_nack = Some((uid, frame_id, indices));
+                                    }
+                                }
+                                PKT_WEBCAM_CHUNK | PKT_SCREEN_CHUNK | PKT_SCREEN_PREVIEW
+                                    if plain.len() > 9 =>
                                 {
-                                    decoded_event = Some(match pkt_kind {
-                                        PKT_SCREEN_CHUNK => P2pIncomingMedia::ScreenFrame {
-                                            user_id: peer.user_id.clone(),
-                                            jpeg_bytes: jpeg,
-                                        },
-                                        PKT_SCREEN_PREVIEW => P2pIncomingMedia::ScreenPreview {
-                                            user_id: peer.user_id.clone(),
-                                            jpeg_bytes: jpeg,
-                                        },
-                                        _ => P2pIncomingMedia::WebcamFrame {
-                                            user_id: peer.user_id.clone(),
-                                            jpeg_bytes: jpeg,
-                                        },
-                                    });
+                                    let frame_id = u32::from_le_bytes([
+                                        plain[1], plain[2], plain[3], plain[4],
+                                    ]);
+                                    let chunk_idx = u16::from_le_bytes([plain[5], plain[6]]);
+                                    let total = u16::from_le_bytes([plain[7], plain[8]]);
+                                    let chunk_data = &plain[9..];
+                                    let pkt_kind = plain[0];
+                                    if pkt_kind == PKT_SCREEN_CHUNK {
+                                        rx_screen_bytes_delta = len as u64;
+                                        rx_chunks_ok_delta = 1;
+                                    }
+                                    let reassembler = match pkt_kind {
+                                        PKT_SCREEN_CHUNK => &mut peer.screen_reassembly,
+                                        PKT_SCREEN_PREVIEW => &mut peer.preview_reassembly,
+                                        _ => &mut peer.webcam_reassembly,
+                                    };
+                                    let step = reassembler.push_chunk(
+                                        frame_id, chunk_idx, total, chunk_data,
+                                    );
+                                    if pkt_kind == PKT_SCREEN_CHUNK {
+                                        rx_chunks_lost_delta = step.lost_chunks_delta;
+                                        if let Some((nfid, missing)) = step.nack_request {
+                                            send_nack = Some((uid.clone(), nfid, missing));
+                                        }
+                                        if step.needs_pli {
+                                            let can_send = peer.last_pli_sent.map_or(true, |t| {
+                                                t.elapsed() >= PLI_COOLDOWN
+                                            });
+                                            if can_send {
+                                                peer.last_pli_sent = Some(Instant::now());
+                                                send_pli_to = Some(uid.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(frame_bytes) = step.complete_frame {
+                                        match pkt_kind {
+                                            PKT_SCREEN_CHUNK => {
+                                                direct_screen_frame = Some((uid, frame_bytes));
+                                            }
+                                            PKT_SCREEN_PREVIEW => {
+                                                decoded_event =
+                                                    Some(P2pIncomingMedia::ScreenPreview {
+                                                        user_id: uid,
+                                                        jpeg_bytes: frame_bytes,
+                                                    });
+                                            }
+                                            _ => {
+                                                decoded_event =
+                                                    Some(P2pIncomingMedia::WebcamFrame {
+                                                        user_id: uid,
+                                                        jpeg_bytes: frame_bytes,
+                                                    });
+                                            }
+                                        }
+                                    }
                                 }
+                                PKT_KEEPALIVE => {
+                                    debug!(peer = %uid, from = %src_addr, "P2P NAT pinhole verified");
+                                }
+                                _ => {}
                             }
-                            PKT_KEEPALIVE => {
-                                debug!(peer = %peer.user_id, from = %src_addr, "P2P NAT pinhole verified");
-                            }
-                            _ => {}
                         }
-                        break;
                     }
                 }
             }
 
+            if rx_screen_bytes_delta > 0
+                || rx_chunks_ok_delta > 0
+                || rx_chunks_lost_delta > 0
+                || rx_pli_received_delta > 0
+            {
+                if let Ok(mut t) = self.telemetry.lock() {
+                    t.rx_bytes_window = t.rx_bytes_window.saturating_add(rx_screen_bytes_delta);
+                    t.rx_chunks_ok_window = t.rx_chunks_ok_window.saturating_add(rx_chunks_ok_delta);
+                    t.rx_chunks_lost_window =
+                        t.rx_chunks_lost_window.saturating_add(rx_chunks_lost_delta);
+                    t.snapshot.tx_plis_received =
+                        t.snapshot.tx_plis_received.saturating_add(rx_pli_received_delta);
+                    t.maybe_roll_window();
+                }
+            }
+
+            if let Some(uid) = verified_uid {
+                self.update_peer_verified_addr(&uid, src_addr);
+            }
+            if let Some((req_uid, nfid, indices)) = incoming_nack {
+                if self.handle_incoming_nack(&req_uid, nfid, &indices) {
+                    trigger_local_pli = true;
+                }
+            }
+            if let Some((broadcaster_id, nfid, missing)) = send_nack {
+                self.send_screen_nack(&broadcaster_id, nfid, &missing);
+            }
+            if let Some(broadcaster_id) = send_pli_to {
+                self.send_screen_pli(&broadcaster_id, 0);
+            }
+            if trigger_local_pli {
+                if let Ok(guard) = self.screen_pli_sink.read() {
+                    if let Some(ref sink) = *guard {
+                        sink();
+                    }
+                }
+            }
+            if let Some((uid, frame_bytes)) = direct_screen_frame {
+                let is_still_watching = self
+                    .watching_broadcasters
+                    .lock()
+                    .is_ok_and(|wb| wb.contains(&uid));
+                if is_still_watching {
+                    let handled_directly = self.screen_rx_sink.read().ok().is_some_and(|g| {
+                        if let Some(ref sink) = *g {
+                            sink(uid.clone(), frame_bytes.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !handled_directly {
+                        decoded_event = Some(P2pIncomingMedia::ScreenFrame {
+                            user_id: uid,
+                            jpeg_bytes: frame_bytes,
+                        });
+                    }
+                }
+            }
             if let Some(ev) = decoded_event {
                 if let Ok(mut q) = self.incoming.lock() {
-                    if q.len() < 320 {
+                    if q.len() < 480 {
                         q.push(ev);
                     }
                 }
@@ -719,7 +1632,6 @@ fn discover_stun_public_addr(socket: &UdpSocket) -> Option<SocketAddr> {
     let mut tx_id = [0_u8; 12];
     OsRng.fill_bytes(&mut tx_id);
 
-    // RFC 5389 header: Type=0x0001 (Binding Request), Length=0, Magic Cookie=0x2112A442, TxID(12)
     let mut req = [0_u8; 20];
     req[0] = 0x00;
     req[1] = 0x01;
@@ -762,7 +1674,6 @@ fn parse_stun_xor_mapped_address(attrs: &[u8]) -> Option<SocketAddr> {
         if offset + attr_len > attrs.len() {
             break;
         }
-        // 0x0020 = XOR-MAPPED-ADDRESS (IPv4 family = 0x01)
         if attr_type == 0x0020 && attr_len >= 8 && attrs[offset + 1] == 0x01 {
             let xport = u16::from_be_bytes([attrs[offset + 2], attrs[offset + 3]]);
             let port = xport ^ 0x2112;
@@ -777,4 +1688,142 @@ fn parse_stun_xor_mapped_address(attrs: &[u8]) -> Option<SocketAddr> {
         offset += (attr_len + 3) & !3;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_wire(is_keyframe: bool, tag: u8) -> Vec<u8> {
+        vec![0xEC, 2, u8::from(is_keyframe), 0x80, 0x07, 0x38, 0x04, tag, 9, 10, 11, 12]
+    }
+
+    #[test]
+    fn sliding_reassembler_emits_nack_for_missing_chunk_and_recovers_losslessly() {
+        let mut r = SlidingFrameReassembler::new(true);
+
+        // Frame 1 (IDR) split across 4 chunks; chunk #1 is lost in transit!
+        let f1 = make_wire(true, 1);
+        assert!(r.push_chunk(1, 0, 4, &f1[0..3]).complete_frame.is_none());
+        assert!(r.push_chunk(1, 2, 4, &f1[6..9]).complete_frame.is_none());
+        let step3 = r.push_chunk(1, 3, 4, &f1[9..12]);
+        assert!(step3.complete_frame.is_none());
+        // Receiver IMMEDIATELY detects chunk #1 hole and emits NACK for [1]!
+        assert_eq!(step3.nack_request, Some((1, vec![1])));
+
+        // Broadcaster retransmits ONLY chunk #1 -> frame completes 100% losslessly!
+        let recovered = r.push_chunk(1, 1, 4, &f1[3..6]);
+        assert_eq!(recovered.complete_frame, Some(f1));
+        assert!(!recovered.needs_pli);
+    }
+
+    #[test]
+    fn sliding_reassembler_handles_reordering_and_gates_corrupt_pframes_until_idr() {
+        let mut r = SlidingFrameReassembler::new(true);
+
+        let f1 = make_wire(true, 1);
+        let f2 = make_wire(false, 2);
+        assert_eq!(r.push_chunk(1, 0, 2, &f1[..6]).complete_frame, None);
+        assert_eq!(r.push_chunk(2, 0, 2, &f2[..6]).complete_frame, None);
+        let s1 = r.push_chunk(1, 1, 2, &f1[6..]);
+        assert_eq!(s1.complete_frame, Some(f1));
+        assert!(!s1.needs_pli);
+
+        let s2 = r.push_chunk(2, 1, 2, &f2[6..]);
+        assert_eq!(s2.complete_frame, Some(f2));
+        assert!(!s2.needs_pli);
+
+        // Frame 3 lost completely -> Frame 4 (P-frame) MUST be gated & trigger PLI
+        let f4 = make_wire(false, 4);
+        let s4 = r.push_chunk(4, 0, 1, &f4);
+        assert_eq!(s4.complete_frame, None);
+        assert!(s4.needs_pli);
+
+        // Frame 5 (P-frame) remains gated until IDR arrives
+        let f5 = make_wire(false, 5);
+        let s5 = r.push_chunk(5, 0, 1, &f5);
+        assert_eq!(s5.complete_frame, None);
+        assert!(s5.needs_pli);
+
+        // Broadcaster sends IDR Frame 6 -> resumes cleanly
+        let f6 = make_wire(true, 6);
+        let s6 = r.push_chunk(6, 0, 1, &f6);
+        assert_eq!(s6.complete_frame, Some(f6));
+        assert!(!s6.needs_pli);
+    }
+
+    #[test]
+    fn register_peer_is_idempotent_for_same_key_and_resets_for_new_key() {
+        let a = P2pMediaSession::start().expect("p2p A");
+        let b = P2pMediaSession::start().expect("p2p B");
+        let b2 = P2pMediaSession::start().expect("p2p B after crash/rejoin");
+
+        let b_port = b.socket.local_addr().expect("b local addr").port();
+        let b_loopback = format!("127.0.0.1:{b_port}");
+        let a_port = a.socket.local_addr().expect("a local addr").port();
+        let a_loopback = format!("127.0.0.1:{a_port}");
+
+        a.register_peer("u_b", None, Some(&b_loopback), &b.public_key_hex);
+        b.register_peer("u_a", None, Some(&a_loopback), &a.public_key_hex);
+
+        // Wait briefly for loopback UDP keepalive punch to verify route
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !a.has_verified_peer("u_b") && Instant::now() < deadline {
+            b.punch_keepalive();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(a.has_verified_peer("u_b"), "peer B should verify over loopback");
+
+        // Re-registering with the SAME public key (e.g. WS reconnect retry) MUST preserve verified_addr!
+        a.register_peer("u_b", None, Some(&b_loopback), &b.public_key_hex);
+        assert!(
+            a.has_verified_peer("u_b"),
+            "identical key re-register must NOT wipe verified UDP route"
+        );
+
+        // Re-registering with a NEW public key (peer crashed & rejoined) MUST reset cipher/route cleanly!
+        let b2_port = b2.socket.local_addr().expect("b2 local addr").port();
+        let b2_loopback = format!("127.0.0.1:{b2_port}");
+        a.register_peer("u_b", None, Some(&b2_loopback), &b2.public_key_hex);
+        assert!(
+            !a.has_verified_peer("u_b"),
+            "new keypair must reset verified route until new peer punches"
+        );
+        b2.register_peer("u_a", None, Some(&a_loopback), &a.public_key_hex);
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while !a.has_verified_peer("u_b") && Instant::now() < deadline2 {
+            b2.punch_keepalive();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            a.has_verified_peer("u_b"),
+            "peer B2 should verify seamlessly after crash/rejoin key rotation"
+        );
+
+        a.stop();
+        b.stop();
+        b2.stop();
+    }
+
+    #[test]
+    fn screen_pli_codec_step_down_persists_in_local_decoder_caps() {
+        let viewer = P2pMediaSession::start().expect("viewer p2p");
+        // Simulate a GPU initially advertising H.264 | HEVC | AV1 (0x07)
+        viewer.set_local_decoder_caps(0x07);
+        assert_eq!(viewer.local_decoder_caps.load(Ordering::Relaxed), 0x07);
+
+        // Regular IDR PLI (0) must NOT strip any decoder capability bits
+        viewer.send_screen_pli("broadcaster_1", 0);
+        assert_eq!(viewer.local_decoder_caps.load(Ordering::Relaxed), 0x07);
+
+        // Runtime AV1 failure (wire id 3) strips AV1 bit (0x04) permanently -> HEVC | H.264 (0x03)
+        viewer.send_screen_pli("broadcaster_1", 3);
+        assert_eq!(viewer.local_decoder_caps.load(Ordering::Relaxed), 0x03);
+
+        // Runtime HEVC failure (wire id 2) strips HEVC bit permanently -> universal H.264 (0x01)
+        viewer.send_screen_pli("broadcaster_1", 2);
+        assert_eq!(viewer.local_decoder_caps.load(Ordering::Relaxed), 0x01);
+
+        viewer.stop();
+    }
 }

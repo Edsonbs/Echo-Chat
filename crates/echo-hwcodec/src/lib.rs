@@ -13,14 +13,89 @@
 //! All Win32 COM calls are strictly encapsulated inside `win_dxgi_mf` so callers use a 100% safe Rust API.
 
 #[cfg(target_os = "windows")]
+mod win_audio_loopback;
+#[cfg(target_os = "windows")]
 mod win_dxgi_mf;
 #[cfg(target_os = "windows")]
 mod win_ime;
 #[cfg(target_os = "windows")]
 mod win_notify;
 
+/// Callback invoked whenever a block of filtered desktop/game Float32 interleaved PCM frames
+/// (`samples`, `channels`, `sample_rate_hz`) is ready for screen-share audio encoding.
+pub type DesktopAudioFrameSink = Box<dyn FnMut(&[f32], usize, u32) + Send>;
+
 /// Wire-protocol magic byte distinguishing Echo hardware-coded video frames from raw legacy JPEGs.
 pub const ECHO_VIDEO_MAGIC: u8 = 0xEC;
+
+/// Capability bitmask flag: peer supports hardware (or fast native) H.264 decoding.
+pub const CODEC_CAP_H264: u8 = 1 << 0;
+/// Capability bitmask flag: peer supports hardware HEVC (H.265) decoding.
+pub const CODEC_CAP_HEVC: u8 = 1 << 1;
+/// Capability bitmask flag: peer supports hardware AV1 decoding (RX 7000+, RTX 30+, Intel Arc).
+pub const CODEC_CAP_AV1: u8 = 1 << 2;
+
+/// Aligns requested `(target_w, target_h)` to exact hardware macroblock/superblock boundaries
+/// while preserving the monitor's aspect ratio (`native_w / native_h`) and never upscaling past native:
+/// - **AV1**: exact multiples of **64** on both width and height (AMD VCN4 / RDNA3 superblocks).
+/// - **H.264 / H.265 (HEVC)**: exact multiples of **16** on both width and height (prevents AMD AMF stride/chroma artifacts).
+/// - **JPEG**: exact multiples of **2**.
+#[must_use]
+pub fn align_encode_dimensions(
+    target_w: u32,
+    target_h: u32,
+    native_w: u32,
+    native_h: u32,
+    codec: VideoCodecId,
+) -> (u32, u32) {
+    let align: u32 = match codec {
+        VideoCodecId::Av1 => 64,
+        VideoCodecId::H264 | VideoCodecId::Hevc => 16,
+        VideoCodecId::Jpeg => 2,
+    };
+    let max_w = native_w.max(640);
+    let max_h = native_h.max(360);
+    let req_w = target_w.clamp(640, max_w);
+    let req_h = target_h.clamp(360, max_h);
+
+    let align_dim = |val: u32, cap: u32, min_val: u32| -> u32 {
+        let cap_aligned = (cap / align) * align;
+        let min_aligned = min_val.div_ceil(align) * align;
+        let rounded = ((val + (align / 2)) / align) * align;
+        let upper = cap_aligned.max(min_aligned);
+        rounded.clamp(min_aligned, upper)
+    };
+
+    let enc_h = align_dim(req_h, max_h, 360);
+    let aspect = f64::from(max_w) / f64::from(max_h.max(1));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let aspect_w = (f64::from(enc_h) * aspect).round() as u32;
+    let base_w = if req_w.abs_diff(aspect_w) <= align {
+        aspect_w
+    } else {
+        req_w
+    };
+    let enc_w = align_dim(base_w, max_w, 640);
+    (enc_w, enc_h)
+}
+
+/// Sleeps with sub-millisecond precision without CPU busy-spinning or changing the global OS timer tick.
+///
+/// Uses Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` on Windows 10/11 (eliminating 15.6 ms desktop
+/// sleep overshoot while keeping CPU usage near 0%), falling back to `std::thread::sleep` elsewhere.
+pub fn sleep_precise(duration: std::time::Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win_dxgi_mf::sleep_precise(duration);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::thread::sleep(duration);
+    }
+}
 
 /// Supported video codecs for P2P real-time screen sharing & video transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +151,61 @@ impl VideoCodecId {
             Self::Jpeg => "CPU (Software)",
         }
     }
+
+    /// Returns the P2P hardware-decoder capability bit for this codec.
+    #[must_use]
+    pub const fn capability_bit(self) -> u8 {
+        match self {
+            Self::H264 => CODEC_CAP_H264,
+            Self::Hevc => CODEC_CAP_HEVC,
+            Self::Av1 => CODEC_CAP_AV1,
+            Self::Jpeg => 0,
+        }
+    }
+}
+
+/// Negotiates the highest hardware-decodable codec supported by ALL active viewers.
+///
+/// For example, if the broadcaster prefers `AV1` (RX 7900 XT) and a viewer on an `RTX 2060`
+/// (which lacks hardware AV1 decode) joins, this automatically steps down to `HEVC` (or `H.264`),
+/// giving every viewer crisp hardware decoding with ~1% CPU instead of choking in software decode.
+#[must_use]
+pub const fn negotiate_common_codec(
+    preferred: VideoCodecId,
+    common_viewer_caps: u8,
+) -> VideoCodecId {
+    match preferred {
+        VideoCodecId::Av1 => {
+            if (common_viewer_caps & CODEC_CAP_AV1) != 0 {
+                VideoCodecId::Av1
+            } else if (common_viewer_caps & CODEC_CAP_HEVC) != 0 {
+                VideoCodecId::Hevc
+            } else {
+                VideoCodecId::H264
+            }
+        }
+        VideoCodecId::Hevc => {
+            if (common_viewer_caps & CODEC_CAP_HEVC) != 0 {
+                VideoCodecId::Hevc
+            } else {
+                VideoCodecId::H264
+            }
+        }
+        VideoCodecId::H264 => VideoCodecId::H264,
+        VideoCodecId::Jpeg => VideoCodecId::Jpeg,
+    }
+}
+
+/// Returns this machine's hardware-decoder capability bitmask (`CODEC_CAP_H264 | ...`) for P2P negotiation.
+#[must_use]
+pub fn local_decoder_capability_mask() -> u8 {
+    let mut mask = CODEC_CAP_H264;
+    if let Some(info) = detect_gpu_hardware_info() {
+        for codec in info.supported_hw_decoders {
+            mask |= codec.capability_bit();
+        }
+    }
+    mask
 }
 
 /// Detected physical monitor connected to the desktop with exact native resolution & refresh rate (Hz).
@@ -142,7 +272,7 @@ impl GpuVendor {
     }
 }
 
-/// Summary of the primary GPU adapter and available hardware video encoders.
+/// Summary of the primary GPU adapter and available hardware video encoders & decoders.
 #[derive(Debug, Clone)]
 pub struct GpuHardwareInfo {
     /// Real DXGI adapter description (e.g. `"AMD Radeon RX 7900 XT"`).
@@ -151,6 +281,8 @@ pub struct GpuHardwareInfo {
     pub vendor: GpuVendor,
     /// Hardware video encoders reported by Windows Media Foundation on this GPU.
     pub supported_hw_encoders: Vec<VideoCodecId>,
+    /// Hardware video decoders verified via D3D11 DXVA decoder profiles + installed Media Foundation MFTs.
+    pub supported_hw_decoders: Vec<VideoCodecId>,
     /// Primary monitor native width in pixels.
     pub primary_width: u32,
     /// Primary monitor native height in pixels.
@@ -214,10 +346,19 @@ pub struct CaptureStepOutput {
 /// Packs an `HwEncodedPacket` into the compact 7-byte Echo P2P video wire format.
 #[must_use]
 pub fn pack_wire_video_frame(pkt: &HwEncodedPacket) -> Vec<u8> {
+    pack_wire_video_frame_ex(pkt, false)
+}
+
+/// Packs an `HwEncodedPacket` into the compact 7-byte Echo P2P video wire format,
+/// optionally setting bit 1 (`stream_reset`) so receivers flush stale DPB reference frames
+/// cleanly before decoding a post-reconfiguration IDR keyframe.
+#[must_use]
+pub fn pack_wire_video_frame_ex(pkt: &HwEncodedPacket, stream_reset: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(7 + pkt.data.len());
     out.push(ECHO_VIDEO_MAGIC);
     out.push(pkt.codec as u8);
-    out.push(u8::from(pkt.is_keyframe));
+    let flags = u8::from(pkt.is_keyframe) | (u8::from(stream_reset) << 1);
+    out.push(flags);
     #[allow(clippy::cast_possible_truncation)]
     let w16 = pkt.width.min(u32::from(u16::MAX)) as u16;
     #[allow(clippy::cast_possible_truncation)]
@@ -235,6 +376,9 @@ pub struct ParsedWireVideoFrame<'a> {
     pub codec: VideoCodecId,
     /// Whether this packet is a keyframe.
     pub is_keyframe: bool,
+    /// `true` if the broadcaster just reconfigured/restarted the encoder and receivers
+    /// should flush their decoder reference buffer before decoding this IDR.
+    pub stream_reset: bool,
     /// Video width in pixels.
     pub width: u32,
     /// Video height in pixels.
@@ -250,11 +394,13 @@ pub fn parse_wire_video_frame(bytes: &[u8]) -> Option<ParsedWireVideoFrame<'_>> 
     if bytes.len() >= 8 && bytes[0] == ECHO_VIDEO_MAGIC {
         let codec = VideoCodecId::from_wire(bytes[1])?;
         let is_keyframe = (bytes[2] & 1) != 0;
+        let stream_reset = (bytes[2] & 2) != 0;
         let width = u32::from(u16::from_le_bytes([bytes[3], bytes[4]]));
         let height = u32::from(u16::from_le_bytes([bytes[5], bytes[6]]));
         return Some(ParsedWireVideoFrame {
             codec,
             is_keyframe,
+            stream_reset,
             width,
             height,
             payload: &bytes[7..],
@@ -264,6 +410,7 @@ pub fn parse_wire_video_frame(bytes: &[u8]) -> Option<ParsedWireVideoFrame<'_>> 
         return Some(ParsedWireVideoFrame {
             codec: VideoCodecId::Jpeg,
             is_keyframe: true,
+            stream_reset: false,
             width: 0,
             height: 0,
             payload: bytes,
@@ -450,6 +597,68 @@ impl HwScreenPipeline {
         }
     }
 
+    /// Updates target bitrate in-place via `ICodecAPI` with zero DXGI/MFT teardown (falls back
+    /// transparently to clean single-session encoder rebuild if the GPU driver rejects dynamic updates).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver fails both live update and fallback encoder rebuild.
+    pub fn reconfigure_bitrate_live(&mut self, bitrate_mbps: u32) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.reconfigure_bitrate_live(bitrate_mbps)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = bitrate_mbps;
+            Ok(())
+        }
+    }
+
+    /// Cleanly shuts down and rebuilds ONLY the hardware encoder (and NV12 scaler if dimensions changed)
+    /// on the existing D3D11 device & DXGI Desktop Duplication session — ZERO overlapping GPU sessions!
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the new encoder/scaler cannot be initialized.
+    pub fn reconfigure_encoder_in_place(
+        &mut self,
+        target_w: u32,
+        target_h: u32,
+        fps: u32,
+        bitrate_mbps: u32,
+        preferred_codec: VideoCodecId,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.reconfigure_encoder_in_place(
+                target_w,
+                target_h,
+                fps,
+                bitrate_mbps,
+                preferred_codec,
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (target_w, target_h, fps, bitrate_mbps, preferred_codec);
+            Ok(())
+        }
+    }
+
+    /// Returns the exponentially smoothed hardware encode time per frame in milliseconds.
+    #[must_use]
+    pub fn avg_encode_ms(&self) -> f32 {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.avg_encode_ms()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0.0
+        }
+    }
+
     /// Acquires the latest DXGI desktop frame (zero DWM stall), converts/scales on GPU to NV12,
     /// feeds the hardware encoder ASIC in VRAM, and optionally produces a lightweight local preview.
     ///
@@ -515,6 +724,28 @@ impl HwVideoDecoder {
         }
     }
 
+    /// Returns `true` if this decoder is actively decoding on GPU D3D11/DXVA hardware
+    /// (as opposed to CPU software Media Foundation fallback).
+    #[must_use]
+    pub fn is_hardware_accelerated(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.is_hardware_accelerated()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    /// Flushes stale reference pictures when the broadcaster signals a stream discontinuity / live reset.
+    pub fn flush_for_discontinuity(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.flush_for_discontinuity();
+        }
+    }
+
     /// Feeds one compressed bitstream packet and returns the latest decoded `(width, height, rgba8)` frame, if ready.
     ///
     /// # Errors
@@ -530,5 +761,94 @@ impl HwVideoDecoder {
             let _ = data;
             Ok(None)
         }
+    }
+}
+
+/// Safe RAII handle to a Windows 10 (2004+) / Windows 11 WASAPI Process Loopback capture worker
+/// that records desktop & game audio while strictly excluding Echo Chat itself and dynamically
+/// cancelling Discord (`Discord.exe`, `DiscordPTB.exe`, `DiscordCanary.exe`, `DiscordDevelopment.exe`).
+pub struct FilteredDesktopAudioCapture {
+    #[cfg(target_os = "windows")]
+    inner: win_audio_loopback::FilteredDesktopAudioCapture,
+}
+
+impl FilteredDesktopAudioCapture {
+    /// Starts process-filtered desktop/game audio capture, invoking `sink` every 10 ms with
+    /// interleaved Float32 PCM frames strictly excluding Echo Chat and Discord.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on non-Windows platforms or Windows versions older than 10 (build 19041/20348)
+    /// so callers can fall back gracefully to standard endpoint loopback.
+    pub fn start(sink: DesktopAudioFrameSink) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Self {
+                inner: win_audio_loopback::FilteredDesktopAudioCapture::start(sink)?,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = sink;
+            Err("WASAPI Process Loopback solo está disponible en Windows 10/11.".to_owned())
+        }
+    }
+
+    /// Active capture sample rate in Hz (`48_000`).
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.sample_rate()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            48_000
+        }
+    }
+
+    /// Active capture channel count (`2` Stereo or `6`/`8` surround).
+    #[must_use]
+    pub const fn channels(&self) -> usize {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.channels()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod codec_negotiation_tests {
+    use super::*;
+
+    #[test]
+    fn negotiates_av1_to_hevc_for_rtx2060_and_h264_for_legacy_gpus() {
+        let rx7800_caps = CODEC_CAP_H264 | CODEC_CAP_HEVC | CODEC_CAP_AV1;
+        let rtx2060_caps = CODEC_CAP_H264 | CODEC_CAP_HEVC;
+        let legacy_caps = CODEC_CAP_H264;
+
+        // RX 7900 XT -> RX 7800 XT: stays on AV1 HW!
+        assert_eq!(
+            negotiate_common_codec(VideoCodecId::Av1, rx7800_caps),
+            VideoCodecId::Av1
+        );
+        // RX 7900 XT -> RX 7800 XT + RTX 2060: auto-negotiates down to HEVC HW!
+        assert_eq!(
+            negotiate_common_codec(VideoCodecId::Av1, rx7800_caps & rtx2060_caps),
+            VideoCodecId::Hevc
+        );
+        // Any legacy GPU without HEVC HW: auto-negotiates down to H.264 HW!
+        assert_eq!(
+            negotiate_common_codec(VideoCodecId::Av1, rtx2060_caps & legacy_caps),
+            VideoCodecId::H264
+        );
+        assert_eq!(
+            negotiate_common_codec(VideoCodecId::Hevc, legacy_caps),
+            VideoCodecId::H264
+        );
     }
 }

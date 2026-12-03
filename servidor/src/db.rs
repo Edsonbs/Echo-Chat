@@ -1070,6 +1070,14 @@ impl ServerDb {
             .unwrap_or_default()
     }
 
+    pub async fn list_user_conversation_ids(&self, user_id: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT id_conversacion FROM participantes WHERE id_usuario = $1")
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+    }
+
     // -------------------------------------------------------------------------
     // CONVERSATIONS, MEMBERS & MULTI-ADMIN PERMISSIONS
     // -------------------------------------------------------------------------
@@ -3057,8 +3065,8 @@ async fn are_friends(pool: &PgPool, u1: &str, u2: &str) -> bool {
 
 async fn query_solicitudes_pendientes(pool: &PgPool, user_id: &str) -> DbResult<Vec<SolicitudDto>> {
     let rows = sqlx::query(
-        "SELECT s.id_solicitante, u1.nombre, u1.id_publico, u1.descripcion,
-                s.id_solicitado, u2.nombre, u2.id_publico, s.fecha_envio
+        "SELECT s.id_solicitante, u1.nombre, u1.id_publico, u1.descripcion, u1.url_foto_perfil,
+                s.id_solicitado, u2.nombre, u2.id_publico, u2.url_foto_perfil, s.fecha_envio
            FROM solicitudes s
            JOIN usuarios u1 ON u1.id = s.id_solicitante
            JOIN usuarios u2 ON u2.id = s.id_solicitado
@@ -3077,18 +3085,20 @@ async fn query_solicitudes_pendientes(pool: &PgPool, user_id: &str) -> DbResult<
             nombre_solicitante: r.get(1),
             id_publico_solicitante: r.get(2),
             descripcion_solicitante: r.get(3),
-            id_solicitado: r.get(4),
-            nombre_solicitado: r.get(5),
-            id_publico_solicitado: r.get(6),
-            fecha_envio: r.get(7),
+            url_foto_solicitante: r.get(4),
+            id_solicitado: r.get(5),
+            nombre_solicitado: r.get(6),
+            id_publico_solicitado: r.get(7),
+            url_foto_solicitado: r.get(8),
+            fecha_envio: r.get(9),
         })
         .collect())
 }
 
 async fn query_solicitudes_enviadas(pool: &PgPool, user_id: &str) -> DbResult<Vec<SolicitudDto>> {
     let rows = sqlx::query(
-        "SELECT s.id_solicitante, u1.nombre, u1.id_publico, u2.descripcion,
-                s.id_solicitado, u2.nombre, u2.id_publico, s.fecha_envio
+        "SELECT s.id_solicitante, u1.nombre, u1.id_publico, u2.descripcion, u1.url_foto_perfil,
+                s.id_solicitado, u2.nombre, u2.id_publico, u2.url_foto_perfil, s.fecha_envio
            FROM solicitudes s
            JOIN usuarios u1 ON u1.id = s.id_solicitante
            JOIN usuarios u2 ON u2.id = s.id_solicitado
@@ -3107,10 +3117,12 @@ async fn query_solicitudes_enviadas(pool: &PgPool, user_id: &str) -> DbResult<Ve
             nombre_solicitante: r.get(1),
             id_publico_solicitante: r.get(2),
             descripcion_solicitante: r.get(3),
-            id_solicitado: r.get(4),
-            nombre_solicitado: r.get(5),
-            id_publico_solicitado: r.get(6),
-            fecha_envio: r.get(7),
+            url_foto_solicitante: r.get(4),
+            id_solicitado: r.get(5),
+            nombre_solicitado: r.get(6),
+            id_publico_solicitado: r.get(7),
+            url_foto_solicitado: r.get(8),
+            fecha_envio: r.get(9),
         })
         .collect())
 }

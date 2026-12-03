@@ -16,9 +16,9 @@ use echo_media::audio::{
 };
 use echo_media::capture::{
     decode_jpeg_to_rgba, drain_windows_ime_commits, enable_windows_emoji_ime,
-    list_available_monitors, list_available_webcams, show_desktop_notification,
-    update_windows_ime_caret_position, EncodedPacketSink, ScreenCaptureHandle, WatchersCheckFn,
-    WebcamCaptureHandle,
+    list_available_monitors, list_available_webcams, local_decoder_capability_mask,
+    show_desktop_notification, update_windows_ime_caret_position, EncodedPacketSink,
+    ScreenCaptureHandle, WatcherCapsFn, WatchersCheckFn, WebcamCaptureHandle,
 };
 use echo_net::client::EchoApiClient;
 use echo_net::p2p::{P2pIncomingMedia, P2pMediaSession};
@@ -26,7 +26,7 @@ use echo_net::protocol::{
     AuthChallengeResponse, AuthResponse, AuthStepResponse, ExpulsionTemporalDto, WsPacket,
 };
 use echo_net::ws::{WsClientEvent, WsConnectionHandle};
-use echo_storage::models::ConfiguracionDispositivoRecord;
+use echo_storage::models::{ConfiguracionDispositivoRecord, MensajeDetail, UsuarioRecord};
 use echo_unfurl::{extract_urls_from_text, is_rich_social_platform, unfurl_social_link};
 use iced::event;
 use iced::keyboard;
@@ -45,19 +45,21 @@ use crate::message::{
 };
 use crate::session::{
     attachment_cache_dir, avatar_cache_dir, clear_saved_session, clear_workspace_cache,
-    save_session, save_workspace_cache_active_conv_async, save_workspace_cache_snapshot_async,
-    unfurl_cache_dir, SavedSession, DEFAULT_SERVER_URL,
+    save_audio_prefs_async, save_session, save_workspace_cache_active_conv_async,
+    save_workspace_cache_snapshot_async, unfurl_cache_dir, AudioPrefs, SavedSession,
+    DEFAULT_SERVER_URL,
 };
 use crate::slide_transition::{slide_transition, SlideAxis};
 use crate::spring::{DampedSpring, SpringConfig};
 use crate::state::{
     build_blurred_backdrop_levels, build_circular_avatar_handle, build_rounded_chat_image_handle,
     crop_screenshot_to_handle, dto_to_mensaje, dto_to_participante, dto_to_usuario,
-    is_safe_inline_image_name, probe_hardware_devices, round_rgba_corners, ActiveCallDropdown,
-    ActiveModal, CallPipState, CallSessionPhase, DecodedGifFrames, EchoUiState,
-    ImageLightboxState, LiveVideoFrame, ModalOriginRect, ModalSourceKind, PendingAuthChallenge,
-    PendingCalendarSlide, PendingChatSlide, PendingPaneSlide, SendingMessageAnimation,
-    StagedAttachment, MAX_ATTACHMENT_BYTES, TIMEOUT_LEVELS,
+    is_safe_inline_image_name, prepare_avatar_png_bytes, probe_hardware_devices,
+    round_rgba_corners, ActiveCallDropdown, ActiveModal, CallPipState, CallSessionPhase,
+    DecodedGifFrames, EchoUiState, FriendMorphSection, FriendMorphSource, ImageLightboxState,
+    LiveVideoFrame, ModalOriginRect, ModalSourceKind, PendingAuthChallenge, PendingCalendarSlide,
+    PendingChatSlide, PendingPaneSlide, SendingMessageAnimation, StagedAttachment,
+    MAX_ATTACHMENT_BYTES, TIMEOUT_LEVELS,
 };
 use crate::theme::{
     acoustic_resonance_theme, modal_card_style, obsidian_backdrop_style,
@@ -69,7 +71,9 @@ use crate::updater::{
 use crate::views::auth_view::render_auth_screen;
 use crate::views::calendar_panel::render_calendar_view;
 use crate::views::call_overlay::render_call_ringing_overlay;
-use crate::views::chat_feed::{render_chat_workspace, render_emoji_picker_overlay};
+use crate::views::chat_feed::{
+    render_chat_workspace, render_emoji_picker_overlay, render_sending_flight_overlay,
+};
 use crate::views::friends_panel::render_friends_view;
 use crate::views::media_overlay::{
     render_call_fullscreen_overlay, render_chat_autoscroll_overlay, render_image_lightbox,
@@ -86,6 +90,15 @@ use crate::views::spatial_room::{
 const CLOCK_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// Active call / ringing realtime poll interval (~30 Hz for audio/video/P2P smoothness).
 const CALL_POLL_INTERVAL: Duration = Duration::from_millis(33);
+/// Re-transmit `WsPacket::CallInvite` every 3 s while ringing so brief reconnects/launches never miss calls.
+const OUTGOING_CALL_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+/// Automatically end unanswered outgoing calls after 45 s.
+const OUTGOING_CALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// Auto-dismiss an `IncomingRinging` call if the caller stops refreshing invites for 18 s (e.g. caller crashed).
+const INCOMING_CALL_STALE_TIMEOUT: Duration = Duration::from_secs(18);
+/// Retry `P2pOffer` + UDP hole-punch keepalive every 2 s (up to 4 retries) for peers not yet UDP-verified.
+const P2P_OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const P2P_OFFER_MAX_RETRIES: u8 = 4;
 /// Idle authenticated WebSocket & Windows IME emoji drain interval when focused.
 const IDLE_WS_POLL_INTERVAL: Duration = Duration::from_millis(60);
 /// Ultra-low-power background WebSocket drain interval when the window is unfocused.
@@ -109,7 +122,7 @@ impl EchoApp {
     /// When a saved session exists, boots straight into the authenticated workspace (zero login flash)
     /// while validating the token, syncing live data, and probing GPU/audio/display hardware in parallel.
     pub fn new() -> (Self, Task<EchoUiMessage>) {
-        let state = EchoUiState::new_boot();
+        let mut state = EchoUiState::new_boot();
         let mut tasks = Vec::new();
 
         // Probe GPU codecs, monitors, webcams, microphones, and outputs asynchronously
@@ -130,6 +143,14 @@ impl EchoApp {
         ));
 
         if state.auth_validating_saved_session {
+            // Spawn the real-time WebSocket immediately in parallel with `/auth/me` so incoming
+            // calls & crash-recovery orphan sweeps run in <100 ms even if `/auth/me` hits a blip.
+            // (If `/auth/me` rejects the saved token, `clear_for_logout()` cleanly closes the WS.)
+            if state.ws.is_none() {
+                if let Some(tok) = state.api.token().map(str::to_owned) {
+                    state.ws = Some(WsConnectionHandle::spawn(state.api.ws_url(), tok));
+                }
+            }
             let api_me = state.api.clone();
             tasks.push(Task::perform(
                 async move { api_me.me().await },
@@ -232,14 +253,24 @@ impl EchoApp {
             }
             EchoUiMessage::AuthColorSelected(hex) => {
                 self.state.auth_color_input = hex;
+                self.state.auth_avatar_file = None;
+                self.state.auth_avatar_preview_handle = None;
             }
             EchoUiMessage::PickAuthAvatarFile => {
                 return Task::perform(pick_image_with_rfd(), EchoUiMessage::AuthAvatarFilePicked);
             }
             EchoUiMessage::AuthAvatarFilePicked(path_opt) => {
                 if let Some(path) = path_opt {
-                    self.state.auth_avatar_preview_handle = build_circular_avatar_handle(&path);
-                    self.state.auth_avatar_file = Some(path);
+                    if let Some(handle) = build_circular_avatar_handle(&path) {
+                        self.state.auth_avatar_preview_handle = Some(handle);
+                        self.state.auth_avatar_file = Some(path);
+                        self.state.auth_error = None;
+                    } else {
+                        self.state.auth_error = Some(
+                            "No se pudo leer esa imagen. Elige un archivo PNG, JPG, WebP o GIF válido."
+                                .to_owned(),
+                        );
+                    }
                 }
             }
             EchoUiMessage::ClearAuthAvatarFile => {
@@ -485,8 +516,10 @@ impl EchoApp {
                     }
                 }
             }
-            EchoUiMessage::AvatarCached(url, local_path) => {
-                self.state.cache_avatar_path(url, local_path);
+            EchoUiMessage::AvatarCached(url, local_path_opt) => {
+                if let Some(local_path) = local_path_opt {
+                    self.state.cache_avatar_path(url, local_path);
+                }
             }
             EchoUiMessage::AttachmentCached(url, local_path) => {
                 let path_str = local_path.display().to_string();
@@ -626,6 +659,63 @@ impl EchoApp {
             EchoUiMessage::MessageSentResult(res) => {
                 return self.handle_message_sent_result(res);
             }
+            EchoUiMessage::OptimisticMessageSent {
+                optimistic_id,
+                conv_id,
+                fallback_caption,
+                res,
+            } => {
+                return self.handle_optimistic_message_sent(
+                    &optimistic_id,
+                    &conv_id,
+                    fallback_caption,
+                    res,
+                );
+            }
+            EchoUiMessage::SendFlightSrcBoundsReady(seq, rect_opt) => {
+                if let Some(r) = rect_opt {
+                    self.state.last_composer_rect = Some(r);
+                }
+                let fallback_src = iced::Rectangle {
+                    x: (self.state.window_width * 0.28).max(48.0),
+                    y: (self.state.window_height - 68.0).max(48.0),
+                    width: (self.state.window_width * 0.55).max(200.0),
+                    height: 36.0,
+                };
+                if let Some(flight) = self.state.sending_flight.as_mut() {
+                    if flight.seq == seq {
+                        flight.src_rect = rect_opt
+                            .or(self.state.last_composer_rect)
+                            .or(Some(fallback_src));
+                        self.finalize_send_flight_if_ready();
+                    }
+                }
+            }
+            EchoUiMessage::SendFlightDstBoundsReady(seq, rect_opt) => {
+                if let Some(flight) = self.state.sending_flight.as_mut() {
+                    if flight.seq == seq {
+                        if let Some(r) = rect_opt {
+                            flight.dst_rect = Some(r);
+                            self.finalize_send_flight_if_ready();
+                        } else if flight.dst_retry_count < 2 {
+                            flight.dst_retry_count += 1;
+                            let target_id =
+                                container::Id::new(format!("msg_bubble_{}", flight.message_id));
+                            return scrollable::snap_to(
+                                self.state.chat_scroll_id.clone(),
+                                scrollable::RelativeOffset::END,
+                            )
+                            .chain(
+                                container::visible_bounds(target_id)
+                                    .map(move |r| EchoUiMessage::SendFlightDstBoundsReady(seq, r)),
+                            );
+                        } else {
+                            // Filtered out (e.g. search active) or off-screen: settle cleanly so never hidden.
+                            self.state.sending_flight = None;
+                        }
+                    }
+                }
+            }
             EchoUiMessage::NetworkActionResult(res) => match res {
                 Ok(maybe_conv_id) => {
                     self.state.status_banner = None;
@@ -646,7 +736,7 @@ impl EchoApp {
                     let mut tasks = Vec::new();
                     if let Some(url) = user.url_foto_perfil.clone() {
                         if url.starts_with("/api/v1/avatars/")
-                            && !self.state.avatar_cache.contains_key(&url)
+                            && !self.state.avatar_handles.contains_key(&url)
                         {
                             tasks.push(spawn_download_avatar(self.state.api.clone(), url));
                         }
@@ -663,6 +753,46 @@ impl EchoApp {
                 Err(err) => {
                     self.state.status_banner = Some(err);
                 }
+            },
+            EchoUiMessage::UserInspectedRefreshResult(res) => match res {
+                Ok(dto) => {
+                    let fresh = dto_to_usuario(dto);
+                    let mut tasks = Vec::new();
+                    if let Some(url) = fresh.url_foto_perfil.clone() {
+                        if url.starts_with("/api/v1/avatars/")
+                            && !self.state.avatar_handles.contains_key(&url)
+                        {
+                            tasks.push(spawn_download_avatar(self.state.api.clone(), url));
+                        }
+                    }
+                    if let ActiveModal::UserProfile(ref mut cur) = self.state.active_modal {
+                        if cur.id == fresh.id && !self.state.modal_closing {
+                            **cur = fresh.clone();
+                        }
+                    } else if let Some((ActiveModal::UserProfile(ref mut cur), _)) =
+                        self.state.pending_modal_open
+                    {
+                        if cur.id == fresh.id {
+                            **cur = fresh.clone();
+                        }
+                    }
+                    if let Some(ref mut src) = self.state.active_friend_morph {
+                        if src.user_id == fresh.id {
+                            src.display_name = fresh.nombre.clone();
+                            if fresh.url_foto_perfil.is_some() {
+                                src.avatar_url = fresh.url_foto_perfil.clone();
+                            }
+                            if src.section == FriendMorphSection::Friend {
+                                src.status_id = Some(fresh.estado_id.clone());
+                                src.status_label = Some(fresh.estado_nombre.clone());
+                                src.subtitle = fresh.descripcion.clone().unwrap_or_default();
+                            }
+                        }
+                    }
+                    tasks.push(self.spawn_sync_workspace());
+                    return Task::batch(tasks);
+                }
+                Err(_) => {}
             },
             EchoUiMessage::PollRealtimeTick => {
                 return self.handle_poll_realtime_tick();
@@ -838,6 +968,22 @@ impl EchoApp {
                 self.state.call_fullscreen_pan_y = 0.0;
             }
             EchoUiMessage::OpenCallVideoFullscreen(target) => {
+                if let crate::state::CallFullscreenTarget::RemoteScreen(ref uid) = target {
+                    let entry = self
+                        .state
+                        .remote_screen_tiles
+                        .entry(uid.clone())
+                        .or_default();
+                    entry.is_watching = true;
+                    entry.watch_spring.set_target(1.0);
+                    entry.last_bootstrap_pli_at = Some(Instant::now());
+                    if let Some(ref p2p) = self.state.p2p {
+                        p2p.set_watching_remote_screen(uid, true);
+                        if !self.state.remote_screen_frames.contains_key(uid) {
+                            p2p.send_screen_pli(uid, 0);
+                        }
+                    }
+                }
                 self.state.call_fullscreen_video = Some(target);
                 self.state.call_fullscreen_zoom = 1.0;
                 self.state.call_fullscreen_pan_x = 0.0;
@@ -930,6 +1076,9 @@ impl EchoApp {
                         .set_target(if want { 1.0 } else { 0.0 });
                     self.state.last_animation_instant = None;
                 }
+            }
+            EchoUiMessage::ToggleStreamStatsOverlay => {
+                self.state.show_stream_stats_overlay = !self.state.show_stream_stats_overlay;
             }
             EchoUiMessage::ToggleCallOsFullscreen => {
                 if self.state.call_os_fullscreen {
@@ -1240,6 +1389,7 @@ impl EchoApp {
                     .sidebar_spring
                     .set_target(if self.state.left_sidebar_open { 1.0 } else { 0.0 });
                 self.state.last_animation_instant = None;
+                self.state.sync_mosaic_tile_targets();
             }
             EchoUiMessage::WindowResized(width, height) => {
                 let was_overlay = self.state.responsive().overlay_sidebar;
@@ -1249,6 +1399,8 @@ impl EchoApp {
                 self.state.smooth_window_h.set_target(height);
                 self.state.last_animation_instant = None;
                 self.state.viewport.viewport_height_px = (height - 220.0).max(240.0);
+                self.state.last_composer_rect = None;
+                self.state.sending_flight = None;
                 self.sync_windows_ime_caret();
                 let is_now_overlay =
                     crate::responsive::ResponsiveMetrics::compute(width, height, self.state.sidebar_spring.value())
@@ -1282,6 +1434,7 @@ impl EchoApp {
                     self.state.modal_closing = false;
                     self.state.modal_blur_levels = None;
                     self.state.hidden_morph_source = ModalSourceKind::None;
+                    self.state.active_friend_morph = None;
                     self.state.modal_spring = DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
                 }
                 self.state.lightbox_spring.step(dt);
@@ -1380,22 +1533,16 @@ impl EchoApp {
                 {
                     self.state.calendar_slide_snapshot = None;
                 }
-                let mut keep_chat_pinned = false;
                 if let Some(flight) = self.state.sending_flight.as_mut() {
-                    keep_chat_pinned = true;
-                    flight.spring.step(dt);
-                    if flight.spring.is_at_rest() {
-                        self.state.sending_flight = None;
+                    if flight.bounds_ready {
+                        flight.spring.step(dt);
+                        if flight.spring.is_at_rest() {
+                            self.state.sending_flight = None;
+                        }
                     }
                 }
                 if !self.state.any_spring_active() {
                     self.state.last_animation_instant = None;
-                }
-                if keep_chat_pinned {
-                    return scrollable::snap_to(
-                        self.state.chat_scroll_id.clone(),
-                        scrollable::RelativeOffset::END,
-                    );
                 }
                 if pane_slide_just_finished
                     && self.state.active_pane == ActiveWorkspacePane::ChatFeed
@@ -1410,8 +1557,21 @@ impl EchoApp {
                 }
             }
             EchoUiMessage::ChatFeedScrolled(offset_y, max_y) => {
-                self.state.viewport.scroll_offset_px = offset_y.max(0.0);
-                self.state.chat_scroll_max_y = max_y.max(0.0);
+                let new_y = offset_y.max(0.0);
+                let clamped_max = max_y.max(0.0);
+                self.state.viewport.scroll_offset_px = new_y;
+                self.state.chat_scroll_max_y = clamped_max;
+                // If the user manually scrolls upward away from the bottom while a message is
+                // mid-flight, settle it cleanly into the scrollable rather than landing at a stale Y.
+                if let Some(flight) = self.state.sending_flight.as_ref() {
+                    if flight.bounds_ready
+                        && flight.spring.value() > 0.05
+                        && clamped_max > 4.0
+                        && new_y < clamped_max - 4.0
+                    {
+                        self.state.sending_flight = None;
+                    }
+                }
             }
             EchoUiMessage::StartChatAutoScroll(origin) => {
                 if self.state.chat_autoscroll_active {
@@ -1639,18 +1799,22 @@ impl EchoApp {
                     .or_default();
                 entry.is_watching = true;
                 entry.watch_spring.set_target(1.0);
+                entry.last_bootstrap_pli_at = Some(Instant::now());
                 self.state.last_animation_instant = None;
                 if let Some(ref p2p) = self.state.p2p {
                     p2p.set_watching_remote_screen(&uid, true);
+                    p2p.send_screen_pli(&uid, 0);
                 }
             }
             EchoUiMessage::UnwatchRemoteScreen(uid) => {
                 if let Some(entry) = self.state.remote_screen_tiles.get_mut(&uid) {
                     entry.is_watching = false;
                     entry.watch_spring.set_target(0.0);
+                    entry.last_bootstrap_pli_at = None;
                 }
                 self.state.last_animation_instant = None;
                 self.state.remote_screen_frames.remove(&uid);
+                self.state.remote_video_decoder.reset_screen_stream(&uid);
                 self.state.audio_engine.clear_remote_screen_audio(&uid);
                 if let Some(ref p2p) = self.state.p2p {
                     p2p.set_watching_remote_screen(&uid, false);
@@ -1996,6 +2160,9 @@ impl EchoApp {
         if let Some(call_dd) = render_active_call_dropdown_overlay(&self.state) {
             layers.push(call_dd);
         }
+        if let Some(send_flight_ov) = render_sending_flight_overlay(&self.state) {
+            layers.push(send_flight_ov);
+        }
         if let Some(emoji_ov) = render_emoji_picker_overlay(&self.state) {
             layers.push(emoji_ov);
         }
@@ -2186,8 +2353,16 @@ impl EchoApp {
                 let mut auth_resp = api.verify_auth_code(&challenge.challenge_id, &code).await?;
                 if let Some(photo_path) = avatar_file {
                     let authed_api = EchoApiClient::new(&base_url, Some(auth_resp.token.clone()));
-                    if let Ok(av) = authed_api.upload_avatar(&photo_path).await {
-                        auth_resp.user.url_foto_perfil = Some(av.url_foto_perfil);
+                    if let Ok(Ok(png_bytes)) =
+                        tokio::task::spawn_blocking(move || prepare_avatar_png_bytes(&photo_path))
+                            .await
+                    {
+                        if let Ok(av) = authed_api
+                            .upload_avatar_bytes(png_bytes, "avatar.png")
+                            .await
+                        {
+                            auth_resp.user.url_foto_perfil = Some(av.url_foto_perfil);
+                        }
                     }
                 }
                 Ok(auth_resp)
@@ -2475,6 +2650,33 @@ impl EchoApp {
             return Task::none();
         }
 
+        let mut mapped_msgs = mapped_msgs;
+        // Preserve any optimistically-inserted local messages still awaiting HTTP confirmation,
+        // or smoothly remap an active send-flight's message ID if the server copy already arrived.
+        let pending_optimistics: Vec<MensajeDetail> = self
+            .state
+            .mensajes
+            .iter()
+            .filter(|m| m.id.starts_with("optimistic_"))
+            .cloned()
+            .collect();
+        for opt in pending_optimistics {
+            if let Some(confirmed) = mapped_msgs
+                .iter()
+                .rev()
+                .take(12)
+                .find(|m| m.id_autor == opt.id_autor && m.contenido == opt.contenido)
+            {
+                if let Some(flight) = self.state.sending_flight.as_mut() {
+                    if flight.message_id == opt.id {
+                        flight.message_id = confirmed.id.clone();
+                    }
+                }
+            } else {
+                mapped_msgs.push(opt);
+            }
+        }
+
         let msgs_unchanged = !self.state.mensajes.is_empty()
             && self.state.mensajes.len() == mapped_msgs.len()
             && self
@@ -2592,12 +2794,6 @@ impl EchoApp {
             Ok(msg_dto) => {
                 let detail = dto_to_mensaje(msg_dto);
                 let msg_id = detail.id.clone();
-                let body_preview = detail.plain_text_display();
-                let reply_author = detail.respuesta_autor_nombre.clone();
-                let reply_snippet = detail
-                    .respuesta_contenido_preview
-                    .as_deref()
-                    .map(|s| s.chars().take(72).collect());
 
                 if let Some(cached) = self
                     .state
@@ -2608,24 +2804,17 @@ impl EchoApp {
                         cached.push(detail.clone());
                     }
                 }
+                let mut flight_task = Task::none();
                 if detail.id_conversacion == self.state.active_conversacion_id {
                     if !self.state.mensajes.iter().any(|m| m.id == detail.id) {
                         self.state.mensajes.push(detail.clone());
                     }
-                    self.start_send_flight_animation(
-                        msg_id,
-                        body_preview,
-                        reply_author,
-                        reply_snippet,
-                    );
+                    flight_task = self.start_send_flight_animation(msg_id);
                 }
 
                 let mut tasks = vec![
                     self.spawn_sync_workspace(),
-                    scrollable::snap_to(
-                        self.state.chat_scroll_id.clone(),
-                        scrollable::RelativeOffset::END,
-                    ),
+                    flight_task,
                     self.focus_composer_task(),
                 ];
                 if let Some(att) = detail.parsed_attachment() {
@@ -2657,6 +2846,78 @@ impl EchoApp {
         }
     }
 
+    fn handle_optimistic_message_sent(
+        &mut self,
+        optimistic_id: &str,
+        conv_id: &str,
+        fallback_caption: String,
+        res: Result<echo_net::protocol::MensajeDto, String>,
+    ) -> Task<EchoUiMessage> {
+        let replace_in_vec = |vec: &mut Vec<MensajeDetail>, detail: &MensajeDetail| {
+            let already_confirmed = vec.iter().any(|m| m.id == detail.id);
+            if already_confirmed {
+                vec.retain(|m| m.id != optimistic_id);
+            } else if let Some(slot) = vec.iter_mut().find(|m| m.id == optimistic_id) {
+                *slot = detail.clone();
+            } else {
+                vec.push(detail.clone());
+            }
+        };
+
+        match res {
+            Ok(msg_dto) => {
+                let detail = dto_to_mensaje(msg_dto);
+                if let Some(cached) = self
+                    .state
+                    .cached_messages_by_conv
+                    .get_mut(&detail.id_conversacion)
+                {
+                    replace_in_vec(cached, &detail);
+                }
+                if detail.id_conversacion == self.state.active_conversacion_id {
+                    replace_in_vec(&mut self.state.mensajes, &detail);
+                }
+                if let Some(flight) = self.state.sending_flight.as_mut() {
+                    if flight.message_id == optimistic_id {
+                        flight.message_id = detail.id.clone();
+                    }
+                }
+
+                let mut tasks = vec![self.spawn_sync_workspace()];
+                for url in extract_urls_from_text(&detail.contenido) {
+                    if is_rich_social_platform(&url)
+                        && !self.state.link_previews.contains_key(&url)
+                    {
+                        self.state.link_previews.insert(url.clone(), None);
+                        tasks.push(spawn_unfurl_social_link(url));
+                    }
+                }
+                Task::batch(tasks)
+            }
+            Err(err) => {
+                if let Some(cached) = self.state.cached_messages_by_conv.get_mut(conv_id) {
+                    cached.retain(|m| m.id != optimistic_id);
+                }
+                if conv_id == self.state.active_conversacion_id {
+                    self.state.mensajes.retain(|m| m.id != optimistic_id);
+                    if self.state.composer_input.is_empty() {
+                        self.state.composer_input = fallback_caption;
+                    }
+                }
+                if self
+                    .state
+                    .sending_flight
+                    .as_ref()
+                    .is_some_and(|f| f.message_id == optimistic_id)
+                {
+                    self.state.sending_flight = None;
+                }
+                self.state.status_banner = Some(err);
+                Task::none()
+            }
+        }
+    }
+
     // =========================================================================
     // REAL-TIME WEBSOCKET, RINGTONE, P2P MEDIA, WEBCAM & SCREEN SHARE LOOP
     // =========================================================================
@@ -2678,7 +2939,8 @@ impl EchoApp {
             download_tasks.push(self.focus_composer_at_end_task());
         }
 
-        // 1. Drain incoming WebSocket events
+        // 1. Self-heal WebSocket handle if authenticated & drain incoming WebSocket events
+        self.ensure_ws_spawned();
         let ws_events = self
             .state
             .ws
@@ -2689,6 +2951,53 @@ impl EchoApp {
             match ev {
                 WsClientEvent::Connected => {
                     self.state.ws_connected = true;
+                    need_sync = true;
+                    match self.state.call_phase.clone() {
+                        CallSessionPhase::Idle => {
+                            // Fresh-boot / post-crash orphan room sweep: immediately release any
+                            // dead server call room left behind by a previous process crash!
+                            if !self.state.local_user.id.is_empty() {
+                                if let Some(ref ws) = self.state.ws {
+                                    ws.send(WsPacket::CallHangup {
+                                        call_id: String::new(),
+                                        conversacion_id: "*".to_owned(),
+                                        user_id: self.state.local_user.id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        CallSessionPhase::OutgoingRinging { .. } => {
+                            self.send_outgoing_call_invite();
+                        }
+                        CallSessionPhase::Active {
+                            call_id,
+                            conversacion_id,
+                            ..
+                        } => {
+                            if let Some(ref ws) = self.state.ws {
+                                ws.send(WsPacket::CallAccept {
+                                    call_id: call_id.clone(),
+                                    conversacion_id: conversacion_id.clone(),
+                                    user_id: self.state.local_user.id.clone(),
+                                    user_name: self.state.local_user.nombre.clone(),
+                                    user_handle: self.state.local_user.id_publico.clone(),
+                                    user_avatar: self.state.local_user.url_foto_perfil.clone(),
+                                });
+                            }
+                            let remote_ids: Vec<String> = self
+                                .state
+                                .spatial_avatars
+                                .iter()
+                                .filter(|p| p.user_id != self.state.local_user.id)
+                                .map(|p| p.user_id.clone())
+                                .collect();
+                            for uid in remote_ids {
+                                self.send_p2p_offer_to(&call_id, &conversacion_id, &uid);
+                            }
+                            self.broadcast_local_call_state();
+                        }
+                        CallSessionPhase::IncomingRinging { .. } => {}
+                    }
                 }
                 WsClientEvent::Disconnected(_) => {
                     self.state.ws_connected = false;
@@ -2702,6 +3011,97 @@ impl EchoApp {
                     );
                 }
             }
+        }
+
+        // 1b. Self-healing call signaling timers (3 s invite retry, 45 s unanswered timeout,
+        //     18 s ghost incoming-call cleanup, and P2P UDP offer retries for unverified peers)
+        match self.state.call_phase.clone() {
+            CallSessionPhase::OutgoingRinging {
+                call_id,
+                conversacion_id,
+                target_title,
+                ..
+            } => {
+                if self
+                    .state
+                    .outgoing_ring_started_at
+                    .is_some_and(|t| t.elapsed() >= OUTGOING_CALL_TIMEOUT)
+                {
+                    if let Some(ref ws) = self.state.ws {
+                        ws.send(WsPacket::CallHangup {
+                            call_id,
+                            conversacion_id,
+                            user_id: self.state.local_user.id.clone(),
+                        });
+                    }
+                    self.state.teardown_call_media();
+                    self.state.status_banner = Some(format!("Sin respuesta en {target_title}."));
+                } else if self.state.ws_connected
+                    && self
+                        .state
+                        .outgoing_last_invite_at
+                        .map_or(true, |t| t.elapsed() >= OUTGOING_CALL_RETRY_INTERVAL)
+                {
+                    self.send_outgoing_call_invite();
+                }
+            }
+            CallSessionPhase::IncomingRinging { .. } => {
+                if self
+                    .state
+                    .incoming_ring_last_seen_at
+                    .is_some_and(|t| t.elapsed() >= INCOMING_CALL_STALE_TIMEOUT)
+                {
+                    self.state.teardown_call_media();
+                }
+            }
+            CallSessionPhase::Active {
+                call_id,
+                conversacion_id,
+                ..
+            } => {
+                if self.state.ws_connected {
+                    if let Some(p2p) = self.state.p2p.clone() {
+                        let remote_ids: Vec<String> = self
+                            .state
+                            .spatial_avatars
+                            .iter()
+                            .filter(|p| p.user_id != self.state.local_user.id)
+                            .map(|p| p.user_id.clone())
+                            .collect();
+                        let now = Instant::now();
+                        let mut punched = false;
+                        for uid in remote_ids {
+                            if p2p.has_verified_peer(&uid) {
+                                self.state.p2p_offer_retries.remove(&uid);
+                            } else {
+                                let should_retry = match self.state.p2p_offer_retries.get(&uid) {
+                                    Some(&(last_at, attempts)) => {
+                                        attempts < P2P_OFFER_MAX_RETRIES
+                                            && last_at.elapsed() >= P2P_OFFER_RETRY_INTERVAL
+                                    }
+                                    None => true,
+                                };
+                                if should_retry {
+                                    let next_attempts = self
+                                        .state
+                                        .p2p_offer_retries
+                                        .get(&uid)
+                                        .map_or(1, |&(_, a)| a.saturating_add(1));
+                                    self.state
+                                        .p2p_offer_retries
+                                        .insert(uid.clone(), (now, next_attempts));
+                                    self.send_p2p_offer_to(&call_id, &conversacion_id, &uid);
+                                    punched = true;
+                                }
+                            }
+                        }
+                        if punched {
+                            p2p.punch_keepalive();
+                        }
+                    }
+                }
+            }
+            CallSessionPhase::Idle => {}
         }
 
         // 2. Capture local webcam frame (zero-copy GPU texture handle + P2P send when active)
@@ -2840,6 +3240,11 @@ impl EchoApp {
                                 }
                             }
                         }
+                        P2pIncomingMedia::ScreenPliRequested { user_id: _ } => {
+                            if let Some(ref scr) = self.state.screen_capture {
+                                scr.request_keyframe();
+                            }
+                        }
                     }
                 }
             }
@@ -2873,6 +3278,28 @@ impl EchoApp {
             }
             if screen_set_changed {
                 self.state.sync_mosaic_tile_targets();
+            }
+
+            // Self-healing remote stream bootstrap: if we are actively watching a peer's stream
+            // (in mosaic or fullscreen) and haven't decoded the first live frame yet, re-send
+            // `PKT_SCREEN_WATCH` + `PLI(0)` every 1.5 s so a dropped UDP packet never stalls video!
+            if let Some(ref p2p) = self.state.p2p {
+                let now = Instant::now();
+                for (uid, tile) in &mut self.state.remote_screen_tiles {
+                    if !tile.is_watching {
+                        continue;
+                    }
+                    if self.state.remote_screen_frames.contains_key(uid) {
+                        tile.last_bootstrap_pli_at = None;
+                    } else if tile
+                        .last_bootstrap_pli_at
+                        .map_or(true, |t| t.elapsed() >= Duration::from_millis(1500))
+                    {
+                        tile.last_bootstrap_pli_at = Some(now);
+                        p2p.set_watching_remote_screen(uid, true);
+                        p2p.send_screen_pli(uid, 0);
+                    }
+                }
             }
 
             self.refresh_audio_mixer_gains();
@@ -2949,7 +3376,17 @@ impl EchoApp {
                     .get_mut(&detail.id_conversacion)
                 {
                     if !cached.iter().any(|m| m.id == detail.id) {
-                        cached.push(detail.clone());
+                        if !is_incoming {
+                            if let Some(slot) = cached.iter_mut().find(|m| {
+                                m.id.starts_with("optimistic_") && m.contenido == detail.contenido
+                            }) {
+                                *slot = detail.clone();
+                            } else {
+                                cached.push(detail.clone());
+                            }
+                        } else {
+                            cached.push(detail.clone());
+                        }
                     }
                 }
                 if detail.id_conversacion == self.state.active_conversacion_id {
@@ -2975,8 +3412,25 @@ impl EchoApp {
                                 }
                             }
                         }
-                        self.state.mensajes.push(detail);
-                        *need_scroll = true;
+                        let mut replaced_optimistic = false;
+                        if !is_incoming {
+                            if let Some(slot) = self.state.mensajes.iter_mut().find(|m| {
+                                m.id.starts_with("optimistic_") && m.contenido == detail.contenido
+                            }) {
+                                let old_id = slot.id.clone();
+                                *slot = detail.clone();
+                                if let Some(flight) = self.state.sending_flight.as_mut() {
+                                    if flight.message_id == old_id {
+                                        flight.message_id = detail.id.clone();
+                                    }
+                                }
+                                replaced_optimistic = true;
+                            }
+                        }
+                        if !replaced_optimistic {
+                            self.state.mensajes.push(detail);
+                            *need_scroll = true;
+                        }
                     }
                     // Mark read immediately since user is viewing this chat
                     let api = self.state.api.clone();
@@ -3001,31 +3455,89 @@ impl EchoApp {
                 with_video,
                 audio_mode,
             } => {
-                if caller_id != self.state.local_user.id
-                    && matches!(self.state.call_phase, CallSessionPhase::Idle)
-                    && self
+                if caller_id == self.state.local_user.id
+                    || self
                         .state
                         .local_timeout_remaining_secs(&conversacion_id)
-                        .is_none()
+                        .is_some()
                 {
-                    if !self.state.window_is_focused
-                        && !self.state.is_conversation_muted_now(&conversacion_id)
+                    return;
+                }
+                if let Some(ref url) = caller_avatar {
+                    if url.starts_with("/api/v1/avatars/")
+                        && !self.state.avatar_handles.contains_key(url)
                     {
-                        show_desktop_notification(
-                            &format!("Llamada entrante · {caller_name}"),
-                            "Abre Echo para contestar la llamada.",
+                        download_tasks.push(spawn_download_avatar(
+                            self.state.api.clone(),
+                            url.clone(),
+                        ));
+                    }
+                }
+                match self.state.call_phase.clone() {
+                    CallSessionPhase::Idle => {
+                        if !self.state.window_is_focused
+                            && !self.state.is_conversation_muted_now(&conversacion_id)
+                        {
+                            show_desktop_notification(
+                                &format!("Llamada entrante · {caller_name}"),
+                                "Abre Echo para contestar la llamada.",
+                            );
+                        }
+                        self.state.incoming_ring_last_seen_at = Some(Instant::now());
+                        self.state.call_phase = CallSessionPhase::IncomingRinging {
+                            call_id,
+                            conversacion_id,
+                            caller_id,
+                            caller_name,
+                            caller_avatar,
+                            with_video,
+                            audio_mode,
+                        };
+                        self.state.audio_engine.set_ringtone_mode(RINGTONE_INCOMING);
+                    }
+                    CallSessionPhase::IncomingRinging {
+                        call_id: cur_cid, ..
+                    } if cur_cid == call_id => {
+                        // Refresh heartbeat watchdog silently (no duplicate ringtone/toast!)
+                        self.state.incoming_ring_last_seen_at = Some(Instant::now());
+                    }
+                    CallSessionPhase::OutgoingRinging {
+                        conversacion_id: cur_conv,
+                        target_title,
+                        ..
+                    } if cur_conv == conversacion_id => {
+                        // Simultaneous-calling glare OR joining an ongoing room in the exact same chat:
+                        // automatically converge into the authoritative `call_id` immediately!
+                        let _ = self.accept_call_into_active(
+                            call_id,
+                            conversacion_id,
+                            caller_id,
+                            caller_name,
+                            caller_avatar,
+                            audio_mode,
+                            target_title,
                         );
                     }
-                    self.state.call_phase = CallSessionPhase::IncomingRinging {
-                        call_id,
-                        conversacion_id,
-                        caller_id,
-                        caller_name,
-                        caller_avatar,
-                        with_video,
-                        audio_mode,
-                    };
-                    self.state.audio_engine.set_ringtone_mode(RINGTONE_INCOMING);
+                    CallSessionPhase::Active {
+                        call_id: cur_cid,
+                        conversacion_id: cur_conv,
+                        ..
+                    } if cur_conv == conversacion_id && cur_cid == call_id => {
+                        // Re-announce presence & P2P offer if the caller reconnected/refreshed
+                        if let Some(ref ws) = self.state.ws {
+                            ws.send(WsPacket::CallAccept {
+                                call_id: call_id.clone(),
+                                conversacion_id: conversacion_id.clone(),
+                                user_id: self.state.local_user.id.clone(),
+                                user_name: self.state.local_user.nombre.clone(),
+                                user_handle: self.state.local_user.id_publico.clone(),
+                                user_avatar: self.state.local_user.url_foto_perfil.clone(),
+                            });
+                        }
+                        self.send_p2p_offer_to(&call_id, &conversacion_id, &caller_id);
+                        self.broadcast_local_call_state();
+                    }
+                    _ => {}
                 }
             }
             WsPacket::CallAccept {
@@ -3039,6 +3551,16 @@ impl EchoApp {
                 if user_id == self.state.local_user.id {
                     return;
                 }
+                if let Some(ref url) = user_avatar {
+                    if url.starts_with("/api/v1/avatars/")
+                        && !self.state.avatar_handles.contains_key(url)
+                    {
+                        download_tasks.push(spawn_download_avatar(
+                            self.state.api.clone(),
+                            url.clone(),
+                        ));
+                    }
+                }
                 let matches_call = match &self.state.call_phase {
                     CallSessionPhase::OutgoingRinging { call_id: cid, .. }
                     | CallSessionPhase::Active { call_id: cid, .. } => cid == &call_id,
@@ -3051,6 +3573,8 @@ impl EchoApp {
                         self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
                         self.state.audio_engine.set_in_call(true);
                         self.state.call_started_at = Some(Instant::now());
+                        self.state.outgoing_ring_started_at = None;
+                        self.state.outgoing_last_invite_at = None;
                         self.state.call_phase = CallSessionPhase::Active {
                             call_id: call_id.clone(),
                             conversacion_id: conversacion_id.clone(),
@@ -3065,12 +3589,17 @@ impl EchoApp {
                         user_avatar.as_deref(),
                     );
                     // Send our direct P2P STUN/LAN + X25519 offer to the accepting peer
+                    self.state
+                        .p2p_offer_retries
+                        .insert(user_id.clone(), (Instant::now(), 0));
                     self.send_p2p_offer_to(&call_id, &conversacion_id, &user_id);
                     self.broadcast_local_call_state();
                 }
             }
             WsPacket::CallReject {
-                call_id, user_id, ..
+                call_id,
+                conversacion_id,
+                user_id,
             } => {
                 if let CallSessionPhase::OutgoingRinging {
                     call_id: cid,
@@ -3079,24 +3608,48 @@ impl EchoApp {
                 } = &self.state.call_phase
                 {
                     if cid == &call_id && user_id != self.state.local_user.id {
-                        let msg = format!("Llamada rechazada en {target_title}.");
-                        self.state.teardown_call_media();
-                        self.state.status_banner = Some(msg);
+                        let is_group = self
+                            .state
+                            .conversaciones
+                            .iter()
+                            .find(|c| c.id == conversacion_id)
+                            .is_some_and(echo_storage::models::ConversacionSummary::es_grupo);
+                        if !is_group {
+                            let msg = format!("Llamada rechazada en {target_title}.");
+                            self.state.teardown_call_media();
+                            self.state.status_banner = Some(msg);
+                        }
                     }
                 }
             }
             WsPacket::CallHangup {
-                call_id, user_id, ..
+                call_id,
+                conversacion_id,
+                user_id,
             } => {
                 if user_id == self.state.local_user.id {
                     return;
                 }
                 match &self.state.call_phase {
-                    CallSessionPhase::IncomingRinging { call_id: cid, .. } if cid == &call_id => {
+                    CallSessionPhase::IncomingRinging {
+                        call_id: cid,
+                        conversacion_id: cur_conv,
+                        caller_id,
+                        ..
+                    } if cid == &call_id
+                        || (cur_conv == &conversacion_id && caller_id == &user_id) =>
+                    {
                         self.state.teardown_call_media();
                     }
-                    CallSessionPhase::Active { call_id: cid, .. } if cid == &call_id => {
+                    CallSessionPhase::Active {
+                        call_id: cid,
+                        conversacion_id: cur_conv,
+                        ..
+                    } if cid == &call_id
+                        || (cur_conv == &conversacion_id && call_id.is_empty()) =>
+                    {
                         self.state.spatial_avatars.retain(|p| p.user_id != user_id);
+                        self.state.p2p_offer_retries.remove(&user_id);
                         self.state.remote_webcam_frames.remove(&user_id);
                         self.state.remote_screen_frames.remove(&user_id);
                         self.state.remote_screen_tiles.remove(&user_id);
@@ -3150,18 +3703,10 @@ impl EchoApp {
                             &x25519_pubkey_hex,
                         );
                     }
+                    self.attach_p2p_to_screen_capture();
                     if let Some(ref scr) = self.state.screen_capture {
-                        scr.set_packet_sink(self.make_p2p_screen_sink());
-                        scr.set_preview_transport(
-                            self.make_p2p_screen_preview_sink(),
-                            self.make_p2p_screen_watchers_check(),
-                        );
                         scr.request_preview_refresh();
                         scr.request_keyframe();
-                        self.state.audio_engine.set_screen_audio_capture(
-                            true,
-                            self.make_p2p_screen_audio_sink(),
-                        );
                     }
                     self.state
                         .audio_engine
@@ -3245,6 +3790,7 @@ impl EchoApp {
                             self.state.remote_screen_frames.remove(&user_id).is_some();
                         let removed_tile =
                             self.state.remote_screen_tiles.remove(&user_id).is_some();
+                        self.state.remote_video_decoder.reset_screen_stream(&user_id);
                         self.state.audio_engine.clear_remote_screen_audio(&user_id);
                         if matches!(
                             &self.state.call_fullscreen_video,
@@ -3395,6 +3941,128 @@ impl EchoApp {
         }
     }
 
+    fn ensure_ws_spawned(&mut self) {
+        if self.state.is_authenticated && self.state.ws.is_none() {
+            if let Some(tok) = self.state.api.token().map(str::to_owned) {
+                self.state.ws = Some(WsConnectionHandle::spawn(self.state.api.ws_url(), tok));
+            }
+        }
+    }
+
+    fn send_outgoing_call_invite(&mut self) {
+        let CallSessionPhase::OutgoingRinging {
+            ref call_id,
+            ref conversacion_id,
+            with_video,
+            ..
+        } = self.state.call_phase
+        else {
+            return;
+        };
+        if let Some(ref ws) = self.state.ws {
+            ws.send(WsPacket::CallInvite {
+                call_id: call_id.clone(),
+                conversacion_id: conversacion_id.clone(),
+                caller_id: self.state.local_user.id.clone(),
+                caller_name: self.state.local_user.nombre.clone(),
+                caller_avatar: self.state.local_user.url_foto_perfil.clone(),
+                with_video,
+                audio_mode: self.state.device_config.modo_audio_llamada.clone(),
+            });
+            self.state.outgoing_last_invite_at = Some(Instant::now());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accept_call_into_active(
+        &mut self,
+        call_id: String,
+        conversacion_id: String,
+        peer_id: String,
+        peer_name: String,
+        peer_avatar: Option<String>,
+        audio_mode: String,
+        title: String,
+    ) -> bool {
+        if let Some(rem) = self.state.local_timeout_remaining_secs(&conversacion_id) {
+            self.state.teardown_call_media();
+            self.state.status_banner = Some(format!(
+                "Estás expulsado temporalmente de este grupo. Podrás unirte en {}.",
+                EchoUiState::format_countdown(rem)
+            ));
+            return false;
+        }
+        self.ensure_ws_spawned();
+        self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
+
+        // Reuse existing P2P session when auto-accepting simultaneous-calling glare, or start a fresh one
+        if self.state.p2p.is_none() {
+            match P2pMediaSession::start() {
+                Ok(session) => {
+                    self.configure_p2p_session(&session);
+                    self.state.p2p = Some(session);
+                    self.state
+                        .audio_engine
+                        .set_call_tx_sink(self.make_p2p_audio_sink());
+                    self.attach_p2p_to_screen_capture();
+                    if let Some(ref scr) = self.state.screen_capture {
+                        scr.request_preview_refresh();
+                        scr.request_keyframe();
+                    }
+                }
+                Err(err) => {
+                    self.state.status_banner = Some(err);
+                    self.state.teardown_call_media();
+                    return false;
+                }
+            }
+        }
+
+        if audio_mode == "2D" || audio_mode == "3D" {
+            self.state.device_config.modo_audio_llamada = audio_mode;
+        }
+        self.state.audio_engine.set_in_call(true);
+        self.state.call_started_at = Some(Instant::now());
+        self.state.outgoing_ring_started_at = None;
+        self.state.outgoing_last_invite_at = None;
+        self.state.incoming_ring_last_seen_at = None;
+        self.state.call_phase = CallSessionPhase::Active {
+            call_id: call_id.clone(),
+            conversacion_id: conversacion_id.clone(),
+            title,
+        };
+        self.state.ensure_local_call_participant();
+        let peer_handle = self
+            .state
+            .todos_usuarios
+            .iter()
+            .find(|u| u.id == peer_id)
+            .map_or_else(|| "participante".to_owned(), |u| u.id_publico.clone());
+        self.state.upsert_remote_call_participant(
+            &peer_id,
+            &peer_name,
+            &peer_handle,
+            peer_avatar.as_deref(),
+        );
+
+        if let Some(ref ws) = self.state.ws {
+            ws.send(WsPacket::CallAccept {
+                call_id: call_id.clone(),
+                conversacion_id: conversacion_id.clone(),
+                user_id: self.state.local_user.id.clone(),
+                user_name: self.state.local_user.nombre.clone(),
+                user_handle: self.state.local_user.id_publico.clone(),
+                user_avatar: self.state.local_user.url_foto_perfil.clone(),
+            });
+        }
+        self.state
+            .p2p_offer_retries
+            .insert(peer_id.clone(), (Instant::now(), 0));
+        self.send_p2p_offer_to(&call_id, &conversacion_id, &peer_id);
+        self.broadcast_local_call_state();
+        true
+    }
+
     fn handle_start_outgoing_call(&mut self, with_video: bool) -> Task<EchoUiMessage> {
         let Some(conv) = self.state.active_conversacion().cloned() else {
             self.state.status_banner =
@@ -3411,26 +4079,20 @@ impl EchoApp {
         if !matches!(self.state.call_phase, CallSessionPhase::Idle) {
             return self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D);
         }
+        self.ensure_ws_spawned();
 
         let call_id = format!("call_{}", Uuid::now_v7().simple());
         match P2pMediaSession::start() {
             Ok(session) => {
+                self.configure_p2p_session(&session);
                 self.state.p2p = Some(session);
                 self.state
                     .audio_engine
                     .set_call_tx_sink(self.make_p2p_audio_sink());
+                self.attach_p2p_to_screen_capture();
                 if let Some(ref scr) = self.state.screen_capture {
-                    scr.set_packet_sink(self.make_p2p_screen_sink());
-                    scr.set_preview_transport(
-                        self.make_p2p_screen_preview_sink(),
-                        self.make_p2p_screen_watchers_check(),
-                    );
                     scr.request_preview_refresh();
                     scr.request_keyframe();
-                    self.state.audio_engine.set_screen_audio_capture(
-                        true,
-                        self.make_p2p_screen_audio_sink(),
-                    );
                 }
             }
             Err(err) => {
@@ -3439,9 +4101,11 @@ impl EchoApp {
             }
         }
 
+        self.state.outgoing_ring_started_at = Some(Instant::now());
+        self.state.outgoing_last_invite_at = None;
         self.state.call_phase = CallSessionPhase::OutgoingRinging {
-            call_id: call_id.clone(),
-            conversacion_id: conv.id.clone(),
+            call_id,
+            conversacion_id: conv.id,
             target_title: conv.titulo,
             with_video,
         };
@@ -3455,16 +4119,10 @@ impl EchoApp {
             }
         }
 
-        if let Some(ref ws) = self.state.ws {
-            ws.send(WsPacket::CallInvite {
-                call_id,
-                conversacion_id: conv.id,
-                caller_id: self.state.local_user.id.clone(),
-                caller_name: self.state.local_user.nombre.clone(),
-                caller_avatar: self.state.local_user.url_foto_perfil.clone(),
-                with_video,
-                audio_mode: self.state.device_config.modo_audio_llamada.clone(),
-            });
+        self.send_outgoing_call_invite();
+        if !self.state.ws_connected {
+            self.state.status_banner =
+                Some("Conectando con el servidor para iniciar la llamada...".to_owned());
         }
         self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D)
     }
@@ -3483,73 +4141,26 @@ impl EchoApp {
             return Task::none();
         };
 
-        if let Some(rem) = self.state.local_timeout_remaining_secs(&conversacion_id) {
-            self.state.teardown_call_media();
-            self.state.status_banner = Some(format!(
-                "Estás expulsado temporalmente de este grupo. Podrás unirte en {}.",
-                EchoUiState::format_countdown(rem)
-            ));
-            return Task::none();
-        }
-        self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
-        match P2pMediaSession::start() {
-            Ok(session) => {
-                self.state.p2p = Some(session);
-                self.state
-                    .audio_engine
-                    .set_call_tx_sink(self.make_p2p_audio_sink());
-                if let Some(ref scr) = self.state.screen_capture {
-                    scr.set_packet_sink(self.make_p2p_screen_sink());
-                    scr.set_preview_transport(
-                        self.make_p2p_screen_preview_sink(),
-                        self.make_p2p_screen_watchers_check(),
-                    );
-                    scr.request_preview_refresh();
-                    scr.request_keyframe();
-                    self.state.audio_engine.set_screen_audio_capture(
-                        true,
-                        self.make_p2p_screen_audio_sink(),
-                    );
-                }
-            }
-            Err(err) => {
-                self.state.status_banner = Some(err);
-                self.state.teardown_call_media();
-                return Task::none();
-            }
-        }
+        let title = self
+            .state
+            .conversaciones
+            .iter()
+            .find(|c| c.id == conversacion_id)
+            .map_or_else(|| caller_name.clone(), |c| c.titulo.clone());
 
-        if audio_mode == "2D" || audio_mode == "3D" {
-            self.state.device_config.modo_audio_llamada = audio_mode;
+        if self.accept_call_into_active(
+            call_id,
+            conversacion_id,
+            caller_id,
+            caller_name,
+            caller_avatar,
+            audio_mode,
+            title,
+        ) {
+            self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D)
+        } else {
+            Task::none()
         }
-        self.state.audio_engine.set_in_call(true);
-        self.state.call_started_at = Some(Instant::now());
-        self.state.call_phase = CallSessionPhase::Active {
-            call_id: call_id.clone(),
-            conversacion_id: conversacion_id.clone(),
-            title: caller_name.clone(),
-        };
-        self.state.ensure_local_call_participant();
-        self.state.upsert_remote_call_participant(
-            &caller_id,
-            &caller_name,
-            "participante",
-            caller_avatar.as_deref(),
-        );
-
-        if let Some(ref ws) = self.state.ws {
-            ws.send(WsPacket::CallAccept {
-                call_id: call_id.clone(),
-                conversacion_id: conversacion_id.clone(),
-                user_id: self.state.local_user.id.clone(),
-                user_name: self.state.local_user.nombre.clone(),
-                user_handle: self.state.local_user.id_publico.clone(),
-                user_avatar: self.state.local_user.url_foto_perfil.clone(),
-            });
-        }
-        self.send_p2p_offer_to(&call_id, &conversacion_id, &caller_id);
-        self.broadcast_local_call_state();
-        self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D)
     }
 
     fn handle_reject_incoming_call(&mut self) {
@@ -3693,20 +4304,32 @@ impl EchoApp {
     }
 
     fn refresh_audio_mixer_gains(&self) {
+        /// Clean voice playback baseline boost (`+2 dB`) so calls sound clear and full at 100%,
+        /// while still giving a full extra `2.0×` (+6 dB) when a user boosts someone to 200%.
+        const VOICE_RX_BASELINE_GAIN: f32 = 1.25;
         let is_3d = self.state.device_config.modo_audio_llamada == "3D";
         let mut mix_map = HashMap::new();
 
         if is_3d {
+            /// Extra 3D spatial presence compensation so 3D calls feel rich and loud at every point
+            /// on the radar (even at max 21.2 m corner-to-corner distance) while preserving depth.
+            const SPATIAL_3D_PRESENCE_BOOST: f32 = 1.20;
             for (peer, cue) in self.state.compute_active_binaural_cues() {
                 let vol = if self.state.locally_muted_peers.contains(&peer.user_id) {
                     0.0
                 } else {
                     (peer.volume_pct / 100.0).clamp(0.0, 2.0)
+                        * VOICE_RX_BASELINE_GAIN
+                        * SPATIAL_3D_PRESENCE_BOOST
                 };
-                let pan = cue.azimuth_radians.sin().clamp(-1.0, 1.0);
-                let atten = cue.gain_attenuation.clamp(0.05, 1.0);
-                let left_gain = ((1.0 - pan) * 0.5).sqrt() * atten * vol;
-                let right_gain = ((1.0 + pan) * 0.5).sqrt() * atten * vol;
+                // Natural HRTF head-shadow pan (85% separation preserves unmistakable L/R direction
+                // without leaving the opposite headphone ear completely dead or dropping loudness).
+                let pan = cue.azimuth_radians.sin().clamp(-1.0, 1.0) * 0.85;
+                // Keep a generous 0.45 distance floor so maximum corner separation (~21.2 m)
+                // clearly feels farther away yet remains 100% loud and intelligible!
+                let atten = cue.gain_attenuation.clamp(0.45, 1.0);
+                let left_gain = (1.0 - pan).sqrt() * atten * vol;
+                let right_gain = (1.0 + pan).sqrt() * atten * vol;
                 mix_map.insert(
                     peer.user_id.clone(),
                     PeerMixParams {
@@ -3723,7 +4346,7 @@ impl EchoApp {
                 let vol = if self.state.locally_muted_peers.contains(&peer.user_id) {
                     0.0
                 } else {
-                    (peer.volume_pct / 100.0).clamp(0.0, 2.0)
+                    (peer.volume_pct / 100.0).clamp(0.0, 2.0) * VOICE_RX_BASELINE_GAIN
                 };
                 mix_map.insert(
                     peer.user_id.clone(),
@@ -3762,6 +4385,8 @@ impl EchoApp {
                     .url_foto_perfil
                     .clone()
                     .unwrap_or_else(|| "#6366F1".to_owned());
+                self.state.profile_avatar_uploading = false;
+                self.state.profile_avatar_feedback = None;
                 let origin = self.clicked_origin(
                     self.state.window_width * 0.5 - 64.0,
                     34.0,
@@ -3786,22 +4411,78 @@ impl EchoApp {
             }
             EchoUiMessage::ProfileColorSelected(hex) => {
                 self.state.profile_color_input = hex;
+                self.state.profile_avatar_feedback = None;
             }
             EchoUiMessage::PickProfileAvatarFile => {
+                if self.state.profile_avatar_uploading {
+                    return Task::none();
+                }
                 return Task::perform(pick_image_with_rfd(), EchoUiMessage::ProfileAvatarFilePicked);
             }
             EchoUiMessage::ProfileAvatarFilePicked(Some(path)) => {
+                self.state.profile_avatar_uploading = true;
+                self.state.profile_avatar_feedback = None;
                 let api = self.state.api.clone();
                 return Task::perform(
                     async move {
-                        let _ = api.upload_avatar(&path).await?;
-                        Ok(None)
+                        let png_bytes = tokio::task::spawn_blocking(move || {
+                            prepare_avatar_png_bytes(&path)
+                        })
+                        .await
+                        .map_err(|_| "Error procesando la imagen de perfil.".to_owned())??;
+                        let uploaded = api
+                            .upload_avatar_bytes(png_bytes.clone(), "avatar.png")
+                            .await?;
+                        Ok((uploaded.url_foto_perfil, png_bytes))
                     },
-                    EchoUiMessage::NetworkActionResult,
+                    EchoUiMessage::ProfileAvatarUploaded,
                 );
             }
             EchoUiMessage::ProfileAvatarFilePicked(None) => {}
+            EchoUiMessage::ProfileAvatarUploaded(res) => {
+                self.state.profile_avatar_uploading = false;
+                match res {
+                    Ok((new_url, png_bytes)) => {
+                        // Sync BOTH local_user AND profile_color_input so clicking "Guardar Cambios"
+                        // preserves the newly uploaded photo instead of reverting it to the old hex color!
+                        self.state.local_user.url_foto_perfil = Some(new_url.clone());
+                        self.state.profile_color_input = new_url.clone();
+                        self.state.profile_avatar_feedback =
+                            Some((false, "Foto de perfil actualizada.".to_owned()));
+                        self.state.status_banner = None;
+
+                        // Cache the uploaded PNG immediately on disk & GPU so it renders on frame 0
+                        let fname = new_url
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("avatar.png")
+                            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_', "_");
+                        let dest = avatar_cache_dir().join(fname);
+                        if std::fs::write(&dest, &png_bytes).is_ok() {
+                            self.state.cache_avatar_path(new_url.clone(), dest);
+                        }
+                        for node in &mut self.state.spatial_avatars {
+                            if node.user_id == self.state.local_user.id {
+                                node.color_hex.clone_from(&new_url);
+                            }
+                        }
+                        self.state.rebuild_known_users();
+                        return self.spawn_sync_workspace();
+                    }
+                    Err(err) => {
+                        self.state.profile_avatar_feedback = Some((true, err.clone()));
+                        self.state.status_banner = Some(err);
+                    }
+                }
+            }
             EchoUiMessage::SaveMyProfileSubmitted => {
+                if self.state.profile_avatar_uploading {
+                    self.state.profile_avatar_feedback = Some((
+                        true,
+                        "Espera un segundo a que termine de subirse tu foto de perfil.".to_owned(),
+                    ));
+                    return Task::none();
+                }
                 let api = self.state.api.clone();
                 let nombre = self.state.profile_name_input.clone();
                 let handle = self.state.profile_handle_input.clone();
@@ -3832,14 +4513,17 @@ impl EchoApp {
             }
             EchoUiMessage::InspectUserByHandle(handle) => {
                 self.close_context_menu_animated();
-                self.state.modal_origin = self.clicked_origin(
-                    self.state.window_width * 0.5,
-                    self.state.window_height * 0.35,
-                    180.0,
-                    44.0,
-                    14.0,
-                    ModalSourceKind::ExternalContact,
-                );
+                if matches!(self.state.active_modal, ActiveModal::None) || self.state.modal_closing {
+                    self.state.active_friend_morph = None;
+                    self.state.modal_origin = self.clicked_origin(
+                        self.state.window_width * 0.5,
+                        self.state.window_height * 0.35,
+                        180.0,
+                        44.0,
+                        14.0,
+                        ModalSourceKind::ExternalContact,
+                    );
+                }
                 let api = self.state.api.clone();
                 return Task::perform(
                     async move { api.inspect_user(&handle).await },
@@ -3848,6 +4532,184 @@ impl EchoApp {
             }
             EchoUiMessage::InspectUserById(uid) => {
                 self.close_context_menu_animated();
+                if matches!(self.state.active_modal, ActiveModal::None) || self.state.modal_closing {
+                    self.state.active_friend_morph = None;
+                    self.state.modal_origin = self.clicked_origin(
+                        self.state.window_width * 0.5,
+                        self.state.window_height * 0.35,
+                        180.0,
+                        44.0,
+                        14.0,
+                        ModalSourceKind::ExternalContact,
+                    );
+                }
+                let api = self.state.api.clone();
+                return Task::perform(
+                    async move { api.inspect_user(&uid).await },
+                    EchoUiMessage::UserInspectedResult,
+                );
+            }
+            EchoUiMessage::InspectFriendListUser { user_id, section } => {
+                self.close_context_menu_animated();
+                let local_pair: Option<(UsuarioRecord, FriendMorphSource)> = match section {
+                    FriendMorphSection::Friend => self
+                        .state
+                        .amigos
+                        .iter()
+                        .find(|f| f.amigo.id == user_id)
+                        .map(|item| {
+                            let src = FriendMorphSource {
+                                section,
+                                user_id: item.amigo.id.clone(),
+                                display_name: item.amigo.nombre.clone(),
+                                handle: item.amigo.id_publico.clone(),
+                                avatar_url: item.amigo.url_foto_perfil.clone(),
+                                initials: item.amigo.initials(),
+                                status_id: Some(item.amigo.estado_id.clone()),
+                                status_label: Some(item.amigo.estado_nombre.clone()),
+                                subtitle: item.amigo.descripcion.clone().unwrap_or_default(),
+                                subtitle_size: 12,
+                            };
+                            (item.amigo.clone(), src)
+                        }),
+                    FriendMorphSection::PendingRequest => self
+                        .state
+                        .solicitudes_pendientes
+                        .iter()
+                        .find(|r| r.id_solicitante == user_id)
+                        .map(|req| {
+                            let cached = self
+                                .state
+                                .todos_usuarios
+                                .iter()
+                                .find(|u| u.id == req.id_solicitante);
+                            let avatar_url = req
+                                .url_foto_solicitante
+                                .clone()
+                                .or_else(|| cached.and_then(|u| u.url_foto_perfil.clone()))
+                                .or_else(|| Some("#A855F7".to_owned()));
+                            let initials: String = req
+                                .nombre_solicitante
+                                .split_whitespace()
+                                .filter_map(|w| w.chars().next())
+                                .take(2)
+                                .collect::<String>()
+                                .to_uppercase();
+                            let user = cached.cloned().unwrap_or_else(|| UsuarioRecord {
+                                id: req.id_solicitante.clone(),
+                                nombre: req.nombre_solicitante.clone(),
+                                correo: String::new(),
+                                fecha_creacion: String::new(),
+                                descripcion: req.descripcion_solicitante.clone(),
+                                estado_id: "est_online".to_owned(),
+                                estado_nombre: "En línea".to_owned(),
+                                url_foto_perfil: avatar_url.clone(),
+                                id_publico: req.id_publico_solicitante.clone(),
+                                ultima_conexion: None,
+                            });
+                            let src = FriendMorphSource {
+                                section,
+                                user_id: req.id_solicitante.clone(),
+                                display_name: req.nombre_solicitante.clone(),
+                                handle: req.id_publico_solicitante.clone(),
+                                avatar_url,
+                                initials,
+                                status_id: None,
+                                status_label: None,
+                                subtitle: req
+                                    .descripcion_solicitante
+                                    .clone()
+                                    .unwrap_or_else(|| "Quiere conectar contigo".to_owned()),
+                                subtitle_size: 12,
+                            };
+                            (user, src)
+                        }),
+                    FriendMorphSection::SentRequest => self
+                        .state
+                        .solicitudes_enviadas
+                        .iter()
+                        .find(|r| r.id_solicitado == user_id)
+                        .map(|req| {
+                            let cached = self
+                                .state
+                                .todos_usuarios
+                                .iter()
+                                .find(|u| u.id == req.id_solicitado);
+                            let avatar_url = req
+                                .url_foto_solicitado
+                                .clone()
+                                .or_else(|| cached.and_then(|u| u.url_foto_perfil.clone()))
+                                .or_else(|| Some("#38BDF8".to_owned()));
+                            let initials: String = req
+                                .nombre_solicitado
+                                .split_whitespace()
+                                .filter_map(|w| w.chars().next())
+                                .take(2)
+                                .collect::<String>()
+                                .to_uppercase();
+                            let user = cached.cloned().unwrap_or_else(|| UsuarioRecord {
+                                id: req.id_solicitado.clone(),
+                                nombre: req.nombre_solicitado.clone(),
+                                correo: String::new(),
+                                fecha_creacion: String::new(),
+                                descripcion: None,
+                                estado_id: "est_offline".to_owned(),
+                                estado_nombre: "Desconectado".to_owned(),
+                                url_foto_perfil: avatar_url.clone(),
+                                id_publico: req.id_publico_solicitado.clone(),
+                                ultima_conexion: None,
+                            });
+                            let src = FriendMorphSource {
+                                section,
+                                user_id: req.id_solicitado.clone(),
+                                display_name: req.nombre_solicitado.clone(),
+                                handle: req.id_publico_solicitado.clone(),
+                                avatar_url,
+                                initials,
+                                status_id: None,
+                                status_label: None,
+                                subtitle: format!("Solicitud enviada • {}", req.fecha_envio),
+                                subtitle_size: 11,
+                            };
+                            (user, src)
+                        }),
+                };
+
+                let api = self.state.api.clone();
+                if let Some((local_user, morph_src)) = local_pair {
+                    let mut tasks = Vec::new();
+                    if let Some(url) = local_user.url_foto_perfil.clone() {
+                        if url.starts_with("/api/v1/avatars/")
+                            && !self.state.avatar_handles.contains_key(&url)
+                        {
+                            tasks.push(spawn_download_avatar(self.state.api.clone(), url));
+                        }
+                    }
+                    self.state.active_friend_morph = Some(morph_src);
+                    self.state.modal_show_calendar = false;
+                    self.state.modal_cal_year = self.state.now.year();
+                    self.state.modal_cal_month = self.state.now.month();
+                    self.state.modal_cal_day = self.state.now.day();
+                    let fallback_origin = self.clicked_origin(
+                        self.state.window_width * 0.4,
+                        self.state.window_height * 0.35,
+                        260.0,
+                        44.0,
+                        8.0,
+                        ModalSourceKind::FriendListUser,
+                    );
+                    tasks.push(self.open_modal_animated(
+                        ActiveModal::UserProfile(Box::new(local_user)),
+                        fallback_origin,
+                    ));
+                    tasks.push(Task::perform(
+                        async move { api.inspect_user(&user_id).await },
+                        EchoUiMessage::UserInspectedRefreshResult,
+                    ));
+                    return Task::batch(tasks);
+                }
+
+                self.state.active_friend_morph = None;
                 self.state.modal_origin = self.clicked_origin(
                     self.state.window_width * 0.5,
                     self.state.window_height * 0.35,
@@ -3856,9 +4718,8 @@ impl EchoApp {
                     14.0,
                     ModalSourceKind::ExternalContact,
                 );
-                let api = self.state.api.clone();
                 return Task::perform(
-                    async move { api.inspect_user(&uid).await },
+                    async move { api.inspect_user(&user_id).await },
                     EchoUiMessage::UserInspectedResult,
                 );
             }
@@ -4452,13 +5313,21 @@ impl EchoApp {
                 user_id,
                 volume_pct,
             } => {
+                let clamped = volume_pct.clamp(0.0, 200.0);
+                if user_id == self.state.local_user.id {
+                    self.state.mic_volume_pct = clamped;
+                    self.state.audio_engine.set_mic_gain_pct(clamped);
+                    save_audio_prefs_async(AudioPrefs {
+                        mic_volume_pct: clamped,
+                    });
+                }
                 if let Some(peer) = self
                     .state
                     .spatial_avatars
                     .iter_mut()
                     .find(|p| p.user_id == user_id)
                 {
-                    peer.volume_pct = volume_pct.clamp(0.0, 200.0);
+                    peer.volume_pct = clamped;
                 }
                 self.refresh_audio_mixer_gains();
             }
@@ -4586,6 +5455,7 @@ impl EchoApp {
                     let sink = self.make_p2p_screen_sink();
                     let preview_sink = self.make_p2p_screen_preview_sink();
                     let watchers_check = self.make_p2p_screen_watchers_check();
+                    let watcher_caps = self.make_p2p_screen_watcher_caps();
                     match ScreenCaptureHandle::start(
                         self.state.selected_monitor_index,
                         cfg.res_captura_ancho,
@@ -4596,8 +5466,19 @@ impl EchoApp {
                         sink,
                         preview_sink,
                         watchers_check,
+                        watcher_caps,
                     ) {
                         Ok(handle) => {
+                            if let Some(ref p2p) = self.state.p2p {
+                                let kf_flag = handle.keyframe_flag();
+                                p2p.set_screen_pli_sink(Some(Arc::new(move || {
+                                    kf_flag.store(true, Ordering::Relaxed);
+                                })));
+                                let p2p_reset = Arc::clone(p2p);
+                                handle.set_stream_reset_callback(Some(Arc::new(move || {
+                                    p2p_reset.clear_tx_screen_cache();
+                                })));
+                            }
                             self.state.screen_capture = Some(handle);
                             self.state.sync_screen_share_preview_mode();
                             self.state.audio_engine.set_screen_audio_capture(
@@ -4616,6 +5497,7 @@ impl EchoApp {
                     }
                     self.state.audio_engine.set_screen_audio_capture(false, None);
                     if let Some(ref p2p) = self.state.p2p {
+                        p2p.set_screen_pli_sink(None);
                         p2p.clear_screen_watchers();
                     }
                     self.state.local_screen_frame = None;
@@ -4775,9 +5657,11 @@ impl EchoApp {
                 self.state.sidebar_spring.step(dt);
                 self.state.inspector_spring.step(dt);
                 if let Some(flight) = self.state.sending_flight.as_mut() {
-                    flight.spring.step(dt);
-                    if flight.spring.is_at_rest() {
-                        self.state.sending_flight = None;
+                    if flight.bounds_ready {
+                        flight.spring.step(dt);
+                        if flight.spring.is_at_rest() {
+                            self.state.sending_flight = None;
+                        }
                     }
                 }
             }
@@ -5009,6 +5893,49 @@ impl EchoApp {
         }
     }
 
+    fn configure_p2p_session(&self, session: &Arc<P2pMediaSession>) {
+        // Advertise real hardware decoder capabilities (e.g. RTX 2060 -> H264|HEVC, RX 7800/7900 -> H264|HEVC|AV1)
+        session.set_local_decoder_caps(local_decoder_capability_mask());
+
+        // Zero-hop RX callback: completed, gap-checked screen frames go straight to echo-hw-decode!
+        let decoder_rx = self.state.remote_video_decoder.clone();
+        session.set_screen_frame_rx_sink(Some(Arc::new(move |uid: String, wire_bytes: Vec<u8>| {
+            decoder_rx.submit_packet(uid, true, wire_bytes);
+        })));
+
+        // Zero-hop PLI callback: decoder requests immediate IDR / codec step-down straight over UDP!
+        let p2p_pli = Arc::clone(session);
+        self.state
+            .remote_video_decoder
+            .set_pli_sink(Some(Arc::new(move |uid: &str, failed_codec: u8| {
+                p2p_pli.send_screen_pli(uid, failed_codec);
+            })));
+    }
+
+    fn attach_p2p_to_screen_capture(&self) {
+        if let Some(ref scr) = self.state.screen_capture {
+            scr.set_packet_sink(self.make_p2p_screen_sink());
+            scr.set_preview_transport(
+                self.make_p2p_screen_preview_sink(),
+                self.make_p2p_screen_watchers_check(),
+                self.make_p2p_screen_watcher_caps(),
+            );
+            if let Some(ref p2p) = self.state.p2p {
+                let kf_flag = scr.keyframe_flag();
+                p2p.set_screen_pli_sink(Some(Arc::new(move || {
+                    kf_flag.store(true, Ordering::Relaxed);
+                })));
+                let p2p_reset = Arc::clone(p2p);
+                scr.set_stream_reset_callback(Some(Arc::new(move || {
+                    p2p_reset.clear_tx_screen_cache();
+                })));
+            }
+            self.state
+                .audio_engine
+                .set_screen_audio_capture(true, self.make_p2p_screen_audio_sink());
+        }
+    }
+
     fn make_p2p_screen_sink(&self) -> Option<EncodedPacketSink> {
         let p2p = self.state.p2p.as_ref().map(Arc::clone)?;
         Some(Arc::new(move |wire_bytes: &[u8]| {
@@ -5028,6 +5955,11 @@ impl EchoApp {
         Some(Arc::new(move || p2p.has_screen_watchers()))
     }
 
+    fn make_p2p_screen_watcher_caps(&self) -> Option<WatcherCapsFn> {
+        let p2p = self.state.p2p.as_ref().map(Arc::clone)?;
+        Some(Arc::new(move || p2p.common_watcher_codec_caps()))
+    }
+
     fn make_p2p_screen_audio_sink(&self) -> Option<ScreenAudioTxSink> {
         let p2p = self.state.p2p.as_ref().map(Arc::clone)?;
         Some(Arc::new(move |pkt: &[u8]| {
@@ -5043,29 +5975,20 @@ impl EchoApp {
     }
 
     fn restart_screen_share_if_active(&mut self) {
-        if let Some(prev) = self.state.screen_capture.take() {
-            prev.stop();
-            let sink = self.make_p2p_screen_sink();
-            let preview_sink = self.make_p2p_screen_preview_sink();
-            let watchers_check = self.make_p2p_screen_watchers_check();
+        // Discord-style live in-place reconfiguration on the single persistent GPU capture thread:
+        // NEVER kills/respawns overlapping DXGI/NVENC threads (which previously caused NVIDIA NVENC
+        // crashes and interleaved dual-encoder color artifacts on live FPS/bitrate changes!).
+        if let Some(ref handle) = self.state.screen_capture {
             let cfg = &self.state.device_config;
-            if let Ok(handle) = ScreenCaptureHandle::start(
+            handle.update_config(
                 self.state.selected_monitor_index,
                 cfg.res_captura_ancho,
                 cfg.res_captura_alto,
                 cfg.fps,
                 cfg.bitrate_mbps,
                 &cfg.codec_preferido,
-                sink,
-                preview_sink,
-                watchers_check,
-            ) {
-                self.state.screen_capture = Some(handle);
-                self.state.sync_screen_share_preview_mode();
-                self.state
-                    .audio_engine
-                    .set_screen_audio_capture(true, self.make_p2p_screen_audio_sink());
-            }
+            );
+            self.state.sync_screen_share_preview_mode();
         }
     }
 
@@ -5307,11 +6230,20 @@ impl EchoApp {
             return Task::none();
         }
 
+        if fallback_origin.source != ModalSourceKind::FriendListUser {
+            self.state.active_friend_morph = None;
+        }
+
         let source_id_opt = match fallback_origin.source {
             ModalSourceKind::MyProfileAvatar => Some(self.state.my_profile_btn_id.clone()),
             ModalSourceKind::NewChatButton => Some(self.state.new_chat_btn_id.clone()),
             ModalSourceKind::ChatHeaderTitle => Some(self.state.chat_header_title_id.clone()),
             ModalSourceKind::CallHeaderTitle => Some(self.state.call_header_title_id.clone()),
+            ModalSourceKind::FriendListUser => self
+                .state
+                .active_friend_morph
+                .as_ref()
+                .map(FriendMorphSource::container_id),
             ModalSourceKind::ExternalContact | ModalSourceKind::None => None,
         };
 
@@ -5329,6 +6261,7 @@ impl EchoApp {
             && matches!(self.state.active_modal, ActiveModal::None)
         {
             self.state.hidden_morph_source = ModalSourceKind::None;
+            self.state.active_friend_morph = None;
         }
         if !matches!(self.state.active_modal, ActiveModal::None) {
             self.state.modal_closing = true;
@@ -5573,15 +6506,59 @@ impl EchoApp {
             "tipo_texto"
         };
 
+        let (reply_author, reply_preview) = reply_to
+            .as_deref()
+            .and_then(|rid| self.state.mensajes.iter().find(|m| m.id == rid))
+            .map_or((None, None), |m| {
+                (
+                    Some(m.autor_nombre.clone()),
+                    Some(m.plain_text_display().chars().take(120).collect()),
+                )
+            });
+
+        let optimistic_id = format!("optimistic_{}", Uuid::new_v4());
+        let optimistic_msg = MensajeDetail {
+            id: optimistic_id.clone(),
+            id_autor: self.state.local_user.id.clone(),
+            autor_nombre: self.state.local_user.nombre.clone(),
+            autor_id_publico: self.state.local_user.id_publico.clone(),
+            id_conversacion: conv_id.clone(),
+            contenido: caption.clone(),
+            fecha_envio: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            id_mensaje_respondido: reply_to.clone(),
+            respuesta_autor_nombre: reply_author,
+            respuesta_contenido_preview: reply_preview,
+            id_tipo_mensaje: tipo.to_owned(),
+            tipo_mensaje_nombre: if reply_to.is_some() {
+                "Hilo".to_owned()
+            } else {
+                "Texto".to_owned()
+            },
+            etiquetas_cluster: Vec::new(),
+        };
+
+        if let Some(cached) = self.state.cached_messages_by_conv.get_mut(&conv_id) {
+            cached.push(optimistic_msg.clone());
+        }
+        self.state.mensajes.push(optimistic_msg);
         self.state.composer_input.clear();
+
+        let flight_task = self.start_send_flight_animation(optimistic_id.clone());
+        let conv_id_req = conv_id.clone();
+        let caption_req = caption.clone();
         let send_task = Task::perform(
             async move {
-                api.send_message(&conv_id, &caption, reply_to.as_deref(), tipo)
+                api.send_message(&conv_id_req, &caption_req, reply_to.as_deref(), tipo)
                     .await
             },
-            EchoUiMessage::MessageSentResult,
+            move |res| EchoUiMessage::OptimisticMessageSent {
+                optimistic_id: optimistic_id.clone(),
+                conv_id: conv_id.clone(),
+                fallback_caption: caption.clone(),
+                res,
+            },
         );
-        Task::batch([send_task, self.focus_composer_task()])
+        Task::batch([flight_task, send_task, self.focus_composer_task()])
     }
 
     fn handle_finish_and_send_voice_note(&mut self) -> Task<EchoUiMessage> {
@@ -5900,23 +6877,66 @@ impl EchoApp {
         self.restore_windowed_mode_task(restore_max)
     }
 
-    fn start_send_flight_animation(
-        &mut self,
-        message_id: String,
-        body_text: String,
-        reply_author: Option<String>,
-        reply_snippet: Option<String>,
-    ) {
-        let mut spring = DampedSpring::new(0.0, SpringConfig::MESSAGE_SEND_ARC);
-        spring.set_target(1.0);
+    fn start_send_flight_animation(&mut self, message_id: String) -> Task<EchoUiMessage> {
+        self.state.sending_flight_seq = self.state.sending_flight_seq.wrapping_add(1);
+        let seq = self.state.sending_flight_seq;
+        let bubble_cid = container::Id::new(format!("msg_bubble_{message_id}"));
+        let spring = DampedSpring::new(0.0, SpringConfig::MESSAGE_SEND);
         self.state.sending_flight = Some(SendingMessageAnimation {
+            seq,
             message_id,
             conversacion_id: self.state.active_conversacion_id.clone(),
-            body_text,
-            reply_author,
-            reply_snippet,
+            src_rect: self.state.last_composer_rect,
+            dst_rect: None,
+            bounds_ready: false,
+            dst_retry_count: 0,
             spring,
         });
+        self.state.last_animation_instant = None;
+
+        // First snap the chat scrollable to the bottom so the new destination row is laid out
+        // and visible, then query exact logical window bounds for BOTH the composer text box
+        // and the destination message bubble.
+        let composer_cid = self.state.composer_box_id.clone();
+        scrollable::snap_to(
+            self.state.chat_scroll_id.clone(),
+            scrollable::RelativeOffset::END,
+        )
+        .chain(Task::batch([
+            container::visible_bounds(composer_cid)
+                .map(move |r| EchoUiMessage::SendFlightSrcBoundsReady(seq, r)),
+            container::visible_bounds(bubble_cid)
+                .map(move |r| EchoUiMessage::SendFlightDstBoundsReady(seq, r)),
+        ]))
+    }
+
+    fn finalize_send_flight_if_ready(&mut self) {
+        let Some(flight) = self.state.sending_flight.as_mut() else {
+            return;
+        };
+        if flight.bounds_ready {
+            return;
+        }
+        let Some(src) = flight.src_rect.or(self.state.last_composer_rect) else {
+            return;
+        };
+        let Some(dst) = flight.dst_rect else {
+            return;
+        };
+        flight.src_rect = Some(src);
+        let dist = (dst.x - src.x).hypot(dst.y - src.y);
+        // Adapt spring speed gently to flight distance: crisp (~330ms) in full chats,
+        // graceful (~450ms) when soaring 800px from composer to the top of a brand-new empty chat.
+        let omega = (15.5 - ((dist - 150.0).max(0.0) / 700.0) * 4.0).clamp(11.2, 15.5);
+        let cfg = SpringConfig {
+            angular_frequency: omega,
+            damping_ratio: 0.96,
+            rest_epsilon: 0.000_8,
+        };
+        let mut spring = DampedSpring::new(0.0, cfg);
+        spring.set_target(1.0);
+        flight.spring = spring;
+        flight.bounds_ready = true;
         self.state.last_animation_instant = None;
     }
 
@@ -6273,14 +7293,28 @@ fn spawn_download_avatar(api: EchoApiClient, server_url: String) -> Task<EchoUiM
 
     Task::perform(
         async move {
-            if !dest.exists() {
+            let mut ready = dest.exists()
+                && tokio::fs::metadata(&dest)
+                    .await
+                    .is_ok_and(|m| m.len() > 0);
+            if !ready {
                 if let Ok(bytes) = api.download_bytes(&server_url).await {
-                    let _ = tokio::fs::write(&dest, bytes).await;
+                    if !bytes.is_empty() {
+                        let tmp = dest.with_extension("tmp");
+                        if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+                            if tokio::fs::rename(&tmp, &dest).await.is_ok() {
+                                ready = true;
+                            } else if tokio::fs::write(&dest, &bytes).await.is_ok() {
+                                let _ = tokio::fs::remove_file(&tmp).await;
+                                ready = true;
+                            }
+                        }
+                    }
                 }
             }
-            (server_url, dest)
+            (server_url, ready.then_some(dest))
         },
-        |(url, path)| EchoUiMessage::AvatarCached(url, path),
+        |(url, path_opt)| EchoUiMessage::AvatarCached(url, path_opt),
     )
 }
 
@@ -6493,8 +7527,8 @@ async fn pick_files_with_rfd() -> Vec<PathBuf> {
 
 async fn pick_image_with_rfd() -> Option<PathBuf> {
     let file = rfd::AsyncFileDialog::new()
-        .set_title("Seleccionar foto de perfil (PNG, JPG, WEBP)")
-        .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp"])
+        .set_title("Seleccionar foto de perfil (PNG, JPG, WEBP, GIF)")
+        .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp", "gif"])
         .pick_file()
         .await?;
     Some(file.path().to_path_buf())

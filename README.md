@@ -34,16 +34,17 @@ Todo está diseñado para que abrir la aplicación, cambiar de conversación, sa
 - **Notificaciones inteligentes**: sonido de notificación personalizado únicamente cuando llega un mensaje en un chat distinto al que estás mirando, y tono de llamada en bucle para llamadas entrantes.
 
 ### Llamadas y compartición de pantalla (100% P2P)
-- **Voz de alta fidelidad (48 kHz / 24-bit) y vídeo** con control individual de volumen por participante, selección de micrófono/salida/cámara y controles rápidos de silenciar o ensordecer.
-- **Dos modos de escucha**: modo clásico **2D** o **sala espacial 3D**, donde puedes moverte y situar a tus amigos a tu alrededor.
-- **Compartir pantalla acelerada por GPU** (AV1, H.265/HEVC y H.264) con visor a pantalla completa negro sin bordes y zoom bloqueado desde el 100%, viajando **directamente P2P cifrado** sin pasar por el servidor.
-- **Píldora de llamada animada**: al entrar en llamada aparece una píldora flotante en la barra superior con acceso directo a la sala, duración en vivo y controles rápidos desde cualquier pestaña.
+- **Voz de alta fidelidad (48 kHz / 24-bit) y vídeo** con control individual de volumen por participante (0%–200%), ganancia propia de micrófono hasta el 200% (con clic derecho sobre ti mismo o desde el desplegable de micrófono), selección de dispositivos y controles rápidos de silenciar o ensordecer.
+- **Dos modos de escucha**: modo clásico **2D** o **sala espacial 3D** con atenuación natural calibrada para mantener voces claras y nítidas en todo el radar.
+- **Compartir pantalla zero-copy acelerado por GPU** (AV1, H.265/HEVC y H.264 en AMD, NVIDIA e Intel) con cambio de resolución, FPS y bitrate **en caliente sin cortes**, negociación automática de códec con GPUs sin AV1, recuperación NACK/PLI, visor a pantalla completa negro sin bordes y mosaico animado con vista previa blurreada opt-in.
+- **Audio de retransmisión sin eco**: captura WASAPI por proceso en Windows 10/11 que excluye automáticamente el audio de la propia aplicación Echo Chat y de Discord para evitar que nadie se escuche a sí mismo al comentar un directo.
+- **Señalización de llamadas blindada y píldora flotante**: limpieza automática de sesiones fantasma, resolución de llamadas simultáneas y píldora animada en la barra superior con acceso directo a la sala y controles rápidos desde cualquier pestaña.
 
 ### Rendimiento, privacidad y calendario compartido
-- **Fluidez nativa en cualquier monitor**: las animaciones y físicas de resortes se adaptan automáticamente a la tasa de refresco real de tu pantalla (60 Hz, 144 Hz, 240 Hz, 360 Hz, 500 Hz+).
+- **Fluidez nativa en cualquier monitor**: las animaciones y físicas de resortes (vuelo curvo de mensajes desde el campo de texto, *hero-morph* de perfiles y caída con mini-rebote en el mosaico) se adaptan automáticamente a la tasa de refresco real de tu pantalla (60 Hz, 144 Hz, 240 Hz, 360 Hz, 500 Hz+).
 - **Arranque instantáneo**: apertura directa a tus chats sin parpadeo de la pantalla de inicio de sesión cuando ya estás autenticado, con icono nativo en Windows.
-- **Cuentas seguras y backend escalable**: verificación **2FA por correo**, contraseñas Argon2id no bloqueantes, 1 cuenta por correo con unicidad estricta insensible a mayúsculas y servidor sobre **PostgreSQL 16** autoalojable con **0 puertos abiertos** (Cloudflare Tunnel) y borrado físico real de archivos eliminados.
-- **Vínculos y calendario compartido**: directorio de amigos por `@usuario`, horarios personales, días ocupados y cálculo automático de huecos libres en común con amigos o grupos.
+- **Cuentas seguras y backend escalable**: verificación **2FA por correo**, contraseñas Argon2id no bloqueantes, 1 cuenta por correo con unicidad estricta insensible a mayúsculas, fotos de perfil normalizadas y sincronizadas en tiempo real y servidor sobre **PostgreSQL 16** autoalojable con **0 puertos abiertos** (Cloudflare Tunnel) y borrado físico real de archivos eliminados.
+- **Vínculos y calendario compartido**: directorio de amigos por `@usuario`, horarios recurrentes, días ocupados y calendarios personales, 1v1 y grupales con semáforo exacto (**verde** libre, **amarillo** parcialmente ocupado, **rojo** día completo ocupado individual o combinado) y panel directo de eventos del día seleccionado.
 
 ### Actualizaciones sin esfuerzo
 - Cuando se publica una nueva versión en GitHub, Echo te avisa dentro de la propia aplicación.

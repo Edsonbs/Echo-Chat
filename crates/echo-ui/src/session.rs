@@ -79,12 +79,62 @@ pub fn unfurl_cache_dir() -> PathBuf {
     dir
 }
 
+/// Saved local audio preferences persisted across restarts (`%LOCALAPPDATA%\EchoChat\audio_prefs.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioPrefs {
+    /// Local user microphone transmit volume percentage (`0.0..=200.0`, default `100.0`).
+    #[serde(default = "default_mic_volume_pct")]
+    pub mic_volume_pct: f32,
+}
+
+const fn default_mic_volume_pct() -> f32 {
+    100.0
+}
+
+impl Default for AudioPrefs {
+    fn default() -> Self {
+        Self {
+            mic_volume_pct: default_mic_volume_pct(),
+        }
+    }
+}
+
 fn session_file_path() -> PathBuf {
     app_data_dir().join("session.json")
 }
 
 fn workspace_cache_file_path() -> PathBuf {
     app_data_dir().join("workspace_cache.json")
+}
+
+fn audio_prefs_file_path() -> PathBuf {
+    app_data_dir().join("audio_prefs.json")
+}
+
+/// Loads persisted local audio preferences (`mic_volume_pct`), falling back to defaults cleanly.
+#[must_use]
+pub fn load_audio_prefs() -> AudioPrefs {
+    let Ok(raw) = std::fs::read_to_string(audio_prefs_file_path()) else {
+        return AudioPrefs::default();
+    };
+    let mut prefs: AudioPrefs = serde_json::from_str(&raw).unwrap_or_default();
+    if !prefs.mic_volume_pct.is_finite() {
+        prefs.mic_volume_pct = 100.0;
+    } else {
+        prefs.mic_volume_pct = prefs.mic_volume_pct.clamp(0.0, 200.0);
+    }
+    prefs
+}
+
+/// Persists local audio preferences on a detached background thread (zero UI stutter while dragging slider).
+pub fn save_audio_prefs_async(prefs: AudioPrefs) {
+    let _ = std::thread::Builder::new()
+        .name("echo-audio-prefs".to_owned())
+        .spawn(move || {
+            if let Ok(json) = serde_json::to_string_pretty(&prefs) {
+                let _ = std::fs::write(audio_prefs_file_path(), json);
+            }
+        });
 }
 
 /// Loads the persisted session from disk, if present and valid JSON.

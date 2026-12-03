@@ -13,7 +13,7 @@ members = [
 default-members = ["crates/echo-ui"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 rust-version = "1.80"
 authors = ["Echo Architecture Team"]
@@ -36,6 +36,7 @@ rand = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+socket2 = "0.6"
 thiserror = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
 url = { version = "2.5", features = ["serde"] }

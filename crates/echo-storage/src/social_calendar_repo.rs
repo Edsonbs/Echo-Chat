@@ -60,8 +60,8 @@ impl EchoSqliteDatabase {
         let conn = self.open_connection()?;
         let mut stmt = conn
             .prepare(
-                "SELECT s.id_solicitante, u1.nombre, u1.id_publico, u1.descripcion,
-                        s.id_solicitado, u2.nombre, u2.id_publico, s.fecha_envio
+                "SELECT s.id_solicitante, u1.nombre, u1.id_publico, u1.descripcion, u1.url_foto_perfil,
+                        s.id_solicitado, u2.nombre, u2.id_publico, u2.url_foto_perfil, s.fecha_envio
                    FROM SOLICITUDES s
                    JOIN USUARIOS u1 ON u1.id = s.id_solicitante
                    JOIN USUARIOS u2 ON u2.id = s.id_solicitado
@@ -77,10 +77,12 @@ impl EchoSqliteDatabase {
                     nombre_solicitante: row.get(1)?,
                     id_publico_solicitante: row.get(2)?,
                     descripcion_solicitante: row.get(3)?,
-                    id_solicitado: row.get(4)?,
-                    nombre_solicitado: row.get(5)?,
-                    id_publico_solicitado: row.get(6)?,
-                    fecha_envio: row.get(7)?,
+                    url_foto_solicitante: row.get(4)?,
+                    id_solicitado: row.get(5)?,
+                    nombre_solicitado: row.get(6)?,
+                    id_publico_solicitado: row.get(7)?,
+                    url_foto_solicitado: row.get(8)?,
+                    fecha_envio: row.get(9)?,
                 })
             })
             .map_err(|e| sqlite_err("failed to map incoming SOLICITUDES rows", &e))?;
@@ -98,8 +100,8 @@ impl EchoSqliteDatabase {
         let conn = self.open_connection()?;
         let mut stmt = conn
             .prepare(
-                "SELECT s.id_solicitante, u1.nombre, u1.id_publico, u2.descripcion,
-                        s.id_solicitado, u2.nombre, u2.id_publico, s.fecha_envio
+                "SELECT s.id_solicitante, u1.nombre, u1.id_publico, u2.descripcion, u1.url_foto_perfil,
+                        s.id_solicitado, u2.nombre, u2.id_publico, u2.url_foto_perfil, s.fecha_envio
                    FROM SOLICITUDES s
                    JOIN USUARIOS u1 ON u1.id = s.id_solicitante
                    JOIN USUARIOS u2 ON u2.id = s.id_solicitado
@@ -115,10 +117,12 @@ impl EchoSqliteDatabase {
                     nombre_solicitante: row.get(1)?,
                     id_publico_solicitante: row.get(2)?,
                     descripcion_solicitante: row.get(3)?,
-                    id_solicitado: row.get(4)?,
-                    nombre_solicitado: row.get(5)?,
-                    id_publico_solicitado: row.get(6)?,
-                    fecha_envio: row.get(7)?,
+                    url_foto_solicitante: row.get(4)?,
+                    id_solicitado: row.get(5)?,
+                    nombre_solicitado: row.get(6)?,
+                    id_publico_solicitado: row.get(7)?,
+                    url_foto_solicitado: row.get(8)?,
+                    fecha_envio: row.get(9)?,
                 })
             })
             .map_err(|e| sqlite_err("failed to map outgoing SOLICITUDES rows", &e))?;

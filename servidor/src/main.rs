@@ -288,9 +288,11 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/busy-dates/:id", delete(delete_busy_date))
         // Real-time WebSocket (chat push + call ringing + P2P signaling)
         .route("/ws", get(ws_upgrade))
+        // Apply 1 MB JSON body limit strictly to regular API routes BEFORE merging
+        // the dedicated avatar (4 MB) and attachment (15 MB) multipart upload routers.
+        .layer(DefaultBodyLimit::max(1024 * 1024))
         .merge(upload_routes)
         .merge(attachment_upload_routes)
-        .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -568,7 +570,25 @@ async fn update_my_profile(
     if let Some(old_url) = replaced_old {
         delete_old_avatar_file(&state.data_dir, &old_url).await;
     }
+    notify_profile_updated(&state, &user.id).await;
     Ok(Json(updated))
+}
+
+async fn notify_profile_updated(state: &AppState, user_id: &str) {
+    let mut recipients = state.db.list_related_user_ids(user_id).await;
+    if !recipients.iter().any(|id| id == user_id) {
+        recipients.push(user_id.to_owned());
+    }
+    state
+        .hub
+        .broadcast_to_users(
+            &recipients,
+            None,
+            &WsPacket::SyncRequired {
+                reason: "profile_updated".to_owned(),
+            },
+        )
+        .await;
 }
 
 async fn update_my_status(
@@ -642,6 +662,7 @@ async fn upload_avatar(
     if let Some(old_url) = previous_avatar {
         delete_old_avatar_file(&state.data_dir, &old_url).await;
     }
+    notify_profile_updated(&state, &user.id).await;
     Ok(Json(UploadAvatarResponse {
         url_foto_perfil: avatar_url,
     }))
@@ -1662,6 +1683,101 @@ mod tests {
             assert!(dur >= 1);
             assert_eq!(peak, 3);
             assert!(hub.record_call_leave("conv_1", "u_owner").await.is_none());
+        });
+    }
+
+    #[test]
+    fn ws_hub_crash_eviction_pending_invite_delivery_and_glare_resolution() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let hub = WsHub::default();
+            let (tx_a, _rx_a) = tokio::sync::mpsc::channel::<String>(16);
+            let (tx_b, _rx_b) = tokio::sync::mpsc::channel::<String>(16);
+            let _conn_a = hub.register("u_a", tx_a).await;
+
+            // 1. User A calls User B while User B is offline / restarting Echo
+            let out_a = hub
+                .upsert_call_invite("conv_dm", "call_1", "u_a", "Eddy", None, false, "2D")
+                .await;
+            assert!(matches!(
+                out_a,
+                ws::CallInviteOutcome::CreatedOrRefreshed { .. }
+            ));
+
+            // 2. User B connects WS while A is still ringing -> immediately gets pending invite!
+            let _conn_b = hub.register("u_b", tx_b).await;
+            let pending = hub
+                .pending_ringing_invites_for_user("u_b", &["conv_dm".to_owned()])
+                .await;
+            assert_eq!(pending.len(), 1);
+            match &pending[0] {
+                models::WsPacket::CallInvite {
+                    call_id,
+                    caller_id,
+                    conversacion_id,
+                    ..
+                } => {
+                    assert_eq!(call_id, "call_1");
+                    assert_eq!(caller_id, "u_a");
+                    assert_eq!(conversacion_id, "conv_dm");
+                }
+                other => panic!("expected CallInvite, got {other:?}"),
+            }
+
+            // 3. Simultaneous calling glare: User B ALSO tries to call User A on `conv_dm` with `call_2`
+            //    -> server redirects User B into A's authoritative `call_1` instead of split-brain!
+            let glare = hub
+                .upsert_call_invite("conv_dm", "call_2", "u_b", "Primo", None, false, "2D")
+                .await;
+            match glare {
+                ws::CallInviteOutcome::JoinedExistingRoom {
+                    existing_invite: models::WsPacket::CallInvite { call_id, caller_id, .. },
+                } => {
+                    assert_eq!(call_id, "call_1");
+                    assert_eq!(caller_id, "u_a");
+                }
+                other => panic!("expected JoinedExistingRoom(call_1), got {other:?}"),
+            }
+
+            // 4. User B accepts `call_1` -> active multi-user call established
+            hub.record_call_accept("conv_dm", "call_1", "u_b").await;
+
+            // 5. User B crashes & reopens Echo immediately (old socket still registered!) ->
+            //    orphan sweep (`evict_user_from_all_calls("u_b")`) immediately evicts B,
+            //    returns `call_1` for CallHangup broadcast + ended_call_log, AND leaves zero ghost room!
+            let evicted = hub.evict_user_from_all_calls("u_b").await;
+            assert_eq!(evicted.len(), 1);
+            assert_eq!(evicted[0].conversacion_id, "conv_dm");
+            assert_eq!(evicted[0].call_id, "call_1");
+            assert!(evicted[0].ended_call_log.is_some());
+
+            // 6. Because zero ghost survivor remains, User B can now call User A fresh with `call_3`!
+            let fresh_b = hub
+                .upsert_call_invite("conv_dm", "call_3", "u_b", "Primo", None, false, "2D")
+                .await;
+            assert!(matches!(
+                fresh_b,
+                ws::CallInviteOutcome::CreatedOrRefreshed { .. }
+            ));
+
+            // 7. If User A explicitly rejects `call_3`, A is excluded from pending & heartbeat refreshes
+            hub.record_call_reject("conv_dm", "call_3", "u_a").await;
+            assert!(hub
+                .pending_ringing_invites_for_user("u_a", &["conv_dm".to_owned()])
+                .await
+                .is_empty());
+            let refresh_b = hub
+                .upsert_call_invite("conv_dm", "call_3", "u_b", "Primo", None, false, "2D")
+                .await;
+            match refresh_b {
+                ws::CallInviteOutcome::CreatedOrRefreshed { skip_rejected, .. } => {
+                    assert!(skip_rejected.contains("u_a"));
+                }
+                other => panic!("expected CreatedOrRefreshed with skip_rejected, got {other:?}"),
+            }
         });
     }
 

@@ -26,7 +26,9 @@ use iced::{
 
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
-use crate::physics_widgets::{physics_transform, MorphPopover, MorphPopoverAlign};
+use crate::physics_widgets::{
+    hidden_layout_proxy, physics_transform, MorphPopover, MorphPopoverAlign,
+};
 use crate::responsive::ResponsiveMetrics;
 use crate::slide_transition::{slide_transition, SlideAxis};
 use crate::state::{format_file_size, EchoUiState, ModalSourceKind};
@@ -952,14 +954,12 @@ fn render_incoming_peer_message<'a>(
 }
 
 /// Renders the local user's outgoing message. When `flight_t` is `Some(t)` (`0.0 -> 1.0`),
-/// animates IN-PLACE right into its exact final layout coordinates so there is ZERO jump or snap
-/// on any window size or aspect ratio!
-fn render_outgoing_own_message<'a>(
+fn build_own_message_bubble_col<'a>(
     state: &'a EchoUiState,
     msg: &'a MensajeDetail,
     metrics: ResponsiveMetrics,
-    flight_t: Option<f32>,
-) -> Element<'a, EchoUiMessage> {
+    interactive_quote: bool,
+) -> iced::widget::Column<'a, EchoUiMessage> {
     let pure_img = is_pure_image_message(msg);
     let mut bubble_col = column![].spacing(if pure_img { 0 } else { 6 });
 
@@ -983,7 +983,7 @@ fn render_outgoing_own_message<'a>(
         .clip(true)
         .style(own_quote_block_style);
 
-        let clickable_quote: Element<'a, EchoUiMessage> =
+        let quote_el: Element<'a, EchoUiMessage> = if interactive_quote {
             if let Some(ref target_id) = msg.id_mensaje_respondido {
                 mouse_area(quote_box)
                     .interaction(mouse::Interaction::Pointer)
@@ -991,11 +991,29 @@ fn render_outgoing_own_message<'a>(
                     .into()
             } else {
                 quote_box.into()
-            };
-        bubble_col = bubble_col.push(clickable_quote);
+            }
+        } else {
+            quote_box.into()
+        };
+        bubble_col = bubble_col.push(quote_el);
     }
 
-    bubble_col = bubble_col.push(render_message_content_or_attachment(state, msg, metrics));
+    bubble_col.push(render_message_content_or_attachment(state, msg, metrics))
+}
+
+/// Renders an outgoing message. While `flight_t` is `Some(_)`, the settled destination row is
+/// wrapped in [`hidden_layout_proxy`] so it reserves exact layout space AND answers
+/// `container::visible_bounds("msg_bubble_{id}")` while the unclipped root overlay
+/// (`render_sending_flight_overlay`) glides the bubble smoothly along a Bézier arc from the
+/// exact composer text input straight into its destination slot with zero clipping or jump!
+fn render_outgoing_own_message<'a>(
+    state: &'a EchoUiState,
+    msg: &'a MensajeDetail,
+    metrics: ResponsiveMetrics,
+    flight_t: Option<f32>,
+) -> Element<'a, EchoUiMessage> {
+    let pure_img = is_pure_image_message(msg);
+    let bubble_col = build_own_message_bubble_col(state, msg, metrics, true);
 
     let is_highlighted = state
         .highlighted_message
@@ -1008,35 +1026,25 @@ fn render_outgoing_own_message<'a>(
         0.0
     };
 
-    let styled_bubble = if let Some(raw_u) = flight_t {
-        let t_clamped = raw_u.clamp(0.0, 1.0);
-        container(bubble_col)
-            .id(container::Id::new(format!("msg_bubble_{}", msg.id)))
-            .padding(if pure_img { [0, 0] } else { [11, 14] })
-            .max_width(metrics.chat_bubble_max_width)
-            .clip(true)
-            .style(sending_flight_bubble_style(t_clamped))
-    } else {
-        container(bubble_col)
-            .id(container::Id::new(format!("msg_bubble_{}", msg.id)))
-            .padding(if pure_img { [0, 0] } else { [11, 14] })
-            .max_width(metrics.chat_bubble_max_width)
-            .clip(true)
-            .style(move |t| {
-                let mut st = own_message_card_style(t);
-                if is_highlighted {
-                    st.border.color = ACCENT_RESONANCE_CYAN;
-                    st.border.width = 2.0;
-                } else if ctx_glow > 0.02 {
-                    st.border.color = Color {
-                        a: (0.95 * ctx_glow).clamp(0.0, 1.0),
-                        ..ACCENT_RESONANCE_CYAN
-                    };
-                    st.border.width = 1.8;
-                }
-                st
-            })
-    };
+    let styled_bubble = container(bubble_col)
+        .id(container::Id::new(format!("msg_bubble_{}", msg.id)))
+        .padding(if pure_img { [0, 0] } else { [11, 14] })
+        .max_width(metrics.chat_bubble_max_width)
+        .clip(true)
+        .style(move |t| {
+            let mut st = own_message_card_style(t);
+            if is_highlighted {
+                st.border.color = ACCENT_RESONANCE_CYAN;
+                st.border.width = 2.0;
+            } else if ctx_glow > 0.02 {
+                st.border.color = Color {
+                    a: (0.95 * ctx_glow).clamp(0.0, 1.0),
+                    ..ACCENT_RESONANCE_CYAN
+                };
+                st.border.width = 1.8;
+            }
+            st
+        });
 
     let bubble: Element<'a, EchoUiMessage> = if pure_img {
         styled_bubble.into()
@@ -1070,41 +1078,89 @@ fn render_outgoing_own_message<'a>(
     .spacing(3)
     .align_x(Alignment::End);
 
-    let base_row: Element<'a, EchoUiMessage> =
-        row![Space::with_width(Length::Fill), right_col]
-            .width(Length::Fill)
-            .into();
-
-    if let Some(u) = flight_t {
-        // Expressive physical curved flight (quadratic Bézier arc from the composer input bar
-        // sweeping outward to the right and soaring into the outgoing bubble slot with a gentle
-        // arrival mini-bounce for text, images, attachments, and voice notes!).
-        let start_x = -(metrics.chat_bubble_max_width * 0.56).clamp(120.0, 290.0);
-        let start_y = 66.0_f32;
-        let ctrl_x = 34.0_f32;
-        let ctrl_y = 14.0_f32;
-
-        let (dx, dy, scale) = if u <= 1.0 {
-            let uc = u.max(0.0);
-            let inv = 1.0 - uc;
-            let bx = inv * inv * start_x + 2.0 * inv * uc * ctrl_x;
-            let by = inv * inv * start_y + 2.0 * inv * uc * ctrl_y;
-            // Subtle launch stretch -> arrival pop
-            let sc = 0.84 + 0.19 * uc - 0.03 * uc * uc;
-            (bx, by, sc)
-        } else {
-            // Spring overshoot phase (u > 1.0): tactile upward mini-bounce settling cleanly to (0, 0)
-            let over = (u - 1.0).min(0.18);
-            let bx = -over * 24.0;
-            let by = -over * 96.0;
-            let sc = 1.0 + over * 0.22;
-            (bx, by, sc)
-        };
-
-        physics_transform(base_row, Vector::new(dx, dy), scale)
+    let right_el: Element<'a, EchoUiMessage> = if flight_t.is_some() {
+        hidden_layout_proxy(right_col)
     } else {
-        base_row
+        right_col.into()
+    };
+
+    row![Space::with_width(Length::Fill), right_el]
+        .width(Length::Fill)
+        .into()
+}
+
+/// Renders the unclipped, sub-pixel GPU curved flight overlay carrying a newly sent message
+/// smoothly from the exact composer `text_input` rectangle straight into its exact destination
+/// bubble rectangle (works identically whether the chat is brand-new/empty or full!).
+#[must_use]
+pub fn render_sending_flight_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
+    if state.active_pane != ActiveWorkspacePane::ChatFeed {
+        return None;
     }
+    let flight = state.sending_flight.as_ref()?;
+    if flight.conversacion_id != state.active_conversacion_id {
+        return None;
+    }
+    let msg = state.mensajes.iter().find(|m| m.id == flight.message_id)?;
+    let src = flight.src_rect.or(state.last_composer_rect)?;
+    let metrics = state.responsive();
+    let pure_img = is_pure_image_message(msg);
+    let bubble_col = build_own_message_bubble_col(state, msg, metrics, false);
+
+    let (cur_x, cur_y, scale, uc, fixed_size) = if flight.bounds_ready {
+        let dst = flight.dst_rect?;
+        let u = flight.spring.value();
+        let uc = u.clamp(0.0, 1.0);
+
+        // Align the bubble's inner text (left padding 14px) pixel-for-pixel with the
+        // composer text_input's inner text (left padding 8px) at launch (`u = 0.0`).
+        let p0_x = (src.x - 6.0).max(8.0);
+        let max_p0_y = (state.window_height - dst.height - 8.0).max(8.0);
+        let p0_y = (src.y + (src.height - dst.height) * 0.5).clamp(8.0, max_p0_y);
+
+        // Graceful quadratic Bézier control point sweeping right and soaring smoothly upward
+        // from the composer input bar straight into the right-aligned bubble column.
+        let dx = dst.x - p0_x;
+        let dy = dst.y - p0_y;
+        let max_ctrl_x = (state.window_width - dst.width - 8.0).max(dst.x);
+        let ctrl_x = (p0_x + dx * 0.82 + 24.0)
+            .min(dst.x + 28.0)
+            .min(max_ctrl_x);
+        let ctrl_y = p0_y + dy * 0.34;
+
+        let inv = 1.0 - u;
+        let cur_x = inv * inv * p0_x + 2.0 * inv * u * ctrl_x + u * u * dst.x;
+        let cur_y = inv * inv * p0_y + 2.0 * inv * u * ctrl_y + u * u * dst.y;
+        let scale = 0.96 + 0.04 * uc + 0.022 * (uc * std::f32::consts::PI).sin();
+        (cur_x, cur_y, scale, uc, Some((dst.width, dst.height)))
+    } else {
+        // 1-frame launch preview directly over the composer text input while `dst_rect` is measured
+        // so there is ZERO blink when pressing Enter!
+        let p0_x = (src.x - 6.0).max(8.0);
+        let p0_y = (src.y - 3.0).max(8.0);
+        (p0_x, p0_y, 0.96, 0.0, None)
+    };
+
+    let mut flying_bubble = container(bubble_col)
+        .padding(if pure_img { [0, 0] } else { [11, 14] })
+        .max_width(metrics.chat_bubble_max_width)
+        .clip(true)
+        .style(sending_flight_bubble_style(uc));
+    if let Some((w, h)) = fixed_size {
+        flying_bubble = flying_bubble
+            .width(Length::Fixed(w))
+            .height(Length::Fixed(h));
+    }
+
+    let transformed = physics_transform(flying_bubble, Vector::new(cur_x, cur_y), scale);
+    Some(
+        container(transformed)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Start)
+            .into(),
+    )
 }
 
 fn render_message_content_or_attachment<'a>(
@@ -1925,13 +1981,13 @@ fn render_footer_composer(
             let dot_col = status_dot_color(&user.estado_id);
             let item_btn = button(
                 row![
-                    container(text(user.initials()).size(10).color(Color::WHITE))
-                        .width(Length::Fixed(26.0))
-                        .height(Length::Fixed(26.0))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .clip(true)
-                        .style(avatar_circle_style(user.url_foto_perfil.as_deref())),
+                    crate::views::render_user_avatar(
+                        state,
+                        user.url_foto_perfil.as_deref(),
+                        user.initials(),
+                        26.0,
+                        10,
+                    ),
                     Space::with_width(8),
                     text(&user.nombre).size(13).color(TEXT_PRIMARY),
                     Space::with_width(6),
@@ -2249,15 +2305,19 @@ fn render_footer_composer(
             "Escribir mensaje..."
         };
 
-        let text_box = text_input(placeholder, &state.composer_input)
-            .id(state.composer_input_id.clone())
-            .on_input(EchoUiMessage::ComposerInputChanged)
-            .on_paste(EchoUiMessage::ComposerPasted)
-            .on_submit(EchoUiMessage::SubmitMessage)
-            .padding(if metrics.ultra_compact_header { [6, 6] } else { [8, 8] })
-            .size(14)
-            .width(Length::Fill)
-            .style(transparent_input_style);
+        let text_box = container(
+            text_input(placeholder, &state.composer_input)
+                .id(state.composer_input_id.clone())
+                .on_input(EchoUiMessage::ComposerInputChanged)
+                .on_paste(EchoUiMessage::ComposerPasted)
+                .on_submit(EchoUiMessage::SubmitMessage)
+                .padding(if metrics.ultra_compact_header { [6, 6] } else { [8, 8] })
+                .size(14)
+                .width(Length::Fill)
+                .style(transparent_input_style),
+        )
+        .id(state.composer_box_id.clone())
+        .width(Length::Fill);
 
         let ready_to_send =
             !state.composer_input.trim().is_empty() || !state.staged_attachments.is_empty();

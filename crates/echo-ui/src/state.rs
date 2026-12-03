@@ -44,7 +44,7 @@ use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EditableResolutionA
 use crate::mosaic_layout::compute_mosaic_grid_slots;
 use crate::responsive::ResponsiveMetrics;
 use crate::session::{
-    app_data_dir, load_saved_session, load_workspace_cache, DEFAULT_SERVER_URL,
+    app_data_dir, load_audio_prefs, load_saved_session, load_workspace_cache, DEFAULT_SERVER_URL,
 };
 use crate::spring::{DampedSpring, SpringConfig};
 use crate::updater::{just_updated_from_version, AppUpdateState, CURRENT_VERSION};
@@ -68,14 +68,73 @@ pub const TIMEOUT_LEVELS: [(u64, &str); 10] = [
     (604_800, "1 semana"),
 ];
 
-/// Clean event summary displayed in the selected-day panel of the personal calendar.
+/// Traffic-light availability classification for a calendar day across 1 or more users.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DayAvailabilityStatus {
+    /// Zero busy minutes on that day across all inspected users (green).
+    Free,
+    /// At least one busy interval, but the union still leaves free time during the day (yellow).
+    Partial,
+    /// Zero free time remaining on the day: at least one member has the full day busy, OR
+    /// the union of busy intervals across members covers all 24 hours (red).
+    Full,
+}
+
+/// Exact minute-merged availability summary for a calendar day across 1 or more users.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayAvailabilitySummary {
+    /// Traffic-light status (`Free` -> green, `Partial` -> yellow, `Full` -> red).
+    pub status: DayAvailabilityStatus,
+    /// Exact free minutes left on that day (`0..=1440`).
+    pub free_minutes: u32,
+    /// `true` if at least one specific `FECHAS_OCUPADAS` event overlaps that day.
+    pub has_specific_event: bool,
+}
+
+impl DayAvailabilitySummary {
+    /// Compact cell label (`"24h"`, `"16h"`, `"30m"`, `"0h"`).
+    #[must_use]
+    pub fn compact_label(self) -> String {
+        match self.status {
+            DayAvailabilityStatus::Free => "24h".to_owned(),
+            DayAvailabilityStatus::Full => "0h".to_owned(),
+            DayAvailabilityStatus::Partial => {
+                if self.free_minutes >= 60 {
+                    format!("{}h", self.free_minutes / 60)
+                } else {
+                    format!("{}m", self.free_minutes)
+                }
+            }
+        }
+    }
+
+    /// Descriptive label (`"24h libres"`, `"16h libres"`, `"30m libres"`, `"Ocupado"`).
+    #[must_use]
+    pub fn full_label(self) -> String {
+        match self.status {
+            DayAvailabilityStatus::Free => "24h libres".to_owned(),
+            DayAvailabilityStatus::Full => "Ocupado".to_owned(),
+            DayAvailabilityStatus::Partial => {
+                if self.free_minutes >= 60 {
+                    format!("{}h libres", self.free_minutes / 60)
+                } else {
+                    format!("{}m libres", self.free_minutes)
+                }
+            }
+        }
+    }
+}
+
+/// Clean event summary displayed in the selected-day panel of both personal and shared calendars.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalendarDayEvent {
     /// Optional `FECHAS_OCUPADAS.id` (present for deletable specific events, `None` for recurring schedules).
     pub busy_id: Option<String>,
+    /// Optional display name of the member owning this event (set in shared 1v1 / group calendars).
+    pub member_name: Option<String>,
     /// Event or schedule title.
     pub title: String,
-    /// Human-readable time range (`"09:30 - 17:30"` or `"Todo el día"`).
+    /// Human-readable time range (`"09:30 - 17:30"` or `"Todo el día (00:00 - 23:59)"`).
     pub time_range: String,
     /// `true` if derived from a recurring weekly schedule (`HORARIOS_SEMANALES`).
     pub is_recurring: bool,
@@ -252,17 +311,23 @@ impl CallTileAnimState {
         }
     }
 
-    /// Creates a newly joined participant tile that drops smoothly from above into `rect`.
+    /// Creates a newly joined participant or screen-share tile that drops smoothly from above
+    /// with an organic gravitational mini-bounce while expanding symmetrically into `rect`.
     #[must_use]
     pub fn dropping_in(rect: iced::Rectangle) -> Self {
+        let start_w = (rect.width * 0.86).max(0.10);
+        let start_h = (rect.height * 0.86).max(0.10);
+        let start_x = rect.x + (rect.width - start_w) * 0.5;
+        let start_y = rect.y - (rect.height * 0.68).clamp(0.30, 0.56);
         let mut s = Self {
-            x: DampedSpring::new(rect.x, SpringConfig::MOSAIC_TILE),
-            y: DampedSpring::new(rect.y - 0.36, SpringConfig::MOSAIC_TILE),
-            w: DampedSpring::new((rect.width * 0.88).max(0.1), SpringConfig::MOSAIC_TILE),
-            h: DampedSpring::new((rect.height * 0.88).max(0.1), SpringConfig::MOSAIC_TILE),
+            x: DampedSpring::new(start_x, SpringConfig::MOSAIC_TILE),
+            y: DampedSpring::new(start_y, SpringConfig::MOSAIC_TILE_DROP),
+            w: DampedSpring::new(start_w, SpringConfig::MOSAIC_TILE),
+            h: DampedSpring::new(start_h, SpringConfig::MOSAIC_TILE),
             speaking: DampedSpring::new(0.0, SpringConfig::SNAPPY_DRAWER),
             echo_phase: 0.0,
         };
+        s.x.set_target(rect.x);
         s.y.set_target(rect.y);
         s.w.set_target(rect.width);
         s.h.set_target(rect.height);
@@ -271,6 +336,9 @@ impl CallTileAnimState {
 
     /// Updates the tile's target normalized rectangle smoothly.
     pub fn set_target_rect(&mut self, rect: iced::Rectangle) {
+        if self.y.is_at_rest() && (self.y.target() - rect.y).abs() > 0.001 {
+            self.y.set_config(SpringConfig::MOSAIC_TILE);
+        }
         self.x.set_target(rect.x);
         self.y.set_target(rect.y);
         self.w.set_target(rect.width);
@@ -529,8 +597,73 @@ pub enum ModalSourceKind {
     ChatHeaderTitle,
     /// Group avatar + name + duration pill in the top-left of the Call interface.
     CallHeaderTitle,
-    /// Contact/friend card clicked elsewhere (Friends list, `@mention`, message avatar).
+    /// Specific user row inside `"Vínculos y Solicitudes"` (Friends, Pending, or Sent Requests).
+    FriendListUser,
+    /// Contact/friend card clicked elsewhere (`@mention`, message avatar).
     ExternalContact,
+}
+
+/// Identifies which section of `"Vínculos y Solicitudes"` a clicked user row belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendMorphSection {
+    /// Incoming request row under `"SOLICITUDES RECIBIDAS"`.
+    PendingRequest,
+    /// Outgoing request row under `"SOLICITUDES ENVIADAS"`.
+    SentRequest,
+    /// Accepted friend row under `"MIS CONTACTOS"`.
+    Friend,
+}
+
+/// Snapshot of the exact user row clicked in `"Vínculos y Solicitudes"` so the
+/// shared-element hero-morph hides that exact row in place, queries its live
+/// `container::visible_bounds`, and renders a 1:1 replica during flight and landing.
+#[derive(Debug, Clone)]
+pub struct FriendMorphSource {
+    /// Section of the Friends panel where this row lives.
+    pub section: FriendMorphSection,
+    /// User UUID identifying the row.
+    pub user_id: String,
+    /// Display name shown on line 1.
+    pub display_name: String,
+    /// Public `@handle` (without `@`) shown on line 1.
+    pub handle: String,
+    /// Avatar URL or hex color shown on the left.
+    pub avatar_url: Option<String>,
+    /// Fallback initials when no photo is loaded.
+    pub initials: String,
+    /// Optional status ID (for `"MIS CONTACTOS"` status color).
+    pub status_id: Option<String>,
+    /// Optional status label (for `"MIS CONTACTOS"` `• En línea` text).
+    pub status_label: Option<String>,
+    /// Line 2 description / request subtitle text.
+    pub subtitle: String,
+    /// Font size of line 2 subtitle (`12` for friends/pending, `11` for sent).
+    pub subtitle_size: u16,
+}
+
+impl FriendMorphSource {
+    /// Deterministic `container::Id` for a user row inside `"Vínculos y Solicitudes"`.
+    #[must_use]
+    pub fn container_id_for(section: FriendMorphSection, user_id: &str) -> container::Id {
+        let prefix = match section {
+            FriendMorphSection::PendingRequest => "friend_morph_pending",
+            FriendMorphSection::SentRequest => "friend_morph_sent",
+            FriendMorphSection::Friend => "friend_morph_friend",
+        };
+        container::Id::new(format!("{prefix}_{user_id}"))
+    }
+
+    /// Returns this source row's deterministic `container::Id`.
+    #[must_use]
+    pub fn container_id(&self) -> container::Id {
+        Self::container_id_for(self.section, &self.user_id)
+    }
+
+    /// Returns `true` if this active morph source matches `(section, user_id)`.
+    #[must_use]
+    pub fn matches(&self, section: FriendMorphSection, user_id: &str) -> bool {
+        self.section == section && self.user_id == user_id
+    }
 }
 
 /// Exact origin rectangle in logical window coordinates of the button/element clicked to launch a modal,
@@ -796,11 +929,41 @@ pub fn is_video_magic_bytes(hdr: &[u8]) -> bool {
     false
 }
 
+/// Decodes a user-selected local image (PNG, JPEG, WebP, GIF), center-crops to square,
+/// resizes to a crisp `256x256` RGBA canvas, and encodes as clean PNG bytes ready for upload.
+///
+/// Pre-normalizing on the client guarantees any large 4K/phone photo uploads rapidly (<150 KB)
+/// without ever hitting server body limits or format mismatches.
+///
+/// # Errors
+///
+/// Returns a user-facing Spanish error if the file cannot be read, decoded, or re-encoded.
+pub fn prepare_avatar_png_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("No se pudo leer la imagen: {e}"))?;
+    if raw.is_empty() {
+        return Err("La imagen seleccionada está vacía.".to_owned());
+    }
+    let decoded = image::load_from_memory(&raw).map_err(|_| {
+        "Formato de imagen no compatible o archivo dañado (usa PNG, JPG, WebP o GIF).".to_owned()
+    })?;
+    let side = decoded.width().min(decoded.height()).max(1);
+    let x0 = (decoded.width().saturating_sub(side)) / 2;
+    let y0 = (decoded.height().saturating_sub(side)) / 2;
+    let square = decoded.crop_imm(x0, y0, side, side);
+    let resized = square.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
+    let mut out = std::io::Cursor::new(Vec::new());
+    resized
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|_| "No se pudo procesar la foto de perfil.".to_owned())?;
+    Ok(out.into_inner())
+}
+
 /// Loads an image from disk, center-crops to a square, resizes to `128x128`, and applies a crisp
 /// sub-pixel anti-aliased circular alpha mask so profile photos render perfectly circular everywhere.
 #[must_use]
 pub fn build_circular_avatar_handle(path: &std::path::Path) -> Option<iced_image::Handle> {
-    let img = image::open(path).ok()?;
+    let raw = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&raw).ok()?;
     let side = img.width().min(img.height()).max(1);
     let x0 = (img.width().saturating_sub(side)) / 2;
     let y0 = (img.height().saturating_sub(side)) / 2;
@@ -833,7 +996,8 @@ pub fn build_circular_avatar_handle(path: &std::path::Path) -> Option<iced_image
 /// onto Echo's dark surface so call mosaic tiles feel rich, cozy, and always readable under white text.
 #[must_use]
 pub fn extract_dominant_color_from_image(path: &std::path::Path) -> Option<iced::Color> {
-    let img = image::open(path).ok()?;
+    let raw = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&raw).ok()?;
     let small = img
         .resize_exact(24, 24, image::imageops::FilterType::Triangle)
         .to_rgba8();
@@ -1054,7 +1218,9 @@ pub fn build_blurred_backdrop_levels(
                 | ModalSourceKind::NewChatButton => {
                     [18_u8, 18, 21] // ISLAND_SURFACE (#121215)
                 }
-                ModalSourceKind::ExternalContact => [24_u8, 24, 27], // ZINC_900 (#18181b)
+                ModalSourceKind::FriendListUser | ModalSourceKind::ExternalContact => {
+                    [24_u8, 24, 27] // ZINC_900 (#18181b) — exact resonance_card_style background
+                }
                 ModalSourceKind::None => return None,
             };
             Some((ex0, ey0, ex1, ey1, fill_rgb))
@@ -1325,6 +1491,9 @@ pub struct RemoteScreenTileState {
     pub preview_seq: u64,
     /// Whether the local user has muted this remote screen share's positional game/system audio.
     pub audio_muted: bool,
+    /// Last monotonic instant a bootstrap `PKT_SCREEN_WATCH` + `PLI` retry was sent while
+    /// actively watching this stream before the very first decoded live video frame arrives.
+    pub last_bootstrap_pli_at: Option<Instant>,
 }
 
 impl Default for RemoteScreenTileState {
@@ -1336,6 +1505,7 @@ impl Default for RemoteScreenTileState {
             preview_blur_levels: None,
             preview_seq: 0,
             audio_muted: false,
+            last_bootstrap_pli_at: None,
         }
     }
 }
@@ -1429,21 +1599,26 @@ pub struct PendingChatSlide {
     pub screenshot_ready: bool,
 }
 
-/// Transient spring-driven flight animation transitioning a newly sent message
-/// smoothly from the bottom composer input bar up into its outgoing chat bubble.
+/// Transient spring-driven unclipped flight animation transitioning a newly sent message
+/// smoothly along a quadratic Bézier curve from the exact composer text input rect up into
+/// its exact destination outgoing chat bubble rect.
 #[derive(Debug, Clone)]
 pub struct SendingMessageAnimation {
-    /// Persisted `MENSAJES.id` of the message currently gliding into place.
+    /// Monotonic sequence number preventing stale bounds callbacks from interfering.
+    pub seq: u64,
+    /// `MENSAJES.id` (optimistic or confirmed server UUID) currently gliding into place.
     pub message_id: String,
     /// Conversation ID where the message was sent.
     pub conversacion_id: String,
-    /// Display text rendered inside the gliding bubble during flight.
-    pub body_text: String,
-    /// Optional replied-to author name.
-    pub reply_author: Option<String>,
-    /// Optional replied-to snippet.
-    pub reply_snippet: Option<String>,
-    /// Critically-damped harmonic spring interpolating `0.0` (composer) -> `1.0` (chat bubble).
+    /// Exact logical window rectangle of the composer text input where the message started.
+    pub src_rect: Option<iced::Rectangle>,
+    /// Exact logical window rectangle of the destination outgoing message bubble.
+    pub dst_rect: Option<iced::Rectangle>,
+    /// `true` once both `src_rect` and `dst_rect` have been measured and the curved flight is running.
+    pub bounds_ready: bool,
+    /// Number of destination-bounds retry attempts (guards against 1-frame scroll settling).
+    pub dst_retry_count: u8,
+    /// Smooth critically-damped harmonic spring interpolating `0.0` (composer) -> `1.0` (bubble).
     pub spring: DampedSpring,
 }
 
@@ -1590,6 +1765,10 @@ pub struct EchoUiState {
     pub profile_bio_input: String,
     /// Draft avatar color/url in `MyProfile` modal.
     pub profile_color_input: String,
+    /// `true` while a newly picked profile photo is uploading to `/api/v1/avatars`.
+    pub profile_avatar_uploading: bool,
+    /// Optional inline feedback `(is_error, message)` rendered inside `MyProfile` modal.
+    pub profile_avatar_feedback: Option<(bool, String)>,
     /// Messages (`MENSAJES`) for the active conversation.
     pub mensajes: Vec<MensajeDetail>,
     /// Participants (`PARTICIPANTES` + `ROLES`) in the active conversation.
@@ -1691,6 +1870,8 @@ pub struct EchoUiState {
     pub pending_modal_open: Option<(ActiveModal, ModalOriginRect)>,
     /// Source element currently hidden in-place (preserving exact layout space) while morphing to/from center.
     pub hidden_morph_source: ModalSourceKind,
+    /// Exact clicked row in `"Vínculos y Solicitudes"` participating in a profile modal hero-morph.
+    pub active_friend_morph: Option<FriendMorphSource>,
     /// Stable widget ID for the top-nav profile avatar container (for pixel-exact bounds query).
     pub my_profile_btn_id: container::Id,
     /// Stable widget ID for the sidebar `"+ Nuevo"` button container (for pixel-exact bounds query).
@@ -1739,6 +1920,12 @@ pub struct EchoUiState {
     pub pending_chat_slide: Option<PendingChatSlide>,
     /// Active send-message flight animation.
     pub sending_flight: Option<SendingMessageAnimation>,
+    /// Monotonic sequence counter for send-message flight bounds queries.
+    pub sending_flight_seq: u64,
+    /// Stable container ID wrapping the composer `text_input` for exact send-flight launch coordinates.
+    pub composer_box_id: container::Id,
+    /// Most recently measured logical window rectangle of `composer_box_id`.
+    pub last_composer_rect: Option<iced::Rectangle>,
     /// Previous VSync frame timestamp for frame-rate-independent spring stepping.
     pub last_animation_instant: Option<Instant>,
     /// Current logical window width.
@@ -1781,6 +1968,8 @@ pub struct EchoUiState {
     pub is_deafened: bool,
     /// Previous microphone mute state saved before deafening, so un-deafening restores it cleanly.
     pub pre_deafen_muted: bool,
+    /// Local user's own microphone transmit gain percentage (`0.0..=200.0`, persisted across restarts).
+    pub mic_volume_pct: f32,
     /// Native `cpal` audio engine (harmonic ringtone + real mic + 2D/3D HRTF mixer).
     pub audio_engine: AudioEngineHandle,
     /// Active direct E2EE P2P UDP media transport session during an active call.
@@ -1867,6 +2056,8 @@ pub struct EchoUiState {
     pub call_fs_top_chevron_spring: DampedSpring,
     /// `true` while the Call Room bottom controls dock (`Retransmisión`, `Audio`, `Cámara`, `Controles`) is visible.
     pub call_dock_visible: bool,
+    /// `true` when the optional real-time technical telemetry HUD ("Stats for Nerds") is shown.
+    pub show_stream_stats_overlay: bool,
     /// Spring driving the collapsible Call Room bottom controls dock (`1.0` = open with mini bounce, `0.0` = hidden).
     pub call_dock_spring: DampedSpring,
     /// `true` when the cursor is near the bottom edge of the Call Room while the bottom controls are hidden.
@@ -1905,6 +2096,15 @@ pub struct EchoUiState {
     pub update_state: AppUpdateState,
     /// Monotonic instant when the current call became connected (drives the live call duration counter).
     pub call_started_at: Option<Instant>,
+    /// Monotonic instant when the local user started dialing an outgoing call (drives 45 s unanswered timeout).
+    pub outgoing_ring_started_at: Option<Instant>,
+    /// Monotonic instant when the last `WsPacket::CallInvite` heartbeat was sent (re-sent every 3 s while ringing).
+    pub outgoing_last_invite_at: Option<Instant>,
+    /// Monotonic instant when the active `IncomingRinging` call invite was last refreshed by the caller
+    /// (auto-clears ghost incoming calls after 18 s if the caller crashed before hanging up).
+    pub incoming_ring_last_seen_at: Option<Instant>,
+    /// Tracks automatic P2P UDP offer retries (`peer_user_id -> (last_sent_at, attempts)`) for unverified peers.
+    pub p2p_offer_retries: HashMap<String, (Instant, u8)>,
     /// Peer user IDs muted ONLY locally ("Silenciar para mí") on this client.
     pub locally_muted_peers: HashSet<String>,
     /// Selected 10-level discrete timeout slider index (`0..=9`).
@@ -2007,7 +2207,10 @@ impl EchoUiState {
             default_days.insert(d.to_owned());
         }
 
+        let audio_prefs = load_audio_prefs();
+        let mic_volume_pct = audio_prefs.mic_volume_pct.clamp(0.0, 200.0);
         let audio_engine = AudioEngineHandle::start();
+        audio_engine.set_mic_gain_pct(mic_volume_pct);
         let active_input_audio_fmt = audio_engine.active_input_format();
         let active_output_audio_fmt = audio_engine.active_output_format();
         let initial_mode_pos = if device_config.modo_audio_llamada == "3D" {
@@ -2088,6 +2291,8 @@ impl EchoUiState {
             profile_email_input: String::new(),
             profile_bio_input: String::new(),
             profile_color_input: "#6366F1".to_owned(),
+            profile_avatar_uploading: false,
+            profile_avatar_feedback: None,
             mensajes: Vec::new(),
             participantes: Vec::new(),
             cached_messages_by_conv: HashMap::new(),
@@ -2138,6 +2343,7 @@ impl EchoUiState {
             modal_blur_levels: None,
             pending_modal_open: None,
             hidden_morph_source: ModalSourceKind::None,
+            active_friend_morph: None,
             my_profile_btn_id: container::Id::unique(),
             new_chat_btn_id: container::Id::unique(),
             chat_header_title_id: container::Id::unique(),
@@ -2162,6 +2368,9 @@ impl EchoUiState {
             chat_slide_seq: 0,
             pending_chat_slide: None,
             sending_flight: None,
+            sending_flight_seq: 0,
+            composer_box_id: container::Id::unique(),
+            last_composer_rect: None,
             last_animation_instant: None,
             window_width: 1440.0,
             window_height: 900.0,
@@ -2183,6 +2392,7 @@ impl EchoUiState {
             call_phase: CallSessionPhase::Idle,
             is_deafened: false,
             pre_deafen_muted: false,
+            mic_volume_pct,
             audio_engine,
             p2p: None,
             available_webcams,
@@ -2228,6 +2438,7 @@ impl EchoUiState {
             call_fs_top_hover: false,
             call_fs_top_chevron_spring: DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE),
             call_dock_visible: true,
+            show_stream_stats_overlay: false,
             call_dock_spring: DampedSpring::new(1.0, SpringConfig::EDGE_BOUNCE),
             call_dock_bottom_hover: false,
             call_dock_chevron_spring: DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE),
@@ -2249,6 +2460,10 @@ impl EchoUiState {
             }),
             update_state: AppUpdateState::Idle,
             call_started_at: None,
+            outgoing_ring_started_at: None,
+            outgoing_last_invite_at: None,
+            incoming_ring_last_seen_at: None,
+            p2p_offer_retries: HashMap::new(),
             locally_muted_peers: HashSet::new(),
             timeout_slider_level: 0,
             active_timeouts: Vec::new(),
@@ -2417,6 +2632,34 @@ impl EchoUiState {
         // Populate known users exclusively from REAL local user + REAL friends + REAL chat participants
         self.rebuild_known_users();
 
+        // Keep active call participants' avatars & names fresh whenever a user updates their profile
+        for node in &mut self.spatial_avatars {
+            if node.user_id == self.local_user.id {
+                node.nombre = format!("{} (Tú)", self.local_user.nombre);
+                node.id_publico.clone_from(&self.local_user.id_publico);
+                if let Some(ref av) = self.local_user.url_foto_perfil {
+                    node.color_hex.clone_from(av);
+                }
+            } else if let Some(u) = self.todos_usuarios.iter().find(|u| u.id == node.user_id) {
+                node.nombre.clone_from(&u.nombre);
+                node.id_publico.clone_from(&u.id_publico);
+                if let Some(ref av) = u.url_foto_perfil {
+                    node.color_hex.clone_from(av);
+                }
+            }
+        }
+        if let ActiveModal::UserProfile(ref mut inspected) = self.active_modal {
+            if let Some(fresh) = self.todos_usuarios.iter().find(|u| u.id == inspected.id) {
+                inspected.nombre.clone_from(&fresh.nombre);
+                inspected.id_publico.clone_from(&fresh.id_publico);
+                inspected.descripcion.clone_from(&fresh.descripcion);
+                inspected.estado_id.clone_from(&fresh.estado_id);
+                inspected.estado_nombre.clone_from(&fresh.estado_nombre);
+                inspected.url_foto_perfil.clone_from(&fresh.url_foto_perfil);
+                inspected.ultima_conexion.clone_from(&fresh.ultima_conexion);
+            }
+        }
+
         if !self
             .conversaciones
             .iter()
@@ -2481,13 +2724,21 @@ impl EchoUiState {
 
     /// Stores a downloaded avatar path, builds its anti-aliased circular GPU handle once,
     /// and extracts its dominant color for call mosaic tiles.
+    ///
+    /// Never poisons `avatar_cache` if the file is missing or unreadable (removes corrupt cache files
+    /// so the next workspace sync cleanly re-downloads them).
     pub fn cache_avatar_path(&mut self, url: String, local_path: PathBuf) {
+        if !local_path.exists() {
+            return;
+        }
+        let Some(handle) = build_circular_avatar_handle(&local_path) else {
+            let _ = std::fs::remove_file(&local_path);
+            return;
+        };
         if self.avatar_handles.len() >= 200 && !self.avatar_handles.contains_key(&url) {
             self.avatar_handles.clear();
         }
-        if let Some(handle) = build_circular_avatar_handle(&local_path) {
-            self.avatar_handles.insert(url.clone(), handle);
-        }
+        self.avatar_handles.insert(url.clone(), handle);
         if let Some(dom_col) = extract_dominant_color_from_image(&local_path) {
             self.avatar_dominant_colors.insert(url.clone(), dom_col);
         }
@@ -2529,8 +2780,30 @@ impl EchoUiState {
 
     /// Synchronizes target normalized `(x, y, w, h)` springs for all call mosaic tiles.
     ///
-    /// Existing participants glide & resize smoothly into their updated Discord-style slots,
-    /// while newly joining participants drop in smoothly from above.
+    /// Computes the live aspect ratio (`width / height`) of the call mosaic stage.
+    #[must_use]
+    pub fn mosaic_stage_aspect(&self) -> f32 {
+        let metrics = self.responsive();
+        let is_3d = self.device_config.modo_audio_llamada == "3D";
+        let used_sidebar_w = if metrics.overlay_sidebar {
+            0.0
+        } else {
+            metrics.sidebar_target_width * self.sidebar_spring.value().clamp(0.0, 1.0)
+        };
+        let right_w = (self.window_width - used_sidebar_w - 48.0).max(320.0);
+        let stage_w = if is_3d && self.spatial_panel_open && !metrics.stack_split_panels {
+            (right_w * 0.50).max(240.0)
+        } else {
+            right_w
+        };
+        let stage_h = (self.window_height - 260.0).max(240.0);
+        (stage_w / stage_h).clamp(0.55, 2.8)
+    }
+
+    /// Recomputes normalized Discord-style mosaic targets for every active participant and screen share.
+    /// Existing participants glide & resize smoothly into their updated slots,
+    /// while newly joining participants and newly started screen shares drop in smoothly from above
+    /// with a gravitational mini-bounce.
     pub fn sync_mosaic_tile_targets(&mut self) {
         let mut keys: Vec<String> = self
             .spatial_avatars
@@ -2564,36 +2837,37 @@ impl EchoUiState {
             keys.push(format!("__screen_{uid}__"));
         }
 
-        let metrics = self.responsive();
-        let is_3d = self.device_config.modo_audio_llamada == "3D";
-        let used_sidebar_w = if metrics.overlay_sidebar {
-            0.0
-        } else {
-            metrics.sidebar_target_width * self.sidebar_spring.value().clamp(0.0, 1.0)
-        };
-        let right_w = (self.window_width - used_sidebar_w - 48.0).max(320.0);
-        let stage_w = if is_3d && self.spatial_panel_open && !metrics.stack_split_panels {
-            (right_w * 0.50).max(240.0)
-        } else {
-            right_w
-        };
-        let stage_h = (self.window_height - 260.0).max(240.0);
-        let aspect = (stage_w / stage_h).clamp(0.55, 2.8);
-
+        let aspect = self.mosaic_stage_aspect();
         let slots = compute_mosaic_grid_slots(keys.len(), aspect);
         let was_empty = self.call_tile_anims.is_empty();
+        let mut any_changed = false;
 
+        let prev_len = self.call_tile_anims.len();
         self.call_tile_anims.retain(|k, _| keys.contains(k));
+        if self.call_tile_anims.len() != prev_len {
+            any_changed = true;
+        }
         for (key, slot) in keys.into_iter().zip(slots.into_iter()) {
             if let Some(anim) = self.call_tile_anims.get_mut(&key) {
+                let moved = (anim.x.target() - slot.x).abs() > 0.001
+                    || (anim.y.target() - slot.y).abs() > 0.001
+                    || (anim.w.target() - slot.width).abs() > 0.001
+                    || (anim.h.target() - slot.height).abs() > 0.001;
+                if moved {
+                    any_changed = true;
+                }
                 anim.set_target_rect(slot);
             } else if was_empty {
                 self.call_tile_anims
                     .insert(key, CallTileAnimState::settled(slot));
             } else {
+                any_changed = true;
                 self.call_tile_anims
                     .insert(key, CallTileAnimState::dropping_in(slot));
             }
+        }
+        if any_changed {
+            self.last_animation_instant = None;
         }
     }
 
@@ -2608,14 +2882,15 @@ impl EchoUiState {
         }
     }
 
-    /// Collects all server avatar URLs currently visible in state that are not yet cached locally.
+    /// Collects all server avatar URLs currently visible in state that do not yet have a decoded
+    /// circular GPU handle locally.
     #[must_use]
     pub fn uncached_avatar_urls(&self) -> Vec<String> {
         let mut missing = Vec::new();
         let mut consider = |opt: Option<&str>| {
             if let Some(url) = opt {
                 if url.starts_with("/api/v1/avatars/")
-                    && !self.avatar_cache.contains_key(url)
+                    && !self.avatar_handles.contains_key(url)
                     && !missing.iter().any(|m: &String| m == url)
                 {
                     missing.push(url.to_owned());
@@ -2631,6 +2906,29 @@ impl EchoUiState {
         }
         for p in &self.participantes {
             consider(p.usuario.url_foto_perfil.as_deref());
+        }
+        for u in &self.todos_usuarios {
+            consider(u.url_foto_perfil.as_deref());
+        }
+        for req in &self.solicitudes_pendientes {
+            consider(req.url_foto_solicitante.as_deref());
+            consider(req.url_foto_solicitado.as_deref());
+        }
+        for req in &self.solicitudes_enviadas {
+            consider(req.url_foto_solicitante.as_deref());
+            consider(req.url_foto_solicitado.as_deref());
+        }
+        for av in &self.spatial_avatars {
+            consider(Some(av.color_hex.as_str()));
+        }
+        if let ActiveModal::UserProfile(ref u) = self.active_modal {
+            consider(u.url_foto_perfil.as_deref());
+        }
+        if let CallSessionPhase::IncomingRinging {
+            ref caller_avatar, ..
+        } = self.call_phase
+        {
+            consider(caller_avatar.as_deref());
         }
         missing
     }
@@ -2696,7 +2994,10 @@ impl EchoUiState {
         self.audio_engine.set_mic_muted(false);
         self.is_deafened = false;
         self.pre_deafen_muted = false;
+        self.remote_video_decoder.set_pli_sink(None);
         if let Some(p2p) = self.p2p.take() {
+            p2p.set_screen_frame_rx_sink(None);
+            p2p.set_screen_pli_sink(None);
             p2p.stop();
         }
         if let Some(cam) = self.webcam_capture.take() {
@@ -2727,6 +3028,10 @@ impl EchoUiState {
         self.remote_screen_tiles.clear();
         self.spatial_avatars.clear();
         self.call_started_at = None;
+        self.outgoing_ring_started_at = None;
+        self.outgoing_last_invite_at = None;
+        self.incoming_ring_last_seen_at = None;
+        self.p2p_offer_retries.clear();
         self.locally_muted_peers.clear();
         self.call_phase = CallSessionPhase::Idle;
         self.sync_mosaic_tile_targets();
@@ -2779,7 +3084,7 @@ impl EchoUiState {
                 is_deafened: self.is_deafened,
                 has_camera: self.selected_webcam.is_some(),
                 is_sharing_screen: self.screen_capture.is_some(),
-                volume_pct: 100.0,
+                volume_pct: self.mic_volume_pct,
             });
             self.sync_mosaic_tile_targets();
         }
@@ -2921,7 +3226,7 @@ impl EchoUiState {
             || self
                 .sending_flight
                 .as_ref()
-                .is_some_and(|flight| !flight.spring.is_at_rest())
+                .is_some_and(|flight| flight.bounds_ready && !flight.spring.is_at_rest())
     }
 
     /// Returns the conversation ID currently targeted by an open (or closing) right-click context menu.
@@ -2954,6 +3259,17 @@ impl EchoUiState {
             ContextMenuTarget::Message(mid) => Some(mid.as_str()),
             _ => None,
         }
+    }
+
+    /// Returns `true` when the specific user row `(section, user_id)` inside `"Vínculos y Solicitudes"`
+    /// is currently hidden in-place while its shared-element morph layer is flying to/from center.
+    #[must_use]
+    pub fn is_friend_morph_hidden(&self, section: FriendMorphSection, user_id: &str) -> bool {
+        self.hidden_morph_source == ModalSourceKind::FriendListUser
+            && self
+                .active_friend_morph
+                .as_ref()
+                .is_some_and(|src| src.matches(section, user_id))
     }
 
     /// Returns `true` when the floating active-call pill dock should keep animating (either live
@@ -3126,6 +3442,64 @@ impl EchoUiState {
             Weekday::Sat => "S",
             Weekday::Sun => "D",
         }
+    }
+
+    /// Computes exact minute-merged availability (`Free` / `Partial` / `Full`) for the local user
+    /// on `day` of the active calendar month.
+    #[must_use]
+    pub fn compute_personal_day_availability(&self, day: u32) -> DayAvailabilitySummary {
+        let members = [(self.local_user.id.as_str(), self.local_user.nombre.as_str())];
+        self.compute_members_day_availability(
+            self.calendar_year,
+            self.calendar_month,
+            day,
+            &members,
+        )
+    }
+
+    /// Computes exact minute-merged traffic-light availability (`Free` / `Partial` / `Full`)
+    /// across all `members` simultaneously on `(year, month, day)`:
+    /// - `Free` (green): zero busy minutes across all members.
+    /// - `Partial` (yellow): some busy time, but the union of all members' busy intervals still
+    ///   leaves free time during the day.
+    /// - `Full` (red): at least one member has the full day busy, OR the union of busy intervals
+    ///   across members covers the entire 24-hour day (0 free minutes remaining).
+    #[must_use]
+    pub fn compute_members_day_availability(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+        members: &[(&str, &str)],
+    ) -> DayAvailabilitySummary {
+        let day_code = Self::day_of_week_code(year, month, day);
+        let date_prefix = format!("{year:04}-{month:02}-{day:02}");
+        let mut intervals: Vec<(u32, u32)> = Vec::new();
+        let mut has_specific_event = false;
+
+        for &(uid, _) in members {
+            for h in self
+                .horarios_semanales
+                .iter()
+                .filter(|h| h.id_usuario == uid)
+            {
+                if h.includes_day(day_code) {
+                    if let Some(iv) = day_busy_interval_for_schedule(&h.hora_inicio, &h.hora_fin) {
+                        intervals.push(iv);
+                    }
+                }
+            }
+            for f in self.fechas_ocupadas.iter().filter(|f| f.id_usuario == uid) {
+                if let Some(iv) =
+                    day_busy_interval_for_block(&f.fecha_inicio, &f.fecha_fin, &date_prefix)
+                {
+                    has_specific_event = true;
+                    intervals.push(iv);
+                }
+            }
+        }
+
+        classify_day_busy_intervals(&intervals, has_specific_event)
     }
 
     /// Zero-allocation fast path returning `(free_hours_out_of_24, has_specific_event)` for the
@@ -3343,70 +3717,108 @@ impl EchoUiState {
     /// (for the clean selected-day panel without 1-hour empty slot spam).
     #[must_use]
     pub fn compute_personal_day_events(&self, day: u32) -> Vec<CalendarDayEvent> {
-        let day_code = Self::day_of_week_code(self.calendar_year, self.calendar_month, day);
-        let date_prefix = format!(
-            "{:04}-{:02}-{:02}",
-            self.calendar_year, self.calendar_month, day
-        );
-        let mut events = Vec::new();
+        let members = [(self.local_user.id.as_str(), self.local_user.nombre.as_str())];
+        self.compute_day_events_inner(
+            self.calendar_year,
+            self.calendar_month,
+            day,
+            &members,
+            false,
+        )
+    }
 
-        for h in self
-            .horarios_semanales
-            .iter()
-            .filter(|h| h.id_usuario == self.local_user.id && h.includes_day(day_code))
-        {
-            events.push(CalendarDayEvent {
-                busy_id: None,
-                title: h.nombre_horario.clone(),
-                time_range: format!("{} - {}", h.hora_inicio, h.hora_fin),
-                is_recurring: true,
-            });
-        }
+    /// Computes ONLY the actual events & recurring schedules across all `members` occurring on
+    /// `(year, month, day)` (for the clean selected-day panel inside User Profile & Group modals).
+    #[must_use]
+    pub fn compute_members_day_events(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+        members: &[(&str, &str)],
+    ) -> Vec<CalendarDayEvent> {
+        self.compute_day_events_inner(year, month, day, members, true)
+    }
 
-        for f in self
-            .fechas_ocupadas
-            .iter()
-            .filter(|f| f.id_usuario == self.local_user.id)
-        {
-            let start_date = f.fecha_inicio.split_whitespace().next().unwrap_or("");
-            let end_date = f.fecha_fin.split_whitespace().next().unwrap_or(start_date);
-            if date_prefix.as_str() < start_date || date_prefix.as_str() > end_date {
-                continue;
+    fn compute_day_events_inner(
+        &self,
+        year: i32,
+        month: u32,
+        day: u32,
+        members: &[(&str, &str)],
+        include_member_name: bool,
+    ) -> Vec<CalendarDayEvent> {
+        let day_code = Self::day_of_week_code(year, month, day);
+        let date_prefix = format!("{year:04}-{month:02}-{day:02}");
+        let mut keyed: Vec<(u32, CalendarDayEvent)> = Vec::new();
+
+        for &(uid, uname) in members {
+            let member_label = include_member_name.then(|| uname.to_owned());
+            for h in self
+                .horarios_semanales
+                .iter()
+                .filter(|h| h.id_usuario == uid && h.includes_day(day_code))
+            {
+                let sort_min = parse_hhmm_to_minutes(&h.hora_inicio);
+                keyed.push((
+                    sort_min,
+                    CalendarDayEvent {
+                        busy_id: None,
+                        member_name: member_label.clone(),
+                        title: h.nombre_horario.clone(),
+                        time_range: format!("{} - {}", h.hora_inicio, h.hora_fin),
+                        is_recurring: true,
+                    },
+                ));
             }
-            let start_t = if date_prefix == start_date {
-                f.fecha_inicio
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("00:00")
-            } else {
-                "00:00"
-            };
-            let end_t = if date_prefix == end_date {
-                f.fecha_fin.split_whitespace().nth(1).unwrap_or("23:59")
-            } else {
-                "23:59"
-            };
-            let time_range = if start_t == "00:00" && (end_t == "23:59" || end_t == "24:00") {
-                "Todo el día (00:00 - 23:59)".to_owned()
-            } else {
-                format!("{start_t} - {end_t}")
-            };
-            let title = f
-                .motivo
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Evento ocupado")
-                .to_owned();
-            events.push(CalendarDayEvent {
-                busy_id: Some(f.id.clone()),
-                title,
-                time_range,
-                is_recurring: false,
-            });
+
+            for f in self.fechas_ocupadas.iter().filter(|f| f.id_usuario == uid) {
+                let start_date = f.fecha_inicio.split_whitespace().next().unwrap_or("");
+                let end_date = f.fecha_fin.split_whitespace().next().unwrap_or(start_date);
+                if date_prefix.as_str() < start_date || date_prefix.as_str() > end_date {
+                    continue;
+                }
+                let start_t = if date_prefix == start_date {
+                    f.fecha_inicio
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("00:00")
+                } else {
+                    "00:00"
+                };
+                let end_t = if date_prefix == end_date {
+                    f.fecha_fin.split_whitespace().nth(1).unwrap_or("23:59")
+                } else {
+                    "23:59"
+                };
+                let time_range = if start_t == "00:00" && (end_t == "23:59" || end_t == "24:00") {
+                    "Todo el día (00:00 - 23:59)".to_owned()
+                } else {
+                    format!("{start_t} - {end_t}")
+                };
+                let title = f
+                    .motivo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Evento ocupado")
+                    .to_owned();
+                let sort_min = parse_hhmm_to_minutes(start_t);
+                keyed.push((
+                    sort_min,
+                    CalendarDayEvent {
+                        busy_id: (!include_member_name).then(|| f.id.clone()),
+                        member_name: member_label.clone(),
+                        title,
+                        time_range,
+                        is_recurring: false,
+                    },
+                ));
+            }
         }
 
-        events
+        keyed.sort_by_key(|(start_min, _)| *start_min);
+        keyed.into_iter().map(|(_, ev)| ev).collect()
     }
 
     /// Returns remaining timeout seconds if `user_id` currently has an active temporary timeout in `conv_id`.
@@ -3619,9 +4031,11 @@ fn dto_to_solicitud(d: SolicitudDto) -> SolicitudDetail {
         nombre_solicitante: d.nombre_solicitante,
         id_publico_solicitante: d.id_publico_solicitante,
         descripcion_solicitante: d.descripcion_solicitante,
+        url_foto_solicitante: d.url_foto_solicitante,
         id_solicitado: d.id_solicitado,
         nombre_solicitado: d.nombre_solicitado,
         id_publico_solicitado: d.id_publico_solicitado,
+        url_foto_solicitado: d.url_foto_solicitado,
         fecha_envio: d.fecha_envio,
     }
 }
@@ -3701,6 +4115,122 @@ fn busy_block_overlaps_date_slot(
         24 * 60
     };
     slot_start_min < b_end && slot_end_min > b_start
+}
+
+/// Converts a recurring schedule `(hora_inicio, hora_fin)` into a clamped minute interval `[start, end]`
+/// within `[0, 1440]` (normalizing `"23:59"` / `"24:00"` / midnight `"00:00"` ends to `1440`).
+#[must_use]
+pub fn day_busy_interval_for_schedule(hora_inicio: &str, hora_fin: &str) -> Option<(u32, u32)> {
+    let start = parse_hhmm_to_minutes(hora_inicio).min(1440);
+    let raw_end = parse_hhmm_to_minutes(hora_fin);
+    let end = if raw_end >= 1439 || raw_end == 0 {
+        1440
+    } else {
+        raw_end.min(1440)
+    };
+    if end > start {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Converts a specific `FECHAS_OCUPADAS` block into its clamped minute interval `[start, end]`
+/// on `date_prefix` (`"YYYY-MM-DD"`), returning `None` if it does not overlap that day.
+#[must_use]
+pub fn day_busy_interval_for_block(
+    fecha_inicio: &str,
+    fecha_fin: &str,
+    date_prefix: &str,
+) -> Option<(u32, u32)> {
+    let start_date = fecha_inicio.split_whitespace().next().unwrap_or("");
+    let end_date = fecha_fin.split_whitespace().next().unwrap_or(start_date);
+    if date_prefix < start_date || date_prefix > end_date {
+        return None;
+    }
+    let start = if date_prefix == start_date {
+        if fecha_inicio.split_whitespace().nth(1).is_some() {
+            parse_hhmm_to_minutes(fecha_inicio).min(1440)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let end = if date_prefix == end_date {
+        if fecha_fin.split_whitespace().nth(1).is_none() {
+            1440
+        } else {
+            let parsed = parse_hhmm_to_minutes(fecha_fin);
+            if parsed == 0 || parsed >= 1439 {
+                1440
+            } else {
+                parsed.min(1440)
+            }
+        }
+    } else {
+        1440
+    };
+    if end > start {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Merges arbitrary busy minute intervals `(start_min, end_min)` inside `[0, 1440]` and classifies
+/// the day as `Free` (green), `Partial` (yellow), or `Full` (red).
+#[must_use]
+pub fn classify_day_busy_intervals(
+    intervals: &[(u32, u32)],
+    has_specific_event: bool,
+) -> DayAvailabilitySummary {
+    let mut normalized: Vec<(u32, u32)> = intervals
+        .iter()
+        .filter_map(|&(s, e)| {
+            let cs = s.min(1440);
+            let ce = if e >= 1439 { 1440 } else { e.min(1440) };
+            if ce > cs { Some((cs, ce)) } else { None }
+        })
+        .collect();
+
+    if normalized.is_empty() {
+        return DayAvailabilitySummary {
+            status: DayAvailabilityStatus::Free,
+            free_minutes: 1440,
+            has_specific_event,
+        };
+    }
+
+    normalized.sort_unstable();
+    let mut busy_minutes = 0_u32;
+    let mut cur_s = normalized[0].0;
+    let mut cur_e = normalized[0].1;
+    for &(s, e) in &normalized[1..] {
+        if s <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            busy_minutes += cur_e - cur_s;
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    busy_minutes += cur_e - cur_s;
+
+    let free_minutes = 1440_u32.saturating_sub(busy_minutes);
+    let status = if busy_minutes == 0 {
+        DayAvailabilityStatus::Free
+    } else if free_minutes == 0 {
+        DayAvailabilityStatus::Full
+    } else {
+        DayAvailabilityStatus::Partial
+    };
+
+    DayAvailabilitySummary {
+        status,
+        free_minutes,
+        has_specific_event,
+    }
 }
 
 fn empty_user() -> UsuarioRecord {

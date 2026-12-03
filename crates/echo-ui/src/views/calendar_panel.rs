@@ -13,10 +13,10 @@ use iced::{Alignment, Color, Element, Length};
 use crate::icons::Icon;
 use crate::message::EchoUiMessage;
 use crate::slide_transition::{SlideAxis, SlideTransition};
-use crate::state::EchoUiState;
+use crate::state::{DayAvailabilityStatus, EchoUiState};
 use crate::theme::{
-    active_resonance_badge_style, danger_pill_button_style, dark_scrollable_style,
-    emerald_pill_button_style, floating_input_style, floating_island_style,
+    active_resonance_badge_style, amber_pill_button_style, danger_pill_button_style,
+    dark_scrollable_style, emerald_pill_button_style, floating_input_style, floating_island_style,
     ghost_text_button_style, icon_circle_button_style, primary_pill_button_style,
     resonance_card_style, subtle_pill_button_style, subtle_rule_style, ACCENT_CRIMSON,
     ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, INDIGO_400, TEXT_MUTED, TEXT_PRIMARY,
@@ -487,7 +487,7 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
     let is_selected = day == state.selected_calendar_day;
     let is_past = NaiveDate::from_ymd_opt(state.calendar_year, state.calendar_month, day)
         .is_some_and(|d| d < state.server_today);
-    let (free_hours, has_specific_event) = state.count_personal_day_free_hours(day);
+    let avail = state.compute_personal_day_availability(day);
     let compact = state.responsive().ultra_compact_header;
 
     let status_text = if is_past {
@@ -496,34 +496,32 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
         } else {
             "Pasado".to_owned()
         }
-    } else if free_hours > 0 {
-        if compact {
-            format!("{free_hours}h")
-        } else {
-            format!("{free_hours}h libres")
-        }
     } else if compact {
-        "0h".to_owned()
+        avail.compact_label()
     } else {
-        "Ocupado".to_owned()
+        avail.full_label()
     };
 
     let status_color = if is_past {
         TEXT_ZINC_500
-    } else if free_hours >= 12 {
-        ACCENT_EMERALD_SYNC
-    } else if free_hours > 0 {
-        ACCENT_HARMONIC_AMBER
     } else {
-        ACCENT_CRIMSON
+        match avail.status {
+            DayAvailabilityStatus::Free => ACCENT_EMERALD_SYNC,
+            DayAvailabilityStatus::Partial => ACCENT_HARMONIC_AMBER,
+            DayAvailabilityStatus::Full => ACCENT_CRIMSON,
+        }
     };
 
     let cell_style = if is_selected {
         primary_pill_button_style
-    } else if !is_past && free_hours >= 12 && !has_specific_event {
-        emerald_pill_button_style
-    } else {
+    } else if is_past {
         subtle_pill_button_style_fn
+    } else {
+        match avail.status {
+            DayAvailabilityStatus::Free => emerald_pill_button_style,
+            DayAvailabilityStatus::Partial => amber_pill_button_style,
+            DayAvailabilityStatus::Full => danger_pill_button_style,
+        }
     };
 
     button(
@@ -537,8 +535,12 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
                     TEXT_PRIMARY
                 }),
                 Space::with_width(Length::Fill),
-                if has_specific_event {
-                    text("•").size(14).color(ACCENT_HARMONIC_AMBER)
+                if avail.has_specific_event {
+                    text("•").size(14).color(if is_selected {
+                        Color::WHITE
+                    } else {
+                        status_color
+                    })
                 } else {
                     text("").size(10)
                 },
@@ -575,8 +577,12 @@ fn render_module3_hourly_group_breakdown(
         state.calendar_month,
         state.selected_calendar_day,
     );
-    let slots = state.compute_personal_day_hourly_breakdown(state.selected_calendar_day);
-    let free_count = slots.iter().filter(|s| s.busy_members.is_empty()).count();
+    let avail = state.compute_personal_day_availability(state.selected_calendar_day);
+    let badge_color = match avail.status {
+        DayAvailabilityStatus::Free => ACCENT_EMERALD_SYNC,
+        DayAvailabilityStatus::Partial => ACCENT_HARMONIC_AMBER,
+        DayAvailabilityStatus::Full => ACCENT_CRIMSON,
+    };
     let day_events = state.compute_personal_day_events(state.selected_calendar_day);
     let is_past = NaiveDate::from_ymd_opt(
         state.calendar_year,
@@ -588,7 +594,7 @@ fn render_module3_hourly_group_breakdown(
     let header = column![
         text("EVENTOS DEL DÍA SELECCIONADO")
             .size(11)
-            .color(ACCENT_EMERALD_SYNC),
+            .color(badge_color),
         row![
             text(format!(
                 "Día {:02}/{:02}/{} ({day_code})",
@@ -597,14 +603,10 @@ fn render_module3_hourly_group_breakdown(
             .size(14)
             .color(TEXT_PRIMARY),
             Space::with_width(Length::Fill),
-            container(
-                text(format!("{free_count}h libres"))
-                    .size(10)
-                    .color(ACCENT_EMERALD_SYNC)
-            )
-            .padding([3, 8])
-            .clip(true)
-            .style(active_resonance_badge_style),
+            container(text(avail.full_label()).size(10).color(badge_color))
+                .padding([3, 8])
+                .clip(true)
+                .style(active_resonance_badge_style),
         ]
         .align_y(Alignment::Center),
     ]
@@ -635,7 +637,7 @@ fn render_module3_hourly_group_breakdown(
                     text("No hay eventos para este día.")
                         .size(13)
                         .color(TEXT_PRIMARY),
-                    text(format!("Tienes las {free_count} horas libres."))
+                    text("Tienes las 24 horas libres.")
                         .size(11)
                         .color(ACCENT_EMERALD_SYNC),
                 ]

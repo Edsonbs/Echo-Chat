@@ -17,13 +17,14 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
 use crate::state::{
-    format_file_size, ActiveModal, CallSessionPhase, EchoUiState, ModalSourceKind, TIMEOUT_LEVELS,
+    format_file_size, ActiveModal, CallSessionPhase, DayAvailabilityStatus, EchoUiState,
+    ModalSourceKind, TIMEOUT_LEVELS,
 };
 use crate::theme::{
-    active_resonance_badge_style, avatar_circle_style, composite_over, danger_pill_button_style,
-    dark_scrollable_style, emerald_pill_button_style, floating_input_style,
-    ghost_text_button_style, icon_circle_button_style, list_item_button_style,
-    modal_card_morph_style, modal_card_morph_style_ex, modal_card_style,
+    active_resonance_badge_style, amber_pill_button_style, avatar_circle_style, composite_over,
+    danger_pill_button_style, dark_scrollable_style, emerald_pill_button_style,
+    floating_input_style, ghost_text_button_style, icon_circle_button_style,
+    list_item_button_style, modal_card_morph_style, modal_card_morph_style_ex, modal_card_style,
     modal_dim_30pct_style, primary_pill_button_style, resonance_card_style,
     status_dot_badge_style, status_dot_color, subtle_pill_button_style, subtle_rule_style,
     ACCENT_CRIMSON, ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400,
@@ -494,15 +495,105 @@ fn render_morph_origin_pill(
             .style(modal_card_morph_style_ex(anim_t, cur_radius, true))
             .into()
         }
+        (ActiveModal::UserProfile(user), ModalSourceKind::FriendListUser) => {
+            if let Some(src) = state.active_friend_morph.as_ref() {
+                let mut line1 = row![
+                    text(&src.display_name).size(14).color(TEXT_PRIMARY),
+                    Space::with_width(8),
+                    text(format!("@{}", src.handle))
+                        .size(12)
+                        .color(ACCENT_RESONANCE_CYAN),
+                ]
+                .align_y(Alignment::Center);
+                if let (Some(status_id), Some(status_label)) =
+                    (src.status_id.as_deref(), src.status_label.as_deref())
+                {
+                    line1 = line1.push(Space::with_width(8)).push(
+                        text(format!("• {status_label}"))
+                            .size(11)
+                            .color(status_dot_color(status_id)),
+                    );
+                }
+                container(
+                    row![
+                        crate::views::render_user_avatar(
+                            state,
+                            src.avatar_url.as_deref(),
+                            src.initials.clone(),
+                            38.0,
+                            12,
+                        ),
+                        Space::with_width(12),
+                        column![
+                            line1.wrap(),
+                            text(&src.subtitle)
+                                .size(src.subtitle_size)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 4])
+                .width(Length::Fixed(cur_w))
+                .height(Length::Fixed(cur_h))
+                .align_x(Alignment::Start)
+                .align_y(Alignment::Center)
+                .clip(true)
+                .style(modal_card_morph_style_ex(anim_t, cur_radius, true))
+                .into()
+            } else {
+                container(
+                    row![
+                        crate::views::render_user_avatar(
+                            state,
+                            user.url_foto_perfil.as_deref(),
+                            user.initials(),
+                            38.0,
+                            12,
+                        ),
+                        Space::with_width(12),
+                        column![
+                            row![
+                                text(&user.nombre)
+                                    .size(14)
+                                    .color(TEXT_PRIMARY)
+                                    .wrapping(text::Wrapping::None),
+                                Space::with_width(8),
+                                text(format!("@{}", user.id_publico))
+                                    .size(12)
+                                    .color(ACCENT_RESONANCE_CYAN)
+                                    .wrapping(text::Wrapping::None),
+                            ]
+                            .align_y(Alignment::Center),
+                            text(user.descripcion.as_deref().unwrap_or(""))
+                                .size(12)
+                                .color(TEXT_MUTED)
+                                .wrapping(text::Wrapping::None),
+                        ]
+                        .spacing(2),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 4])
+                .width(Length::Fixed(cur_w))
+                .height(Length::Fixed(cur_h))
+                .align_x(Alignment::Start)
+                .align_y(Alignment::Center)
+                .clip(true)
+                .style(modal_card_morph_style_ex(anim_t, cur_radius, true))
+                .into()
+            }
+        }
         (ActiveModal::UserProfile(user), _) => container(
             row![
-                container(text(user.initials()).size(12).color(Color::WHITE))
-                    .width(Length::Fixed(36.0))
-                    .height(Length::Fixed(36.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .clip(true)
-                    .style(avatar_circle_style(user.url_foto_perfil.as_deref())),
+                crate::views::render_user_avatar(
+                    state,
+                    user.url_foto_perfil.as_deref(),
+                    user.initials(),
+                    36.0,
+                    12,
+                ),
                 Space::with_width(10),
                 column![
                     text(&user.nombre)
@@ -1051,17 +1142,126 @@ fn render_call_participant_context_menu<'a>(
     user_id: &str,
     handle: &str,
 ) -> Element<'a, EchoUiMessage> {
+    let is_self = user_id == state.local_user.id;
     let peer_opt = state
         .spatial_avatars
         .iter()
         .find(|p| p.user_id == user_id);
-    let display_name = peer_opt
-        .map(|p| p.nombre.clone())
-        .unwrap_or_else(|| format!("@{handle}"));
-    let volume_pct = peer_opt.map_or(100.0, |p| p.volume_pct);
+    let display_name = if is_self {
+        let base = if state.local_user.nombre.trim().is_empty() {
+            format!("@{handle}")
+        } else {
+            state.local_user.nombre.clone()
+        };
+        format!("{base} (Tú)")
+    } else {
+        peer_opt
+            .map(|p| p.nombre.clone())
+            .unwrap_or_else(|| format!("@{handle}"))
+    };
+    let volume_pct = if is_self {
+        state.mic_volume_pct
+    } else {
+        peer_opt.map_or(100.0, |p| p.volume_pct)
+    };
     let peer_is_muted = peer_opt.is_some_and(|p| p.is_muted);
-    let peer_is_deafened = peer_opt.is_some_and(|p| p.is_deafened);
+    let peer_is_deafened = if is_self {
+        state.is_deafened
+    } else {
+        peer_opt.is_some_and(|p| p.is_deafened)
+    };
     let is_locally_muted = state.locally_muted_peers.contains(user_id);
+
+    if is_self {
+        let uid_vol = user_id.to_owned();
+        return column![
+            row![
+                text(display_name).size(14).color(TEXT_PRIMARY),
+                Space::with_width(Length::Fill),
+                button(Icon::Close.view(13.0, TEXT_MUTED))
+                    .padding([2, 6])
+                    .style(ghost_text_button_style)
+                    .on_press(EchoUiMessage::CloseContextMenu),
+            ]
+            .align_y(Alignment::Center),
+            horizontal_rule(1).style(subtle_rule_style),
+            // Local microphone transmit gain slider 0%..=200% (stacks cleanly with remote peers' 200%!)
+            container(
+                column![
+                    row![
+                        Icon::Mic.view(13.0, ACCENT_EMERALD_SYNC),
+                        Space::with_width(6),
+                        text("Volumen de mi micrófono").size(12).color(TEXT_PRIMARY),
+                        Space::with_width(Length::Fill),
+                        text(format!("{volume_pct:.0}%"))
+                            .size(12)
+                            .color(ACCENT_RESONANCE_CYAN),
+                    ]
+                    .align_y(Alignment::Center),
+                    slider(0.0..=200.0, volume_pct, move |v| {
+                        EchoUiMessage::SetParticipantVolume {
+                            user_id: uid_vol.clone(),
+                            volume_pct: v,
+                        }
+                    })
+                    .step(1.0_f32),
+                    row![
+                        text("0%").size(9).color(TEXT_ZINC_500),
+                        Space::with_width(Length::Fill),
+                        text("100%").size(9).color(TEXT_ZINC_500),
+                        Space::with_width(Length::Fill),
+                        text("200%").size(9).color(ACCENT_EMERALD_SYNC),
+                    ],
+                    text("Aumenta tu voz saliente hasta un 200% (los demás aún pueden subirte otro 200%).")
+                        .size(10)
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(5),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .clip(true)
+            .style(resonance_card_style),
+            context_menu_item(
+                if peer_is_muted {
+                    Icon::Mic
+                } else {
+                    Icon::MicOff
+                },
+                if peer_is_muted {
+                    ACCENT_EMERALD_SYNC
+                } else {
+                    ACCENT_HARMONIC_AMBER
+                },
+                if peer_is_muted {
+                    "Activar mi micrófono"
+                } else {
+                    "Silenciar mi micrófono"
+                },
+                EchoUiMessage::ToggleLocalMute,
+            ),
+            context_menu_item(
+                if peer_is_deafened {
+                    Icon::Headphones
+                } else {
+                    Icon::HeadphonesOff
+                },
+                if peer_is_deafened {
+                    ACCENT_EMERALD_SYNC
+                } else {
+                    ACCENT_CRIMSON
+                },
+                if peer_is_deafened {
+                    "Quitar ensordecimiento"
+                } else {
+                    "Ensordecerme"
+                },
+                EchoUiMessage::ToggleLocalDeafen,
+            ),
+        ]
+        .spacing(6)
+        .into();
+    }
 
     let call_conv_id = state.call_context_conv_id().to_owned();
     let is_group = state
@@ -1354,45 +1554,43 @@ fn render_my_profile_modal(
 ) -> Element<'_, EchoUiMessage> {
     let header = modal_header("Mi Perfil y Ajustes", "Editar tu cuenta, foto de perfil y sesión");
 
-    let avatar_preview: Element<'_, EchoUiMessage> = if let Some(handle) =
-        state.resolve_circular_avatar_handle(state.local_user.url_foto_perfil.as_deref())
-    {
-        container(
-            iced_image(handle.clone())
-                .width(Length::Fixed(64.0))
-                .height(Length::Fixed(64.0)),
-        )
-        .width(Length::Fixed(64.0))
-        .height(Length::Fixed(64.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        container(
-            text(state.local_user.initials())
-                .size(22)
-                .color(Color::WHITE),
-        )
-        .width(Length::Fixed(64.0))
-        .height(Length::Fixed(64.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .clip(true)
-        .style(avatar_circle_style(Some(&state.profile_color_input)))
-        .into()
-    };
+    let avatar_preview: Element<'_, EchoUiMessage> = crate::views::render_user_avatar(
+        state,
+        Some(state.profile_color_input.as_str()),
+        state.local_user.initials(),
+        64.0,
+        22,
+    );
 
-    let upload_photo_btn = button(
+    let upload_label = if state.profile_avatar_uploading {
+        "Subiendo foto..."
+    } else {
+        "Subir foto de perfil"
+    };
+    let mut upload_photo_btn = button(
         row![
             Icon::Image.view(13.0, ACCENT_RESONANCE_CYAN),
             Space::with_width(6),
-            text("Subir foto de perfil").size(12),
+            text(upload_label).size(12),
         ]
         .align_y(Alignment::Center),
     )
     .padding([6, 12])
-    .style(subtle_pill_button_style(false))
-    .on_press(EchoUiMessage::PickProfileAvatarFile);
+    .style(subtle_pill_button_style(state.profile_avatar_uploading));
+    if !state.profile_avatar_uploading {
+        upload_photo_btn = upload_photo_btn.on_press(EchoUiMessage::PickProfileAvatarFile);
+    }
+
+    let mut avatar_actions_col = column![
+        text(&state.local_user.nombre).size(17).color(TEXT_PRIMARY),
+        text(format!(
+            "@{} • {}",
+            state.local_user.id_publico, state.local_user.estado_nombre
+        ))
+        .size(12)
+        .color(status_dot_color(&state.local_user.estado_id)),
+    ]
+    .spacing(6);
 
     let mut color_row = row![text("Color de avatar:").size(12).color(TEXT_MUTED)]
         .spacing(8)
@@ -1419,6 +1617,17 @@ fn render_my_profile_modal(
         color_row = color_row.push(swatch);
     }
 
+    avatar_actions_col = avatar_actions_col.push(color_row).push(upload_photo_btn);
+    if let Some((is_err, ref msg)) = state.profile_avatar_feedback {
+        avatar_actions_col = avatar_actions_col.push(
+            text(msg).size(11).color(if is_err {
+                ACCENT_CRIMSON
+            } else {
+                ACCENT_EMERALD_SYNC
+            }),
+        );
+    }
+
     let mut status_row = row![].spacing(6);
     for est in &state.estados {
         let is_current = est.id == state.local_user.estado_id;
@@ -1432,23 +1641,8 @@ fn render_my_profile_modal(
     let status_row = status_row.wrap();
 
     let form = column![
-        row![
-            avatar_preview,
-            Space::with_width(14),
-            column![
-                text(&state.local_user.nombre).size(17).color(TEXT_PRIMARY),
-                text(format!(
-                    "@{} • {}",
-                    state.local_user.id_publico, state.local_user.estado_nombre
-                ))
-                .size(12)
-                .color(status_dot_color(&state.local_user.estado_id)),
-                color_row,
-                upload_photo_btn,
-            ]
-            .spacing(6),
-        ]
-        .align_y(Alignment::Center),
+        row![avatar_preview, Space::with_width(14), avatar_actions_col]
+            .align_y(Alignment::Center),
         container(
             row![
                 text(format!(
@@ -1659,13 +1853,13 @@ fn render_user_profile_modal<'a>(
     } else {
         column![
             row![
-                container(text(user.initials()).size(22).color(Color::WHITE))
-                    .width(Length::Fixed(64.0))
-                    .height(Length::Fixed(64.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .clip(true)
-                    .style(avatar_circle_style(user.url_foto_perfil.as_deref())),
+                crate::views::render_user_avatar(
+                    state,
+                    user.url_foto_perfil.as_deref(),
+                    user.initials(),
+                    64.0,
+                    22,
+                ),
                 Space::with_width(14),
                 column![
                     text(&user.nombre).size(18).color(TEXT_PRIMARY),
@@ -1874,13 +2068,13 @@ fn render_create_group_modal(
                     row![
                         check_badge,
                         Space::with_width(10),
-                        container(text(user.initials()).size(11).color(Color::WHITE))
-                            .width(Length::Fixed(32.0))
-                            .height(Length::Fixed(32.0))
-                            .align_x(Alignment::Center)
-                            .align_y(Alignment::Center)
-                            .clip(true)
-                            .style(avatar_circle_style(user.url_foto_perfil.as_deref())),
+                        crate::views::render_user_avatar(
+                            state,
+                            user.url_foto_perfil.as_deref(),
+                            user.initials(),
+                            32.0,
+                            11,
+                        ),
                         Space::with_width(10),
                         column![
                             text(&user.nombre).size(13).color(TEXT_PRIMARY),
@@ -2187,15 +2381,13 @@ fn render_group_info_modal(
         let mut item_row = row![
             button(
                 row![
-                    container(text(part.usuario.initials()).size(11).color(Color::WHITE))
-                        .width(Length::Fixed(32.0))
-                        .height(Length::Fixed(32.0))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .clip(true)
-                        .style(avatar_circle_style(
-                            part.usuario.url_foto_perfil.as_deref()
-                        )),
+                    crate::views::render_user_avatar(
+                        state,
+                        part.usuario.url_foto_perfil.as_deref(),
+                        part.usuario.initials(),
+                        32.0,
+                        11,
+                    ),
                     Space::with_width(10),
                     column![
                         name_line,
@@ -2315,13 +2507,13 @@ fn render_group_info_modal(
                 members_col = members_col.push(
                     container(
                         row![
-                            container(text(candidate.initials()).size(10).color(Color::WHITE))
-                                .width(Length::Fixed(28.0))
-                                .height(Length::Fixed(28.0))
-                                .align_x(Alignment::Center)
-                                .align_y(Alignment::Center)
-                                .clip(true)
-                                .style(avatar_circle_style(candidate.url_foto_perfil.as_deref())),
+                            crate::views::render_user_avatar(
+                                state,
+                                candidate.url_foto_perfil.as_deref(),
+                                candidate.initials(),
+                                28.0,
+                                10,
+                            ),
                             Space::with_width(10),
                             text(&candidate.nombre).size(13).color(TEXT_PRIMARY),
                             Space::with_width(6),
@@ -2580,7 +2772,7 @@ fn render_shared_availability_calendar<'a>(
                 let d = current_day;
                 current_day += 1;
                 let is_sel = d == state.modal_cal_day;
-                let free_h = state.count_members_day_free_hours(
+                let avail = state.compute_members_day_availability(
                     state.modal_cal_year,
                     state.modal_cal_month,
                     d,
@@ -2588,25 +2780,23 @@ fn render_shared_availability_calendar<'a>(
                 );
                 let cell_style = if is_sel {
                     primary_pill_button_style
-                } else if free_h >= 6 {
-                    emerald_pill_button_style
                 } else {
-                    modal_subtle_btn_style_inactive
+                    match avail.status {
+                        DayAvailabilityStatus::Free => emerald_pill_button_style,
+                        DayAvailabilityStatus::Partial => amber_pill_button_style,
+                        DayAvailabilityStatus::Full => danger_pill_button_style,
+                    }
                 };
                 let badge_col = if is_sel {
                     Color::WHITE
-                } else if free_h >= 6 {
-                    ACCENT_EMERALD_SYNC
-                } else if free_h > 0 {
-                    ACCENT_HARMONIC_AMBER
                 } else {
-                    ACCENT_CRIMSON
+                    match avail.status {
+                        DayAvailabilityStatus::Free => ACCENT_EMERALD_SYNC,
+                        DayAvailabilityStatus::Partial => ACCENT_HARMONIC_AMBER,
+                        DayAvailabilityStatus::Full => ACCENT_CRIMSON,
+                    }
                 };
-                let status_lbl = if free_h > 0 {
-                    format!("{free_h}h")
-                } else {
-                    "—".to_owned()
-                };
+                let status_lbl = avail.compact_label();
                 week_row = week_row.push(
                     button(
                         column![
@@ -2633,71 +2823,90 @@ fn render_shared_availability_calendar<'a>(
     let sel_day = state.modal_cal_day.min(days_in_m);
     let sel_day_code =
         EchoUiState::day_of_week_code(state.modal_cal_year, state.modal_cal_month, sel_day);
-    let selected_slots = state.compute_day_hourly_breakdown_for_members(
+    let sel_avail = state.compute_members_day_availability(
         state.modal_cal_year,
         state.modal_cal_month,
         sel_day,
         members,
     );
-    let free_count = selected_slots
-        .iter()
-        .filter(|s| s.busy_members.is_empty())
-        .count();
+    let sel_badge_color = match sel_avail.status {
+        DayAvailabilityStatus::Free => ACCENT_EMERALD_SYNC,
+        DayAvailabilityStatus::Partial => ACCENT_HARMONIC_AMBER,
+        DayAvailabilityStatus::Full => ACCENT_CRIMSON,
+    };
+    let day_events = state.compute_members_day_events(
+        state.modal_cal_year,
+        state.modal_cal_month,
+        sel_day,
+        members,
+    );
 
-    let mut slots_col = column![].spacing(5);
-    for slot in selected_slots {
-        if slot.busy_members.is_empty() {
-            slots_col = slots_col.push(
-                container(
+    let mut events_col = column![].spacing(7);
+    if day_events.is_empty() {
+        events_col = events_col.push(
+            container(
+                column![
+                    Icon::Calendar.view(22.0, TEXT_ZINC_500),
+                    text("No hay eventos para este día.")
+                        .size(12)
+                        .color(TEXT_PRIMARY),
+                    text(if members.len() > 1 {
+                        "Todos tenéis las 24 horas libres."
+                    } else {
+                        "Tienes las 24 horas libres."
+                    })
+                    .size(11)
+                    .color(ACCENT_EMERALD_SYNC),
+                ]
+                .spacing(5)
+                .align_x(Alignment::Center),
+            )
+            .padding([24, 14])
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .clip(true)
+            .style(resonance_card_style),
+        );
+    } else {
+        for ev in day_events {
+            let mut title_row = row![text(ev.title).size(12).color(TEXT_PRIMARY)]
+                .spacing(6)
+                .align_y(Alignment::Center);
+            if ev.is_recurring {
+                title_row = title_row.push(
+                    container(text("Recurrente").size(9).color(INDIGO_400))
+                        .padding([2, 6])
+                        .clip(true)
+                        .style(active_resonance_badge_style),
+                );
+            }
+
+            let mut meta_row = row![].spacing(6).align_y(Alignment::Center);
+            if let Some(member) = ev.member_name {
+                meta_row = meta_row.push(
                     row![
-                        Icon::Check.view(12.0, ACCENT_EMERALD_SYNC),
-                        Space::with_width(6),
-                        text(slot.label).size(11).color(ACCENT_EMERALD_SYNC),
-                        Space::with_width(Length::Fill),
-                        text("LIBRES TODOS")
-                            .size(10)
-                            .color(ACCENT_EMERALD_SYNC),
+                        Icon::User.view(10.0, ACCENT_RESONANCE_CYAN),
+                        Space::with_width(4),
+                        text(member).size(10).color(ACCENT_RESONANCE_CYAN),
                     ]
                     .align_y(Alignment::Center),
-                )
-                .padding([5, 8])
-                .width(Length::Fill)
-                .clip(true)
-                .style(|t| {
-                    let st = emerald_pill_button_style(t, iced::widget::button::Status::Active);
-                    container::Style {
-                        background: st.background,
-                        text_color: Some(st.text_color),
-                        border: st.border,
-                        shadow: st.shadow,
-                    }
-                }),
+                );
+            }
+            meta_row = meta_row.push(
+                row![
+                    Icon::Clock.view(10.0, ACCENT_HARMONIC_AMBER),
+                    Space::with_width(4),
+                    text(ev.time_range).size(10).color(TEXT_MUTED),
+                ]
+                .align_y(Alignment::Center),
             );
-        } else {
-            let who: String = slot
-                .busy_members
-                .iter()
-                .map(|(name, why)| format!("{name}: {why}"))
-                .collect::<Vec<_>>()
-                .join(" • ");
-            slots_col = slots_col.push(
-                container(
-                    column![
-                        row![
-                            text(slot.label).size(11).color(TEXT_MUTED),
-                            Space::with_width(Length::Fill),
-                            text(format!("{} ocupado(s)", slot.busy_members.len()))
-                                .size(9)
-                                .color(ACCENT_HARMONIC_AMBER),
-                        ],
-                        text(who).size(10).color(TEXT_ZINC_500),
-                    ]
-                    .spacing(1),
-                )
-                .padding([5, 8])
-                .width(Length::Fill)
-                .clip(true)
-                .style(resonance_card_style),
+
+            events_col = events_col.push(
+                container(column![title_row.wrap(), meta_row.wrap()].spacing(4))
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .clip(true)
+                    .style(resonance_card_style),
             );
         }
     }
@@ -2708,8 +2917,11 @@ fn render_shared_availability_calendar<'a>(
         .clip(true)
         .style(resonance_card_style);
 
-    let right_slots = container(
+    let right_events = container(
         column![
+            text("EVENTOS DEL DÍA SELECCIONADO")
+                .size(10)
+                .color(sel_badge_color),
             row![
                 text(format!(
                     "{:02}/{:02}/{} ({sel_day_code})",
@@ -2718,19 +2930,15 @@ fn render_shared_availability_calendar<'a>(
                 .size(12)
                 .color(TEXT_PRIMARY),
                 Space::with_width(Length::Fill),
-                container(
-                    text(format!("{free_count}h libres"))
-                        .size(10)
-                        .color(ACCENT_EMERALD_SYNC)
-                )
-                .padding([2, 7])
-                .clip(true)
-                .style(active_resonance_badge_style),
+                container(text(sel_avail.full_label()).size(10).color(sel_badge_color))
+                    .padding([2, 7])
+                    .clip(true)
+                    .style(active_resonance_badge_style),
             ]
             .align_y(Alignment::Center),
             horizontal_rule(1).style(subtle_rule_style),
             scrollable(
-                container(slots_col)
+                container(events_col)
                     .padding(Padding {
                         top: 0.0,
                         right: 12.0,
@@ -2740,7 +2948,7 @@ fn render_shared_availability_calendar<'a>(
                     .width(Length::Fill),
             )
             .height(Length::Fixed(
-                state.responsive().modal_scroll_height(265.0)
+                state.responsive().modal_scroll_height(255.0)
             ))
             .direction(scrollable::Direction::Vertical(
                 scrollable::Scrollbar::new()
@@ -2750,7 +2958,7 @@ fn render_shared_availability_calendar<'a>(
             ))
             .style(dark_scrollable_style),
         ]
-        .spacing(8),
+        .spacing(7),
     )
     .padding(10)
     .width(Length::FillPortion(5))
@@ -2759,7 +2967,7 @@ fn render_shared_availability_calendar<'a>(
 
     column![
         month_nav,
-        row![left_grid, right_slots]
+        row![left_grid, right_events]
             .spacing(10)
             .align_y(Alignment::Start),
     ]

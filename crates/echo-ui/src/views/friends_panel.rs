@@ -10,15 +10,16 @@ use iced::{Alignment, Color, Element, Length};
 
 use crate::icons::Icon;
 use crate::message::EchoUiMessage;
-use crate::state::EchoUiState;
+use crate::state::{EchoUiState, FriendMorphSection, FriendMorphSource};
 use crate::theme::{
-    active_resonance_badge_style, avatar_circle_style, danger_pill_button_style,
+    active_resonance_badge_style, danger_pill_button_style,
     dark_scrollable_style, emerald_pill_button_style, floating_input_style, floating_island_style,
     ghost_text_button_style, icon_circle_button_style, primary_pill_button_style,
     resonance_card_style, status_dot_color, subtle_pill_button_style, subtle_rule_style,
     ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400, TEXT_MUTED,
     TEXT_PRIMARY,
 };
+use crate::views::render_user_avatar;
 
 /// Renders the Friends and Social Requests Floating Island with full responsive adaptation.
 #[must_use]
@@ -193,40 +194,67 @@ fn render_pending_requests(state: &EchoUiState, compact: bool) -> Element<'_, Ec
             .collect::<String>()
             .to_uppercase();
 
-        let user_btn = button(
-            row![
-                container(text(initials).size(12).color(Color::WHITE))
-                    .width(Length::Fixed(38.0))
-                    .height(Length::Fixed(38.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(avatar_circle_style(Some("#A855F7"))),
-                Space::with_width(12),
-                column![
+        let req_avatar = req
+            .url_foto_solicitante
+            .as_deref()
+            .or_else(|| {
+                state
+                    .todos_usuarios
+                    .iter()
+                    .find(|u| u.id == req.id_solicitante)
+                    .and_then(|u| u.url_foto_perfil.as_deref())
+            })
+            .or(Some("#A855F7"));
+
+        let row_cid =
+            FriendMorphSource::container_id_for(FriendMorphSection::PendingRequest, &req.id_solicitante);
+        let user_btn: Element<'_, EchoUiMessage> = if state
+            .is_friend_morph_hidden(FriendMorphSection::PendingRequest, &req.id_solicitante)
+        {
+            container(Space::new(
+                Length::Fixed(state.modal_origin.width.max(40.0)),
+                Length::Fixed(state.modal_origin.height.max(38.0)),
+            ))
+            .id(row_cid)
+            .into()
+        } else {
+            container(
+                button(
                     row![
-                        text(&req.nombre_solicitante).size(14).color(TEXT_PRIMARY),
-                        Space::with_width(8),
-                        text(format!("@{}", req.id_publico_solicitante))
+                        render_user_avatar(state, req_avatar, initials, 38.0, 12),
+                        Space::with_width(12),
+                        column![
+                            row![
+                                text(&req.nombre_solicitante).size(14).color(TEXT_PRIMARY),
+                                Space::with_width(8),
+                                text(format!("@{}", req.id_publico_solicitante))
+                                    .size(12)
+                                    .color(ACCENT_RESONANCE_CYAN),
+                            ]
+                            .align_y(Alignment::Center)
+                            .wrap(),
+                            text(
+                                req.descripcion_solicitante
+                                    .as_deref()
+                                    .unwrap_or("Quiere conectar contigo")
+                            )
                             .size(12)
-                            .color(ACCENT_RESONANCE_CYAN),
+                            .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
                     ]
-                    .align_y(Alignment::Center)
-                    .wrap(),
-                    text(
-                        req.descripcion_solicitante
-                            .as_deref()
-                            .unwrap_or("Quiere conectar contigo")
-                    )
-                    .size(12)
-                    .color(TEXT_MUTED),
-                ]
-                .spacing(2),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([2, 4])
-        .style(ghost_text_button_style)
-        .on_press(EchoUiMessage::InspectUserById(req.id_solicitante.clone()));
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 4])
+                .style(ghost_text_button_style)
+                .on_press(EchoUiMessage::InspectFriendListUser {
+                    user_id: req.id_solicitante.clone(),
+                    section: FriendMorphSection::PendingRequest,
+                }),
+            )
+            .id(row_cid)
+            .into()
+        };
 
         let actions = row![
             text(&req.fecha_envio).size(11).color(TEXT_MUTED),
@@ -301,31 +329,63 @@ fn render_sent_requests(state: &EchoUiState, compact: bool) -> Element<'_, EchoU
             .collect::<String>()
             .to_uppercase();
 
-        let info = row![
-            container(text(initials).size(12).color(Color::WHITE))
-                .width(Length::Fixed(36.0))
-                .height(Length::Fixed(36.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(avatar_circle_style(Some("#38BDF8"))),
-            Space::with_width(12),
-            column![
-                row![
-                    text(&req.nombre_solicitado).size(14).color(TEXT_PRIMARY),
-                    Space::with_width(8),
-                    text(format!("@{}", req.id_publico_solicitado))
-                        .size(12)
-                        .color(ACCENT_RESONANCE_CYAN),
-                ]
-                .align_y(Alignment::Center)
-                .wrap(),
-                text(format!("Solicitud enviada • {}", req.fecha_envio))
-                    .size(11)
-                    .color(TEXT_MUTED),
-            ]
-            .spacing(2),
-        ]
-        .align_y(Alignment::Center);
+        let target_avatar = req
+            .url_foto_solicitado
+            .as_deref()
+            .or_else(|| {
+                state
+                    .todos_usuarios
+                    .iter()
+                    .find(|u| u.id == req.id_solicitado)
+                    .and_then(|u| u.url_foto_perfil.as_deref())
+            })
+            .or(Some("#38BDF8"));
+
+        let row_cid =
+            FriendMorphSource::container_id_for(FriendMorphSection::SentRequest, &req.id_solicitado);
+        let info: Element<'_, EchoUiMessage> = if state
+            .is_friend_morph_hidden(FriendMorphSection::SentRequest, &req.id_solicitado)
+        {
+            container(Space::new(
+                Length::Fixed(state.modal_origin.width.max(40.0)),
+                Length::Fixed(state.modal_origin.height.max(38.0)),
+            ))
+            .id(row_cid)
+            .into()
+        } else {
+            container(
+                button(
+                    row![
+                        render_user_avatar(state, target_avatar, initials, 38.0, 12),
+                        Space::with_width(12),
+                        column![
+                            row![
+                                text(&req.nombre_solicitado).size(14).color(TEXT_PRIMARY),
+                                Space::with_width(8),
+                                text(format!("@{}", req.id_publico_solicitado))
+                                    .size(12)
+                                    .color(ACCENT_RESONANCE_CYAN),
+                            ]
+                            .align_y(Alignment::Center)
+                            .wrap(),
+                            text(format!("Solicitud enviada • {}", req.fecha_envio))
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([2, 4])
+                .style(ghost_text_button_style)
+                .on_press(EchoUiMessage::InspectFriendListUser {
+                    user_id: req.id_solicitado.clone(),
+                    section: FriendMorphSection::SentRequest,
+                }),
+            )
+            .id(row_cid)
+            .into()
+        };
 
         let cancel_btn = button(
             row![
@@ -371,42 +431,59 @@ fn render_friends_list(state: &EchoUiState, compact: bool) -> Element<'_, EchoUi
 
     for item in &state.amigos {
         let dot_color = status_dot_color(&item.amigo.estado_id);
-        let user_btn = button(
-            row![
-                container(text(item.amigo.initials()).size(12).color(Color::WHITE))
-                    .width(Length::Fixed(38.0))
-                    .height(Length::Fixed(38.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(avatar_circle_style(
-                        item.amigo.url_foto_perfil.as_deref()
-                    )),
-                Space::with_width(12),
-                column![
-                    row![
-                        text(&item.amigo.nombre).size(14).color(TEXT_PRIMARY),
-                        Space::with_width(8),
-                        text(format!("@{}", item.amigo.id_publico))
-                            .size(12)
-                            .color(ACCENT_RESONANCE_CYAN),
-                        Space::with_width(8),
-                        text(format!("• {}", item.amigo.estado_nombre))
-                            .size(11)
-                            .color(dot_color),
-                    ]
-                    .align_y(Alignment::Center)
-                    .wrap(),
-                    text(item.amigo.descripcion.as_deref().unwrap_or(""))
-                        .size(12)
-                        .color(TEXT_MUTED),
-                ]
-                .spacing(2),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([2, 4])
-        .style(ghost_text_button_style)
-        .on_press(EchoUiMessage::InspectUserById(item.amigo.id.clone()));
+        let row_cid = FriendMorphSource::container_id_for(FriendMorphSection::Friend, &item.amigo.id);
+        let user_btn: Element<'_, EchoUiMessage> =
+            if state.is_friend_morph_hidden(FriendMorphSection::Friend, &item.amigo.id) {
+                container(Space::new(
+                    Length::Fixed(state.modal_origin.width.max(40.0)),
+                    Length::Fixed(state.modal_origin.height.max(38.0)),
+                ))
+                .id(row_cid)
+                .into()
+            } else {
+                container(
+                    button(
+                        row![
+                            render_user_avatar(
+                                state,
+                                item.amigo.url_foto_perfil.as_deref(),
+                                item.amigo.initials(),
+                                38.0,
+                                12,
+                            ),
+                            Space::with_width(12),
+                            column![
+                                row![
+                                    text(&item.amigo.nombre).size(14).color(TEXT_PRIMARY),
+                                    Space::with_width(8),
+                                    text(format!("@{}", item.amigo.id_publico))
+                                        .size(12)
+                                        .color(ACCENT_RESONANCE_CYAN),
+                                    Space::with_width(8),
+                                    text(format!("• {}", item.amigo.estado_nombre))
+                                        .size(11)
+                                        .color(dot_color),
+                                ]
+                                .align_y(Alignment::Center)
+                                .wrap(),
+                                text(item.amigo.descripcion.as_deref().unwrap_or(""))
+                                    .size(12)
+                                    .color(TEXT_MUTED),
+                            ]
+                            .spacing(2),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([2, 4])
+                    .style(ghost_text_button_style)
+                    .on_press(EchoUiMessage::InspectFriendListUser {
+                        user_id: item.amigo.id.clone(),
+                        section: FriendMorphSection::Friend,
+                    }),
+                )
+                .id(row_cid)
+                .into()
+            };
 
         let actions = row![
             button(

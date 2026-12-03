@@ -440,18 +440,42 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 .iter()
                 .find(|p| p.user_id == *uid)
                 .map_or("Participante", |p| p.nombre.as_str());
-            let dims = state
-                .remote_screen_frames
+            let live_frame = state.remote_screen_frames.get(uid);
+            let fallback_preview = state
+                .remote_screen_tiles
                 .get(uid)
+                .and_then(|t| t.preview_frame.as_ref());
+            let dims = live_frame
                 .map_or_else(String::new, |f| format!(" ({}×{})", f.width, f.height));
+            let subtitle = if live_frame.is_some() {
+                "Rueda: zoom | Arrastrar: mover".to_owned()
+            } else {
+                "Sincronizando vídeo en directo...".to_owned()
+            };
             (
                 format!("Pantalla de {name}{dims}"),
-                "Rueda: zoom | Arrastrar: mover".to_owned(),
-                state.remote_screen_frames.get(uid),
+                subtitle,
+                live_frame.or(fallback_preview),
                 format!("Cámara de {name}"),
                 "Cámara en directo".to_owned(),
                 state.remote_webcam_frames.get(uid),
             )
+        }
+    };
+
+    let stream_still_active = match target {
+        CallFullscreenTarget::LocalWebcam => state.webcam_capture.is_some(),
+        CallFullscreenTarget::LocalScreen => state.screen_capture.is_some(),
+        CallFullscreenTarget::RemoteWebcam(uid) => state
+            .spatial_avatars
+            .iter()
+            .any(|p| p.user_id == *uid && p.has_camera),
+        CallFullscreenTarget::RemoteScreen(uid) => {
+            state.remote_screen_tiles.contains_key(uid)
+                || state
+                    .spatial_avatars
+                    .iter()
+                    .any(|p| p.user_id == *uid && p.is_sharing_screen)
         }
     };
 
@@ -668,6 +692,26 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         .push(
             button(
                 row![
+                    Icon::Sliders.view(
+                        12.0,
+                        if state.show_stream_stats_overlay {
+                            ACCENT_EMERALD_SYNC
+                        } else {
+                            TEXT_MUTED
+                        },
+                    ),
+                    Space::with_width(4),
+                    text("Stats").size(11),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
+            .style(subtle_pill_button_style(state.show_stream_stats_overlay))
+            .on_press(EchoUiMessage::ToggleStreamStatsOverlay),
+        )
+        .push(
+            button(
+                row![
                     if state.call_os_fullscreen {
                         Icon::Minimize.view(12.0, ACCENT_EMERALD_SYNC)
                     } else {
@@ -807,6 +851,29 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         .height(Length::Fill)
         .clip(true)
         .into()
+    } else if stream_still_active {
+        container(
+            column![
+                Icon::Video.view(36.0, ACCENT_RESONANCE_CYAN),
+                text("Conectando vídeo de la transmisión...")
+                    .size(14)
+                    .color(TEXT_PRIMARY),
+                text("Sincronizando fotograma clave con el emisor...")
+                    .size(12)
+                    .color(TEXT_MUTED),
+                button(text("Volver a la llamada").size(12))
+                    .padding([8, 16])
+                    .style(subtle_pill_button_style(true))
+                    .on_press(EchoUiMessage::CloseCallVideoFullscreen),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
     } else {
         container(
             column![
@@ -829,15 +896,20 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         .into()
     };
 
-    Some(
-        OpaqueStageBarrier::new(
-            stack![video_body, banner_overlay, top_chevron_overlay]
-                .width(Length::Fill)
-                .height(Length::Fill),
-            Color::BLACK,
-        )
-        .into(),
-    )
+    let focus_remote_uid = match target {
+        CallFullscreenTarget::RemoteScreen(uid) => Some(uid.as_str()),
+        _ => None,
+    };
+    let mut fs_stack = stack![video_body, banner_overlay, top_chevron_overlay]
+        .width(Length::Fill)
+        .height(Length::Fill);
+    if let Some(stats_hud) =
+        crate::views::spatial_room::render_stream_stats_overlay(state, focus_remote_uid)
+    {
+        fs_stack = fs_stack.push(stats_hud);
+    }
+
+    Some(OpaqueStageBarrier::new(fs_stack, Color::BLACK).into())
 }
 
 #[derive(Default)]

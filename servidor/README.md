@@ -26,8 +26,8 @@
 | :--- | :--- |
 | **Motor de datos** | **PostgreSQL 16** (`sqlx::PgPool` 100% Rust puro con TLS `rustls`, sin bloqueo global de BD, índice GIN de búsqueda de texto en español). |
 | **Cuentas y unicidad** | Argon2id fuera del hilo de red, sesiones SHA-256 de 256 bits, 2FA por correo SMTP, **1 cuenta por correo** y unicidad estricta insensible a mayúsculas en correo, `@handle` y nombre visible. |
-| **Adjuntos y limpieza física** | Deduplicación por **SHA-256** (1 único `.bin` físico en disco por archivo repetido), máx. 15 MB, 0 vídeos, borrado físico inmediato al eliminar mensajes/grupos/avatares antiguos + recolector de basura al arranque. |
-| **Llamadas y pantalla compartida** | **0 bytes/s de vídeo o audio en el servidor**: el backend solo coordina señalización JSON por WebSocket y guarda el registro `CALL_LOG`; voz sin compresión y pantalla compartida viajan 100% P2P UDP entre los participantes. |
+| **Adjuntos y limpieza física** | Deduplicación por **SHA-256** (1 único `.bin` físico en disco por archivo repetido), máx. 15 MB (avatares hasta 4 MB con validación mágica de imagen), 0 vídeos, borrado físico inmediato al eliminar mensajes/grupos/avatares antiguos + recolector de basura al arranque. |
+| **Llamadas y pantalla compartida** | **0 bytes/s de vídeo o audio en el servidor**: el backend solo coordina señalización JSON por WebSocket (con heartbeat anti-zombies, limpieza de llamadas huérfanas y resolución de llamadas simultáneas) y guarda el registro `CALL_LOG`; voz sin compresión y pantalla compartida viajan 100% P2P UDP entre los participantes. |
 
 ---
 
@@ -69,7 +69,7 @@ curl https://echo.tudominio.com/health
 Respuesta esperada:
 
 ```json
-{"db":"postgresql","service":"echo-server","status":"ok","version":"1.4.0"}
+{"db":"postgresql","service":"echo-server","status":"ok","version":"1.5.0"}
 ```
 
 ---

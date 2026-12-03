@@ -293,12 +293,15 @@ mod tests {
             fecha_sondeo: String::new(),
         };
         let presets = cfg.aspect_ratio_presets();
-        assert_eq!(presets[0].0, 1920);
-        assert_eq!(presets[0].1, 1080);
-        assert!(presets.iter().all(|(w, h, _)| *w <= 1920 && *h <= 1080 && *h >= 720));
+        assert_eq!(presets[0].0 % 16, 0);
+        assert_eq!(presets[0].1 % 16, 0);
+        assert!(presets.iter().all(|(w, h, _)| *w <= 1920 && *h <= 1080 && *h >= 720 && *w % 16 == 0 && *h % 16 == 0));
 
         let (cw, ch, clamped_hi) = cfg.compute_from_height(2160);
-        assert_eq!((cw, ch, clamped_hi), (1920, 1080, true));
+        assert!(clamped_hi);
+        assert_eq!(cw % 16, 0);
+        assert_eq!(ch % 16, 0);
+        assert!(cw <= 1920 && ch <= 1080);
         let (lw, lh, clamped_lo) = cfg.compute_from_height(480);
         assert_eq!((lw, lh, clamped_lo), (1280, 720, true));
 
@@ -308,6 +311,7 @@ mod tests {
             adapter_name: "Test Radeon".to_owned(),
             vendor: GpuVendor::Amd,
             supported_hw_encoders: vec![VideoCodecId::Av1, VideoCodecId::Hevc, VideoCodecId::H264],
+            supported_hw_decoders: vec![VideoCodecId::Av1, VideoCodecId::Hevc, VideoCodecId::H264],
             primary_width: 1920,
             primary_height: 1080,
         };
@@ -346,6 +350,56 @@ mod tests {
     }
 
     #[test]
+    fn calendar_traffic_light_classifies_free_partial_and_combined_full_days() {
+        use crate::state::{
+            classify_day_busy_intervals, day_busy_interval_for_block,
+            day_busy_interval_for_schedule, DayAvailabilityStatus,
+        };
+
+        // 1. Completely free day -> Green (Free, 1440 min)
+        let free = classify_day_busy_intervals(&[], false);
+        assert_eq!(free.status, DayAvailabilityStatus::Free);
+        assert_eq!(free.free_minutes, 1440);
+
+        // 2. Single user with recurring work schedule 09:00-17:00 -> Yellow (Partial, 960 min)
+        let work = day_busy_interval_for_schedule("09:00", "17:00").expect("valid schedule");
+        let partial = classify_day_busy_intervals(&[work], false);
+        assert_eq!(partial.status, DayAvailabilityStatus::Partial);
+        assert_eq!(partial.free_minutes, 960);
+
+        // 3. Single user with full-day busy event 00:00-23:59 -> Red (Full, 0 min)
+        let all_day = day_busy_interval_for_block(
+            "2026-12-10 00:00",
+            "2026-12-10 23:59",
+            "2026-12-10",
+        )
+        .expect("valid block");
+        let full = classify_day_busy_intervals(&[all_day], true);
+        assert_eq!(full.status, DayAvailabilityStatus::Full);
+        assert_eq!(full.free_minutes, 0);
+
+        // 4. Group: Member A works 09:00-17:00, Member B works 14:00-21:00 -> Yellow (Partial)
+        let shift_b = day_busy_interval_for_schedule("14:00", "21:00").expect("valid schedule");
+        let grp_partial = classify_day_busy_intervals(&[work, shift_b], false);
+        assert_eq!(grp_partial.status, DayAvailabilityStatus::Partial);
+        assert_eq!(grp_partial.free_minutes, 720);
+
+        // 5. Group: Member A busy 00:00-12:00 + Member B busy 12:00-23:59 -> Red (Full union!)
+        let morning = day_busy_interval_for_schedule("00:00", "12:00").expect("morning");
+        let afternoon = day_busy_interval_for_schedule("12:00", "23:59").expect("afternoon");
+        let grp_full = classify_day_busy_intervals(&[morning, afternoon], false);
+        assert_eq!(grp_full.status, DayAvailabilityStatus::Full);
+        assert_eq!(grp_full.free_minutes, 0);
+
+        // 6. Group: Member A busy 00:00-12:15 + Member B busy 12:45-23:59 -> Yellow (30m free gap!)
+        let m2 = day_busy_interval_for_schedule("00:00", "12:15").expect("m2");
+        let a2 = day_busy_interval_for_schedule("12:45", "23:59").expect("a2");
+        let grp_gap = classify_day_busy_intervals(&[m2, a2], false);
+        assert_eq!(grp_gap.status, DayAvailabilityStatus::Partial);
+        assert_eq!(grp_gap.free_minutes, 30);
+    }
+
+    #[test]
     fn emoji_catalog_app_icon_and_client_attachment_guards_are_valid() {
         use crate::emoji_catalog::EMOJI_CATEGORIES;
         use crate::state::{is_safe_inline_image_name, is_video_magic_bytes};
@@ -380,5 +434,50 @@ mod tests {
         assert!(is_video_magic_bytes(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F]));
         assert!(is_video_magic_bytes(b"RIFF\x24\x00\x00\x00AVI LIST"));
         assert!(!is_video_magic_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
+    }
+
+    #[test]
+    fn avatar_normalization_handles_misnamed_extensions_and_rejects_corrupt_files() {
+        use crate::state::{
+            build_circular_avatar_handle, extract_dominant_color_from_image,
+            prepare_avatar_png_bytes,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "echo_avatar_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // Save a real rectangular JPEG with a misleading `.png` extension (common with web/WhatsApp images)
+        let img = image::RgbImage::from_fn(640, 360, |x, y| {
+            image::Rgb([(x % 255) as u8, (y % 255) as u8, 180])
+        });
+        let misnamed_path = tmp_dir.join("misnamed_jpeg.png");
+        let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
+            .expect("encode test jpeg");
+        std::fs::write(&misnamed_path, jpeg_buf.into_inner()).expect("write misnamed jpeg");
+
+        // 1. Client pre-normalization must decode by magic bytes, center-crop, and output clean 256x256 PNG
+        let normalized = prepare_avatar_png_bytes(&misnamed_path)
+            .expect("misnamed JPEG should normalize cleanly to PNG");
+        let decoded = image::load_from_memory(&normalized).expect("normalized bytes must be valid PNG");
+        assert_eq!(decoded.width(), 256);
+        assert_eq!(decoded.height(), 256);
+        assert!(normalized.len() < 250 * 1024);
+
+        // 2. Circular GPU handle & dominant color extraction must also decode by magic bytes
+        assert!(build_circular_avatar_handle(&misnamed_path).is_some());
+        assert!(extract_dominant_color_from_image(&misnamed_path).is_some());
+
+        // 3. Corrupt/empty files must cleanly fail without panicking
+        let corrupt_path = tmp_dir.join("corrupt.png");
+        std::fs::write(&corrupt_path, b"not-an-image").expect("write corrupt");
+        assert!(prepare_avatar_png_bytes(&corrupt_path).is_err());
+        assert!(build_circular_avatar_handle(&corrupt_path).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

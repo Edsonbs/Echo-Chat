@@ -282,7 +282,7 @@ impl RemoteSpatialStream {
             curr_frame: [0.0; 8],
             underrun_fade: 0.0,
             muted,
-            volume: 0.92,
+            volume: 1.0,
         }
     }
 
@@ -822,6 +822,9 @@ struct SharedAudioState {
     in_call: AtomicBool,
     mic_muted: AtomicBool,
     deafened: AtomicBool,
+    /// Local user microphone transmit gain percentage (`0..=200`, default `100` = 100%).
+    /// Applied on top of Echo's clean studio baseline preamp before P2P transmission.
+    mic_gain_x100: AtomicU32,
     /// Active native OS microphone sample rate used for lossless uncompressed P2P voice transmission.
     target_sample_rate_hz: AtomicU32,
     /// Active native OS microphone bit depth (`8`, `16`, `24`, `32`) used for lossless P2P voice transmission.
@@ -875,6 +878,7 @@ impl AudioEngineHandle {
             in_call: AtomicBool::new(false),
             mic_muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            mic_gain_x100: AtomicU32::new(100),
             target_sample_rate_hz: AtomicU32::new(DEFAULT_VOICE_SAMPLE_RATE_HZ),
             target_bit_depth: AtomicU32::new(24),
             active_output_sr: AtomicU32::new(DEFAULT_VOICE_SAMPLE_RATE_HZ),
@@ -1110,6 +1114,24 @@ impl AudioEngineHandle {
             self.shared
                 .local_voice_level
                 .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Sets the local user's microphone transmit gain percentage (`0.0..=200.0`, default `100.0`).
+    /// Applied before P2P transmission through a continuous C¹ soft-knee limiter so remote peers
+    /// can ALSO boost you up to another 200% without harsh clipping.
+    pub fn set_mic_gain_pct(&self, pct: f32) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let clamped = pct.clamp(0.0, 200.0).round() as u32;
+        self.shared.mic_gain_x100.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Returns the active local microphone transmit gain percentage (`0.0..=200.0`).
+    #[must_use]
+    pub fn mic_gain_pct(&self) -> f32 {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            self.shared.mic_gain_x100.load(Ordering::Relaxed) as f32
         }
     }
 
@@ -1696,14 +1718,48 @@ impl LoopbackPacketizer {
     }
 }
 
-/// Opens a native WASAPI loopback capture stream on the active output device (`AUDCLNT_STREAMFLAGS_LOOPBACK`
-/// via `cpal`'s built-in loopback support — 100% safe Rust!) capturing desktop & game spatial audio
-/// in 2.0 Stereo/Binaural (Dolby Atmos/DTS:X/Windows Sonic) or discrete 5.1/7.1 surround.
+enum ActiveLoopbackStream {
+    /// Windows 10/11 WASAPI Process Loopback strictly excluding Echo Chat + Discord!
+    ProcessFiltered(#[allow(dead_code)] echo_hwcodec::FilteredDesktopAudioCapture),
+    /// Standard endpoint loopback fallback (non-Windows or legacy Windows < 2004).
+    EndpointFallback(#[allow(dead_code)] cpal::Stream),
+}
+
+/// Opens a desktop/game loopback capture stream for screen-share spatial audio (~640 kbps).
+///
+/// On Windows 10 (2004+) / Windows 11, uses native **WASAPI Process Loopback**
+/// (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`) to strictly exclude **Echo Chat itself** (zero voice
+/// echo!) AND dynamically cancel **Discord** (`Discord.exe` / `PTB` / `Canary` / `Development`),
+/// falling back cleanly to `cpal` endpoint loopback only on unsupported OS versions.
 fn open_loopback_stream(
     host: &cpal::Host,
     shared: &Arc<SharedAudioState>,
     desired_out_name: Option<&str>,
-) -> Option<cpal::Stream> {
+) -> Option<ActiveLoopbackStream> {
+    let shared_proc = Arc::clone(shared);
+    let mut proc_pkt: Option<LoopbackPacketizer> = None;
+    match echo_hwcodec::FilteredDesktopAudioCapture::start(Box::new(
+        move |samples, channels, rate| {
+            let pkt = proc_pkt.get_or_insert_with(|| LoopbackPacketizer::new(rate, channels));
+            pkt.ingest(samples, channels, &shared_proc);
+        },
+    )) {
+        Ok(filtered) => {
+            info!(
+                rate = filtered.sample_rate(),
+                channels = filtered.channels(),
+                "Started WASAPI Process Loopback for screen-share audio (Echo Chat + Discord excluded)"
+            );
+            return Some(ActiveLoopbackStream::ProcessFiltered(filtered));
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "WASAPI Process Loopback unavailable; falling back to standard endpoint loopback"
+            );
+        }
+    }
+
     let dev = resolve_output_device(host, desired_out_name)?;
     let cfg = dev.default_output_config().ok()?;
     let cap_rate = cfg.sample_rate().0.max(8_000);
@@ -1755,9 +1811,9 @@ fn open_loopback_stream(
                     device = %dev_label,
                     rate = cap_rate,
                     channels = raw_ch,
-                    "Started native WASAPI loopback capture for 640 kbps spatial screen-share audio"
+                    "Started fallback cpal WASAPI loopback capture for 640 kbps spatial screen-share audio"
                 );
-                Some(s)
+                Some(ActiveLoopbackStream::EndpointFallback(s))
             } else {
                 None
             }
@@ -1779,7 +1835,7 @@ fn run_cpal_audio_thread(shared: Arc<SharedAudioState>) {
     let mut last_mic_seq = shared.mic_change_seq.load(Ordering::Relaxed);
     let mut in_handle = open_input_stream(&host, &shared, None);
 
-    let mut loopback_handle: Option<cpal::Stream> = None;
+    let mut loopback_handle: Option<ActiveLoopbackStream> = None;
 
     let mut poll_ticks = 0_u32;
     loop {
@@ -1840,6 +1896,25 @@ fn run_cpal_audio_thread(shared: Arc<SharedAudioState>) {
     }
 }
 
+/// Clean studio voice baseline preamp (`+3.2 dB`) applied before the user's `0%..=200%`
+/// local microphone volume slider so normal speech matches broadcast/Discord loudness levels.
+const MIC_BASELINE_GAIN: f32 = 1.45;
+
+/// Continuous C¹ soft-knee peak limiter (`|x| <= knee` untouched; above `knee`, smoothly compresses
+/// with unity slope at the knee up to `±0.995` — zero foldback discontinuity and zero harsh clipping).
+#[inline]
+fn soft_limit(x: f32, knee: f32) -> f32 {
+    let a = x.abs();
+    if a <= knee {
+        x
+    } else {
+        let headroom = (1.0 - knee).max(0.05);
+        let excess = (a - knee) / headroom;
+        let limited = knee + headroom * excess.tanh();
+        x.signum() * limited.min(0.995)
+    }
+}
+
 /// First-order high-pass (DC/rumble 65 Hz) + anti-aliasing low-pass + fractional linear resampler
 /// for warm, transparent studio voice capture with zero aliasing or metallic artifacts.
 struct MicDspChain {
@@ -1887,7 +1962,7 @@ impl MicDspChain {
         }
     }
 
-    fn process_mono_sample(&mut self, raw: f32, out_buf: &mut Vec<f32>) {
+    fn process_mono_sample(&mut self, raw: f32, total_gain: f32, out_buf: &mut Vec<f32>) {
         // 1. 65 Hz HPF (eliminates DC bias & sub-bass rumble)
         let hp = self.hp_alpha * (self.hp_prev_out + raw - self.hp_prev_in);
         self.hp_prev_in = raw;
@@ -1901,12 +1976,8 @@ impl MicDspChain {
             hp
         };
 
-        // 3. Transparent soft limiter (prevents harsh digital clipping on loud peaks)
-        let clean = if filtered.abs() > 0.85 {
-            filtered.tanh()
-        } else {
-            filtered
-        };
+        // 3. Apply studio baseline preamp × user local mic volume (0%..=200%) + C¹ soft-knee limiter
+        let clean = soft_limit(filtered * total_gain, 0.82);
 
         if self.in_rate == self.out_rate {
             out_buf.push(clean.clamp(-1.0, 1.0));
@@ -2044,6 +2115,9 @@ fn ingest_input_f32(
     temp_out.clear();
     #[allow(clippy::cast_precision_loss)]
     let inv_ch = 1.0 / channels as f32;
+    #[allow(clippy::cast_precision_loss)]
+    let user_mic_scale = (shared.mic_gain_x100.load(Ordering::Relaxed).min(200) as f32) / 100.0;
+    let total_mic_gain = MIC_BASELINE_GAIN * user_mic_scale;
 
     for frame in data.chunks(channels) {
         // For stereo interfaces with a mono mic on Ch 1 (common on USB audio interfaces like Focusrite/Behringer!),
@@ -2061,7 +2135,7 @@ fn ingest_input_f32(
         } else {
             frame.iter().copied().sum::<f32>() * inv_ch
         };
-        dsp.process_mono_sample(mono, temp_out);
+        dsp.process_mono_sample(mono, total_mic_gain, temp_out);
     }
 
     if in_call {
@@ -2234,8 +2308,8 @@ fn fill_output_f32(
             if let Some(clip) = ring_clip {
                 if !clip.left.is_empty() {
                     let (l, r) = clip.sample_at(clock.ring_pos, true);
-                    bus[0] += l * 0.85;
-                    bus[1] += r * 0.85;
+                    bus[0] += l;
+                    bus[1] += r;
                     let step = f64::from(clip.sample_rate) / out_rate_f64;
                     #[allow(clippy::cast_precision_loss)]
                     let len_f = clip.left.len() as f64;
@@ -2297,8 +2371,8 @@ fn fill_output_f32(
                 let len_f = clip.left.len() as f64;
                 if clock.notif_pos < len_f && !clip.left.is_empty() {
                     let (l, r) = clip.sample_at(clock.notif_pos, false);
-                    bus[0] += l * 0.85;
-                    bus[1] += r * 0.85;
+                    bus[0] += l;
+                    bus[1] += r;
                     clock.notif_pos += f64::from(clip.sample_rate) / out_rate_f64;
                 } else {
                     clock.notif_active = false;
@@ -2308,21 +2382,15 @@ fn fill_output_f32(
             }
         }
 
-        // Soft transparent master limiter per channel (zero harsh digital clipping)
+        // Continuous C¹ soft-knee master limiter per channel (allows stacked 200% × 200%
+        // voice boosts cleanly up to ±0.995 with zero foldback jump or harsh digital clipping)
         if channels == 1 {
-            let mut mono = (bus[0] + bus[1]) * 0.5;
-            if mono.abs() > 0.92 {
-                mono = mono.tanh();
-            }
-            frame[0] = mono.clamp(-0.99, 0.99);
+            let mono = soft_limit((bus[0] + bus[1]) * 0.5, 0.88);
+            frame[0] = mono.clamp(-0.995, 0.995);
         } else {
             for (c, dst) in frame.iter_mut().enumerate() {
                 if c < 8 {
-                    let mut v = bus[c];
-                    if v.abs() > 0.92 {
-                        v = v.tanh();
-                    }
-                    *dst = v.clamp(-0.99, 0.99);
+                    *dst = soft_limit(bus[c], 0.88).clamp(-0.995, 0.995);
                 } else {
                     *dst = 0.0;
                 }
@@ -2681,6 +2749,7 @@ mod tests {
             in_call: AtomicBool::new(false),
             mic_muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            mic_gain_x100: AtomicU32::new(100),
             target_sample_rate_hz: AtomicU32::new(48_000),
             target_bit_depth: AtomicU32::new(24),
             active_output_sr: AtomicU32::new(48_000),
@@ -2725,5 +2794,48 @@ mod tests {
         }
         assert!(notif_peak > 0.05, "notification chime peak too low: {notif_peak}");
         assert!(!clock.notif_active, "notification chime must finish after ~1.1s");
+    }
+
+    #[test]
+    fn mic_gain_boost_and_continuous_soft_limiter_prevent_clipping() {
+        // 1. Verify C¹ soft-knee limiter is strictly monotonic with ZERO foldback jump at the knee
+        let mut prev = -1.0_f32;
+        for step in -400..=400 {
+            let x = step as f32 * 0.01; // -4.0..=+4.0 (covers stacked 200% × 200% boosts!)
+            let y = soft_limit(x, 0.82);
+            assert!(y >= prev - 1e-6, "soft_limit foldback at x={x}: {y} < {prev}");
+            assert!(y.abs() <= 0.996, "soft_limit exceeded ceiling at x={x}: {y}");
+            prev = y;
+        }
+        assert!((soft_limit(0.82, 0.82) - 0.82).abs() < 1e-6);
+
+        // 2. Verify MicDspChain boosts quiet 0.10 voice cleanly at 100% & 200% and silences at 0%
+        let run_tone = |amp: f32, pct: f32| -> f32 {
+            let mut dsp = MicDspChain::new(48_000, 48_000);
+            let mut out = Vec::with_capacity(4_800);
+            let gain = MIC_BASELINE_GAIN * (pct / 100.0);
+            for i in 0..4_800 {
+                let s = amp * (2.0 * PI * 440.0 * (i as f32 / 48_000.0)).sin();
+                dsp.process_mono_sample(s, gain, &mut out);
+            }
+            // Measure peak after HPF settling
+            out[2_400..]
+                .iter()
+                .fold(0.0_f32, |m, &v| m.max(v.abs()))
+        };
+
+        assert!(run_tone(0.10, 0.0) < 1e-6, "0% mic gain must be silent");
+        let p100 = run_tone(0.10, 100.0);
+        let p200 = run_tone(0.10, 200.0);
+        assert!(p100 > 0.13 && p100 < 0.16, "100% baseline preamp expected ~0.145, got {p100}");
+        assert!(
+            (p200 / p100 - 2.0).abs() < 0.05,
+            "200% mic boost should double clean voice amplitude (p100={p100}, p200={p200})"
+        );
+        let loud_peak = run_tone(0.75, 200.0);
+        assert!(
+            loud_peak > 0.90 && loud_peak <= 0.996,
+            "Loud peaks at 200% boost must soft-limit smoothly without hard clipping (got {loud_peak})"
+        );
     }
 }

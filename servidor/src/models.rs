@@ -76,9 +76,13 @@ pub struct SolicitudDto {
     pub nombre_solicitante: String,
     pub id_publico_solicitante: String,
     pub descripcion_solicitante: Option<String>,
+    #[serde(default)]
+    pub url_foto_solicitante: Option<String>,
     pub id_solicitado: String,
     pub nombre_solicitado: String,
     pub id_publico_solicitado: String,
+    #[serde(default)]
+    pub url_foto_solicitado: Option<String>,
     pub fecha_envio: String,
 }
 

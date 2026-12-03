@@ -131,12 +131,18 @@ pub struct SolicitudDto {
     pub id_publico_solicitante: String,
     /// Requester bio.
     pub descripcion_solicitante: Option<String>,
+    /// Requester profile photo URL or color token.
+    #[serde(default)]
+    pub url_foto_solicitante: Option<String>,
     /// Target user ID.
     pub id_solicitado: String,
     /// Target display name.
     pub nombre_solicitado: String,
     /// Target `@handle`.
     pub id_publico_solicitado: String,
+    /// Target profile photo URL or color token.
+    #[serde(default)]
+    pub url_foto_solicitado: Option<String>,
     /// Timestamp sent.
     pub fecha_envio: String,
 }

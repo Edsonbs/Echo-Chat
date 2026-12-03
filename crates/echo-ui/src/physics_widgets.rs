@@ -259,6 +259,114 @@ pub fn physics_transform<'a, Message: 'a>(
     PhysicsTransform::new(content, offset, scale).into()
 }
 
+/// Zero-paint layout proxy that reserves the exact laid-out footprint of `content` and
+/// forwards `operate()` (so `container::visible_bounds` measures the exact destination pixel rect)
+/// while skipping `draw()` so an unclipped overlay can glide seamlessly into its exact slot.
+#[allow(missing_debug_implementations)]
+pub struct HiddenLayoutProxy<'a, Message, Theme = iced::Theme, Renderer = iced::Renderer> {
+    content: Element<'a, Message, Theme, Renderer>,
+}
+
+impl<'a, Message, Theme, Renderer> HiddenLayoutProxy<'a, Message, Theme, Renderer> {
+    /// Wraps `content` invisibly while preserving its layout size and widget operations.
+    #[must_use]
+    pub fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
+        Self {
+            content: content.into(),
+        }
+    }
+}
+
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for HiddenLayoutProxy<'_, Message, Theme, Renderer>
+where
+    Renderer: CoreRenderer,
+{
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::stateless()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::None
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let child = self
+            .content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(child.size(), vec![child])
+    }
+
+    fn operate(
+        &self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content
+                .as_widget()
+                .operate(&mut tree.children[0], child_layout, renderer, operation);
+        }
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        _renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        // Intentionally silent: the flying overlay renders this element unclipped until landing.
+    }
+}
+
+impl<'a, Message, Theme, Renderer> From<HiddenLayoutProxy<'a, Message, Theme, Renderer>>
+    for Element<'a, Message, Theme, Renderer>
+where
+    Message: 'a,
+    Theme: 'a,
+    Renderer: CoreRenderer + 'a,
+{
+    fn from(w: HiddenLayoutProxy<'a, Message, Theme, Renderer>) -> Self {
+        Self::new(w)
+    }
+}
+
+/// Wraps `content` in a [`HiddenLayoutProxy`] (reserves layout & bounds, skips painting).
+#[must_use]
+pub fn hidden_layout_proxy<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    HiddenLayoutProxy::new(content).into()
+}
+
 /// Animated top-floating dock combining the primary navigation pill and the optional active-call
 /// pill with coordinated gravitational drop + elastic sideways mini-bounce!
 #[allow(missing_debug_implementations)]
