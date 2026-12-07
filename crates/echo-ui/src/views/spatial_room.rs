@@ -365,6 +365,30 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         left_group = left_group.push(countdown_pill);
     }
 
+    // Live 6-second anti-spam countdown pill when user modifies live stream settings (FPS/bitrate/res/codec)
+    if let Some(rem_secs) = state.pending_screen_reconfig_remaining_secs() {
+        let label = if rem_secs > 0 {
+            format!("Aplicando cambios en {rem_secs} s...")
+        } else {
+            "Aplicando cambios...".to_owned()
+        };
+        let reconfig_pill = container(
+            row![
+                Icon::Sliders.view(12.0, ACCENT_HARMONIC_AMBER),
+                Space::with_width(5),
+                text(label)
+                    .size(11)
+                    .color(ACCENT_HARMONIC_AMBER)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 10])
+        .clip(true)
+        .style(call_quick_action_button_style_badge());
+        left_group = left_group.push(reconfig_pill);
+    }
+
     // Centered sleek 2D | 3D animated pill switch (inset cleanly + zero outward hover scale so
     // hover highlights never collide with or clip against the outer pill border).
     let seg_w = 78.0_f32;
@@ -814,6 +838,7 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
             t.watch_spring.value().clamp(0.0, 1.0)
         });
         let audio_muted = tile_state.is_some_and(|t| t.audio_muted);
+        let audio_volume_pct = tile_state.map_or(100.0, |t| t.audio_volume_pct);
         let display_frame = if is_watching {
             state
                 .remote_screen_frames
@@ -830,12 +855,14 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
             anim.current_rect(),
             build_remote_screen_share_mosaic_tile(
                 &uid,
+                peer_name,
                 display_frame,
                 blur_levels,
                 &label,
                 is_watching,
                 watch_t,
                 audio_muted,
+                audio_volume_pct,
             ),
         ));
     }
@@ -1087,12 +1114,14 @@ fn build_screen_share_mosaic_tile<'a>(
 #[allow(clippy::too_many_arguments)]
 fn build_remote_screen_share_mosaic_tile<'a>(
     user_id: &str,
+    peer_name: &str,
     frame: Option<&'a LiveVideoFrame>,
     blur_levels: Option<&'a [iced::widget::image::Handle; 4]>,
     label: &str,
     is_watching: bool,
     watch_t: f32,
     audio_muted: bool,
+    audio_volume_pct: f32,
 ) -> Element<'a, EchoUiMessage> {
     let t = watch_t.clamp(0.0, 1.0);
     let blur_amount = (1.0 - t).clamp(0.0, 1.0);
@@ -1209,6 +1238,10 @@ fn build_remote_screen_share_mosaic_tile<'a>(
         .width(Length::Fill)
         .height(Length::Fill);
 
+        let ctx_target = ContextMenuTarget::RemoteStream {
+            user_id: uid.clone(),
+            display_name: peer_name.to_owned(),
+        };
         return mouse_area(
             stack![screen_canvas, center_prompt, bottom_chrome]
                 .width(Length::Fill)
@@ -1216,21 +1249,35 @@ fn build_remote_screen_share_mosaic_tile<'a>(
         )
         .interaction(mouse::Interaction::Pointer)
         .on_press(EchoUiMessage::WatchRemoteScreen(uid))
+        .on_right_press(EchoUiMessage::OpenContextMenu(ctx_target))
         .into();
     }
 
-    // Actively watching: crisp unblurred Contain stream + quick audio mute + "Dejar de ver" + fullscreen
-    let audio_btn = button(
-        container(if audio_muted {
-            Icon::VolumeOff.view(12.0, ACCENT_CRIMSON)
-        } else {
-            Icon::Volume.view(12.0, ACCENT_EMERALD_SYNC)
-        })
-        .padding([5, 7]),
-    )
-    .padding(0)
-    .style(subtle_pill_button_style(!audio_muted))
-    .on_press(EchoUiMessage::ToggleRemoteScreenAudioMute(uid.clone()));
+    // Actively watching: crisp unblurred Contain stream + quick audio mute/volume + "Dejar de ver" + fullscreen
+    let audio_btn_content: Element<'_, EchoUiMessage> = if audio_muted {
+        container(Icon::VolumeOff.view(12.0, ACCENT_CRIMSON))
+            .padding([5, 7])
+            .into()
+    } else if (audio_volume_pct - 100.0).abs() >= 1.0 {
+        row![
+            Icon::Volume.view(12.0, ACCENT_EMERALD_SYNC),
+            Space::with_width(4),
+            text(format!("{audio_volume_pct:.0}%"))
+                .size(10)
+                .color(TEXT_PRIMARY),
+        ]
+        .align_y(Alignment::Center)
+        .padding([5, 8])
+        .into()
+    } else {
+        container(Icon::Volume.view(12.0, ACCENT_EMERALD_SYNC))
+            .padding([5, 7])
+            .into()
+    };
+    let audio_btn = button(audio_btn_content)
+        .padding(0)
+        .style(subtle_pill_button_style(!audio_muted))
+        .on_press(EchoUiMessage::ToggleRemoteScreenAudioMute(uid.clone()));
 
     let stop_watch_btn = button(
         row![
@@ -1258,11 +1305,16 @@ fn build_remote_screen_share_mosaic_tile<'a>(
         CallFullscreenTarget::RemoteScreen(uid.clone()),
     ));
 
+    let ctx_target_live = ContextMenuTarget::RemoteStream {
+        user_id: uid.clone(),
+        display_name: peer_name.to_owned(),
+    };
     let clickable_video = mouse_area(screen_canvas)
         .interaction(mouse::Interaction::Pointer)
         .on_press(EchoUiMessage::OpenCallVideoFullscreen(
             CallFullscreenTarget::RemoteScreen(uid),
-        ));
+        ))
+        .on_right_press(EchoUiMessage::OpenContextMenu(ctx_target_live));
 
     let overlay_chrome = column![
         row![
@@ -2101,7 +2153,11 @@ pub fn render_active_call_dropdown_overlay(
                     (12, "Nítido"),
                     (18, "Alta fidelidad"),
                     (25, "Ultra nitidez"),
-                    (32, "Máxima calidad · 32 Mbps"),
+                    (32, "Muy alta calidad · 32 Mbps"),
+                    (50, "Cine · 50 Mbps (fibra)"),
+                    (60, "Ultra · 60 Mbps (fibra)"),
+                    (80, "Estudio · 80 Mbps (fibra)"),
+                    (100, "Máximo · 100 Mbps (sin pérdida)"),
                 ] {
                     col = col.push(dropdown_option_row(
                         &format!("{br} Mbps"),

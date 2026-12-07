@@ -948,6 +948,17 @@ pub fn render_context_menu_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
             Icon::Users,
             ACCENT_EMERALD_SYNC,
         ),
+        ContextMenuTarget::RemoteStream {
+            user_id,
+            display_name,
+        } => (
+            render_remote_stream_context_menu(state, user_id, display_name),
+            metrics.modal_width(320.0),
+            crate::physics_widgets::MorphPopoverAlign::BesideOrigin,
+            format!("Directo de {display_name}"),
+            Icon::ScreenShare,
+            ACCENT_RESONANCE_CYAN,
+        ),
     };
 
     let origin_rect = if let Some(orig) = state.context_menu_origin {
@@ -1387,6 +1398,124 @@ fn render_user_context_menu<'a>(
         .padding(14)
         .width(Length::Fill)
         .into()
+}
+
+fn render_remote_stream_context_menu<'a>(
+    state: &'a EchoUiState,
+    user_id: &str,
+    display_name: &str,
+) -> Element<'a, EchoUiMessage> {
+    let tile_st = state.remote_screen_tiles.get(user_id);
+    let is_watching = tile_st.is_some_and(|t| t.is_watching);
+    let audio_muted = tile_st.is_some_and(|t| t.audio_muted);
+    let volume_pct = tile_st.map_or(100.0, |t| t.audio_volume_pct);
+    let uid_vol = user_id.to_owned();
+    let uid_mute = user_id.to_owned();
+    let uid_watch = user_id.to_owned();
+
+    let mut col = column![
+        row![
+            Icon::ScreenShare.view(14.0, ACCENT_RESONANCE_CYAN),
+            Space::with_width(6),
+            text(format!("Directo de {display_name}"))
+                .size(14)
+                .color(TEXT_PRIMARY),
+            Space::with_width(Length::Fill),
+            button(Icon::Close.view(13.0, TEXT_MUTED))
+                .padding([2, 6])
+                .style(ghost_text_button_style)
+                .on_press(EchoUiMessage::CloseContextMenu),
+        ]
+        .align_y(Alignment::Center),
+        horizontal_rule(1).style(subtle_rule_style),
+        container(
+            column![
+                row![
+                    if audio_muted {
+                        Icon::VolumeOff.view(13.0, ACCENT_CRIMSON)
+                    } else {
+                        Icon::Volume.view(13.0, ACCENT_EMERALD_SYNC)
+                    },
+                    Space::with_width(6),
+                    text("Volumen de la retransmisión")
+                        .size(12)
+                        .color(TEXT_PRIMARY),
+                    Space::with_width(Length::Fill),
+                    text(if audio_muted {
+                        "Silenciado".to_owned()
+                    } else {
+                        format!("{volume_pct:.0}%")
+                    })
+                    .size(12)
+                    .color(if audio_muted {
+                        ACCENT_CRIMSON
+                    } else {
+                        ACCENT_RESONANCE_CYAN
+                    }),
+                ]
+                .align_y(Alignment::Center),
+                slider(0.0..=200.0, volume_pct, move |v| {
+                    EchoUiMessage::SetRemoteScreenAudioVolume {
+                        user_id: uid_vol.clone(),
+                        volume_pct: v,
+                    }
+                })
+                .step(1.0_f32),
+                row![
+                    text("0%").size(9).color(TEXT_ZINC_500),
+                    Space::with_width(Length::Fill),
+                    text("100%").size(9).color(TEXT_ZINC_500),
+                    Space::with_width(Length::Fill),
+                    text("200%").size(9).color(ACCENT_EMERALD_SYNC),
+                ],
+                text("Ajusta de forma independiente el volumen del audio de esta retransmisión (hasta 200%).")
+                    .size(10)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(5),
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .clip(true)
+        .style(resonance_card_style),
+        context_menu_item(
+            if audio_muted {
+                Icon::Volume
+            } else {
+                Icon::VolumeOff
+            },
+            if audio_muted {
+                ACCENT_EMERALD_SYNC
+            } else {
+                ACCENT_HARMONIC_AMBER
+            },
+            if audio_muted {
+                "Activar audio de la retransmisión"
+            } else {
+                "Silenciar audio de la retransmisión"
+            },
+            EchoUiMessage::ToggleRemoteScreenAudioMute(uid_mute),
+        ),
+    ]
+    .spacing(6);
+
+    if is_watching {
+        col = col.push(context_menu_item(
+            Icon::EyeOff,
+            ACCENT_CRIMSON,
+            "Dejar de ver retransmisión",
+            EchoUiMessage::UnwatchRemoteScreen(uid_watch),
+        ));
+    } else {
+        col = col.push(context_menu_item(
+            Icon::Eye,
+            ACCENT_RESONANCE_CYAN,
+            "Ver retransmisión",
+            EchoUiMessage::WatchRemoteScreen(uid_watch),
+        ));
+    }
+
+    col.into()
 }
 
 #[allow(clippy::too_many_lines)]

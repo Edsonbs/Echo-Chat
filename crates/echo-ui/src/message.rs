@@ -67,6 +67,13 @@ pub enum ContextMenuTarget {
         /// Target participant `@handle`.
         handle: String,
     },
+    /// Right-click on a remote screen-share tile or fullscreen stream (0%–200% stream volume, mute, stop watching).
+    RemoteStream {
+        /// Broadcaster `USUARIOS.id`.
+        user_id: String,
+        /// Friendly broadcaster name shown in the menu header.
+        display_name: String,
+    },
 }
 
 /// Which single resolution axis is editable in the custom aspect-ratio-locked calculator.
@@ -657,6 +664,13 @@ pub enum EchoUiMessage {
     TogglePipHidden,
     /// Swaps the fullscreen stream and the floating PiP stream (e.g. Screen fullscreen <-> Camera fullscreen).
     SwapFullscreenAndPip,
+    /// Adjusts the independent audio volume (`0.0..=200.0%`) of a watched remote screen-share stream.
+    SetRemoteScreenAudioVolume {
+        /// Broadcaster user ID (`USUARIOS.id`).
+        user_id: String,
+        /// Target volume percentage (`0.0..=200.0`).
+        volume_pct: f32,
+    },
     /// Opens a live call webcam or screen-share stream in full-window view.
     OpenCallVideoFullscreen(CallFullscreenTarget),
     /// Callback with exact mosaic stage bounds so fullscreen stream zoom-in launches from the clicked tile.

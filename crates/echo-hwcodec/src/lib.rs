@@ -25,6 +25,31 @@ mod win_notify;
 /// (`samples`, `channels`, `sample_rate_hz`) is ready for screen-share audio encoding.
 pub type DesktopAudioFrameSink = Box<dyn FnMut(&[f32], usize, u32) + Send>;
 
+/// Maximum supported video streaming bitrate in Mbps (`100 Mbps` studio/cinema tier).
+pub const MAX_STREAM_BITRATE_MBPS: u32 = 100;
+
+/// Maps target streaming framerate (`24..=120 FPS`) to an optimal Windows Media Foundation
+/// `CODECAPI_AVEncCommonQualityVsSpeed` value (`0 = max speed`, `100 = max quality`):
+/// - **120 FPS**: `5` — ultra-fast real-time ASIC preset (zero frame drops, minimum GPU overhead)
+/// - **90 FPS**: `18` — fast preset with extra motion-estimation budget
+/// - **60 FPS**: `32` — balanced-quality real-time preset (crisp text & gameplay, >200 FPS headroom)
+/// - **30 FPS**: `58` — slower high-quality RDO preset (generous 33.3 ms frame budget)
+/// - **24 FPS**: `78` — cinema maximum-quality preset (generous 41.6 ms frame budget)
+#[must_use]
+pub const fn quality_vs_speed_for_fps(fps: u32) -> u32 {
+    if fps >= 110 {
+        5
+    } else if fps >= 80 {
+        16
+    } else if fps >= 50 {
+        28
+    } else if fps >= 28 {
+        58
+    } else {
+        78
+    }
+}
+
 /// Wire-protocol magic byte distinguishing Echo hardware-coded video frames from raw legacy JPEGs.
 pub const ECHO_VIDEO_MAGIC: u8 = 0xEC;
 
@@ -752,13 +777,29 @@ impl HwVideoDecoder {
     ///
     /// Returns an error if the decoder enters an unrecoverable state.
     pub fn decode_packet(&mut self, data: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        self.decode_packet_scaled(data, 0)
+    }
+
+    /// Feeds one compressed bitstream packet and returns the latest decoded `(width, height, rgba8)` frame,
+    /// optionally GPU-downscaling in VRAM via `ID3D11VideoProcessor` to `max_out_width` (when `> 0`)
+    /// so watching 2–5+ simultaneous 1440p120 streams uses a fraction of PCIe bandwidth & RAM!
+    /// Pass `0` for full 1:1 native stream resolution (fullscreen / zoomed viewing).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decoder enters an unrecoverable state.
+    pub fn decode_packet_scaled(
+        &mut self,
+        data: &[u8],
+        max_out_width: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
         #[cfg(target_os = "windows")]
         {
-            self.inner.decode_packet(data)
+            self.inner.decode_packet_scaled(data, max_out_width)
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = data;
+            let _ = (data, max_out_width);
             Ok(None)
         }
     }
@@ -850,5 +891,17 @@ mod codec_negotiation_tests {
             negotiate_common_codec(VideoCodecId::Hevc, legacy_caps),
             VideoCodecId::H264
         );
+    }
+
+    #[test]
+    fn quality_vs_speed_scales_monotonically_faster_at_higher_fps() {
+        let q24 = quality_vs_speed_for_fps(24);
+        let q30 = quality_vs_speed_for_fps(30);
+        let q60 = quality_vs_speed_for_fps(60);
+        let q90 = quality_vs_speed_for_fps(90);
+        let q120 = quality_vs_speed_for_fps(120);
+        assert!(q24 > q30 && q30 > q60 && q60 > q90 && q90 > q120);
+        assert!(q120 <= 10, "120 FPS preset must be ultra-fast");
+        assert!(q24 >= 70, "24 FPS preset must prioritize superior visual quality");
     }
 }

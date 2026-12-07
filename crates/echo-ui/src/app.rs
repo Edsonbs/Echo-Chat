@@ -1107,6 +1107,7 @@ impl EchoApp {
                 self.close_call_dropdown_immediate();
                 self.close_context_menu_immediate();
                 self.state.sync_screen_share_preview_mode();
+                self.state.sync_remote_decoder_resolutions();
                 return container::visible_bounds(self.state.call_mosaic_stage_id.clone())
                     .map(move |r| EchoUiMessage::CallFullscreenStageBoundsReady(fs_seq, r));
             }
@@ -1612,6 +1613,7 @@ impl EchoApp {
                         DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
                     self.state.call_pip.reset();
                     self.state.sync_screen_share_preview_mode();
+                    self.state.sync_remote_decoder_resolutions();
                 }
                 self.state.call_fs_top_chevron_spring.step(dt);
                 self.state.call_dock_spring.step(dt);
@@ -1967,6 +1969,8 @@ impl EchoApp {
                     p2p.set_watching_remote_screen(&uid, true);
                     p2p.send_screen_pli(&uid, 0);
                 }
+                self.close_context_menu_animated();
+                self.state.sync_remote_decoder_resolutions();
             }
             EchoUiMessage::UnwatchRemoteScreen(uid) => {
                 if let Some(entry) = self.state.remote_screen_tiles.get_mut(&uid) {
@@ -1981,14 +1985,17 @@ impl EchoApp {
                 if let Some(ref p2p) = self.state.p2p {
                     p2p.set_watching_remote_screen(&uid, false);
                 }
+                self.close_context_menu_animated();
                 if matches!(
                     &self.state.call_fullscreen_video,
                     Some(crate::state::CallFullscreenTarget::RemoteScreen(cur)) if cur == &uid
                 ) {
                     self.state.call_fullscreen_video = None;
                     self.state.call_pip.reset();
+                    self.state.sync_remote_decoder_resolutions();
                     return self.exit_call_os_fullscreen_task();
                 }
+                self.state.sync_remote_decoder_resolutions();
             }
             EchoUiMessage::ToggleRemoteScreenAudioMute(uid) => {
                 let entry = self
@@ -2001,6 +2008,27 @@ impl EchoApp {
                 self.state
                     .audio_engine
                     .set_remote_screen_audio_muted(&uid, muted);
+            }
+            EchoUiMessage::SetRemoteScreenAudioVolume {
+                user_id,
+                volume_pct,
+            } => {
+                let clamped = volume_pct.clamp(0.0, 200.0);
+                let entry = self
+                    .state
+                    .remote_screen_tiles
+                    .entry(user_id.clone())
+                    .or_default();
+                entry.audio_volume_pct = clamped;
+                if clamped > 0.5 && entry.audio_muted {
+                    entry.audio_muted = false;
+                    self.state
+                        .audio_engine
+                        .set_remote_screen_audio_muted(&user_id, false);
+                }
+                self.state
+                    .audio_engine
+                    .set_remote_screen_audio_volume(&user_id, clamped);
             }
             EchoUiMessage::RemoteScreenPreviewBlurReady {
                 user_id,
@@ -2125,6 +2153,7 @@ impl EchoApp {
         // and real-time midnight calendar rollover (`23:59 -> 00:00`).
         if self.state.auth_challenge.is_some()
             || matches!(self.state.call_phase, CallSessionPhase::Active { .. })
+            || self.state.pending_screen_reconfig_at.is_some()
             || !self.state.active_timeouts.is_empty()
             || (self.state.is_authenticated
                 && (self.state.active_pane == ActiveWorkspacePane::SocialCalendar
@@ -2146,13 +2175,10 @@ impl EchoApp {
                     || !self.state.remote_webcam_frames.is_empty());
 
             if live_video_active {
-                // Smooth 125 Hz UI video refresh ONLY while Echo is focused & displaying live video
-                // (covers 24/30/60/90/120 FPS screen shares & webcams with near-zero GPU spin under
-                // `AutoNoVsync`, while UI spring animations still run at full native monitor Hz!).
-                subs.push(
-                    iced::time::every(Duration::from_millis(8))
-                        .map(|_| EchoUiMessage::PollRealtimeTick),
-                );
+                // Native monitor-synchronized video refresh (`window::frames()`) ONLY while Echo
+                // is focused & displaying live video: eliminates Windows 15.6 ms timer quantization
+                // so 120 FPS screen shares present at full native 120/144/240 Hz smoothly!
+                subs.push(window::frames().map(|_| EchoUiMessage::PollRealtimeTick));
             } else {
                 let poll_dur = if matches!(self.state.call_phase, CallSessionPhase::Idle) {
                     if self.state.window_is_focused {
@@ -3102,6 +3128,15 @@ impl EchoApp {
                 self.state.composer_input.push_str(&committed);
             }
             download_tasks.push(self.focus_composer_at_end_task());
+        }
+
+        // 0b. Commit any debounced live screen-share setting changes once the 6 s anti-spam
+        //     cooldown expires after the user's last dropdown selection.
+        if let Some(due_at) = self.state.pending_screen_reconfig_at {
+            if Instant::now() >= due_at {
+                self.state.pending_screen_reconfig_at = None;
+                self.commit_screen_share_reconfig_now();
+            }
         }
 
         // 1. Self-heal WebSocket handle if authenticated & drain incoming WebSocket events
@@ -4069,6 +4104,11 @@ impl EchoApp {
                             .p2p_offer_last_replied_at
                             .insert(from_user_id.clone(), Instant::now());
                         self.send_p2p_offer_to(&call_id, &conversacion_id, &from_user_id);
+                        if self.state.screen_capture.is_some()
+                            || self.state.webcam_capture.is_some()
+                        {
+                            self.broadcast_local_call_state();
+                        }
                     }
                 }
             }
@@ -6196,6 +6236,7 @@ impl EchoApp {
                     if let Some(prev) = self.state.screen_capture.take() {
                         prev.stop();
                     }
+                    self.state.pending_screen_reconfig_at = None;
                     self.state.audio_engine.set_screen_audio_capture(false, None);
                     if let Some(ref p2p) = self.state.p2p {
                         p2p.set_screen_pli_sink(None);
@@ -6324,7 +6365,7 @@ impl EchoApp {
                 self.restart_screen_share_if_active();
             }
             EchoUiMessage::SelectCaptureBitrateMbps(br) => {
-                self.state.device_config.bitrate_mbps = br.clamp(6, 32);
+                self.state.device_config.bitrate_mbps = br.clamp(6, 100);
                 self.close_call_dropdown_animated();
                 let _ = self
                     .state
@@ -6712,9 +6753,15 @@ impl EchoApp {
     }
 
     fn restart_screen_share_if_active(&mut self) {
-        // Discord-style live in-place reconfiguration on the single persistent GPU capture thread:
-        // NEVER kills/respawns overlapping DXGI/NVENC threads (which previously caused NVIDIA NVENC
-        // crashes and interleaved dual-encoder color artifacts on live FPS/bitrate changes!).
+        // Anti-spam 6-second trailing debounce: if a user rapidly changes FPS, bitrate, codec, or
+        // resolution while live, reset the 6 s countdown on every click so only ONE clean,
+        // GPU-fenced hardware encoder rebuild executes after they finish picking settings!
+        if self.state.screen_capture.is_some() {
+            self.state.pending_screen_reconfig_at = Some(Instant::now() + Duration::from_secs(6));
+        }
+    }
+
+    fn commit_screen_share_reconfig_now(&mut self) {
         if let Some(ref handle) = self.state.screen_capture {
             let cfg = &self.state.device_config;
             handle.update_config(

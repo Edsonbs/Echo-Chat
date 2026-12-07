@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -67,10 +68,10 @@ const RELAY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(8);
 const RELAY_FALLBACK_GRACE_CONE: Duration = Duration::from_millis(1_800);
 /// Short grace period when local NAT was detected as Symmetric NAT (fast seamless failover!).
 const RELAY_FALLBACK_GRACE_SYMMETRIC: Duration = Duration::from_millis(600);
-/// Target OS UDP receive socket buffer (8 MB — prevents kernel drops on 1440p/Ultrawide IDR keyframes).
-const UDP_RECV_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-/// Target OS UDP send socket buffer (4 MB — absorbs high-bitrate IDR bursts cleanly).
-const UDP_SEND_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Target OS UDP receive socket buffer (16 MB — absorbs 2–5 simultaneous 120 FPS / 100 Mbps streams).
+const UDP_RECV_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+/// Target OS UDP send socket buffer (8 MB — absorbs 50–100 Mbps IDR bursts cleanly).
+const UDP_SEND_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// PLI cooldown so the broadcaster's hardware encoder is never flooded by repeated IDR requests.
 const PLI_COOLDOWN: Duration = Duration::from_millis(500);
 /// Maximum missing chunk indices packed into a single NACK datagram.
@@ -293,7 +294,7 @@ impl SlidingFrameReassembler {
             nack_request: None,
             lost_chunks_delta: 0,
         };
-        if total == 0 || total > 3_500 || chunk_idx >= total {
+        if total == 0 || total > 4_000 || chunk_idx >= total {
             return empty;
         }
 
@@ -308,14 +309,14 @@ impl SlidingFrameReassembler {
         let mut dropped_incomplete = false;
         let mut lost_chunks_delta = 0_u64;
 
-        // Evict stale incomplete frames (> 110 ms old or > 5 frames behind incoming frame_id;
-        // gives NACK ~2-3 RTTs to recover lost chunks cleanly before falling back to PLI!)
-        let stale_cutoff = frame_id.saturating_sub(5);
+        // Evict stale incomplete frames (> 140 ms old or > 8 frames behind incoming frame_id;
+        // gives NACK ~2-3 RTTs at 120 FPS to recover lost chunks cleanly before falling back to PLI!)
+        let stale_cutoff = frame_id.saturating_sub(8);
         let stale_ids: Vec<u32> = self
             .frames
             .iter()
             .filter(|(&fid, f)| {
-                fid < stale_cutoff || now.duration_since(f.first_seen) > Duration::from_millis(110)
+                fid < stale_cutoff || now.duration_since(f.first_seen) > Duration::from_millis(140)
             })
             .map(|(&fid, _)| fid)
             .collect();
@@ -327,8 +328,8 @@ impl SlidingFrameReassembler {
             }
         }
 
-        // Keep map bounded to at most 6 in-flight frames
-        while self.frames.len() >= 6 && !self.frames.contains_key(&frame_id) {
+        // Keep map bounded to at most 10 in-flight frames (essential for 120 FPS multi-stream NACK!)
+        while self.frames.len() >= 10 && !self.frames.contains_key(&frame_id) {
             if let Some(oldest_key) = self.frames.keys().next().copied() {
                 if let Some(evicted) = self.frames.remove(&oldest_key) {
                     lost_chunks_delta +=
@@ -597,8 +598,11 @@ pub struct P2pMediaSession {
     peers_tx: Arc<RwLock<HashMap<String, PeerTxState>>>,
     /// RX peer decryption & reassembly state (owned primarily by `echo-p2p-rx`).
     peers_rx: Arc<Mutex<HashMap<String, PeerRxState>>>,
-    /// Ring cache of the last 6 sent screen-share frames for instant NACK chunk retransmission.
+    /// Ring cache of the last 10 sent screen-share frames for instant NACK chunk retransmission.
     tx_screen_cache: Arc<Mutex<BTreeMap<u32, CachedTxFrame>>>,
+    /// Dedicated bounded async video TX queue (`echo-p2p-vtx`) so leaky-bucket UDP chunk pacing
+    /// NEVER blocks the 120 FPS hardware capture/encode thread.
+    video_tx_queue: Mutex<Option<SyncSender<(bool, Vec<u8>)>>>,
     /// Remote peer user IDs currently watching OUR local screen share -> their hardware decoder capability mask.
     screen_watchers: Arc<Mutex<HashMap<String, u8>>>,
     /// Remote broadcaster user IDs whose screen share WE are currently watching (re-synced via keepalive).
@@ -655,6 +659,8 @@ impl P2pMediaSession {
             "Initialized E2EE P2P UDP media transport (multi-STUN + NACK/PLI + E2EE relay fallback)"
         );
 
+        let (vtx_tx, vtx_rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(6);
+
         let session = Arc::new(Self {
             socket: Arc::new(socket),
             local_secret,
@@ -665,6 +671,7 @@ impl P2pMediaSession {
             peers_tx: Arc::new(RwLock::new(HashMap::new())),
             peers_rx: Arc::new(Mutex::new(HashMap::new())),
             tx_screen_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            video_tx_queue: Mutex::new(Some(vtx_tx)),
             screen_watchers: Arc::new(Mutex::new(HashMap::new())),
             watching_broadcasters: Arc::new(Mutex::new(HashSet::new())),
             local_decoder_caps: AtomicU8::new(0x01),
@@ -686,6 +693,19 @@ impl P2pMediaSession {
             .name("echo-p2p-rx".to_owned())
             .spawn(move || recv_session.receive_loop())
             .map_err(|e| format!("No se pudo iniciar hilo receptor P2P: {e}"))?;
+
+        let tx_session = Arc::clone(&session);
+        std::thread::Builder::new()
+            .name("echo-p2p-vtx".to_owned())
+            .spawn(move || {
+                while let Ok((is_screen, frame_bytes)) = vtx_rx.recv() {
+                    if !tx_session.running.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tx_session.send_video_frame_paced(is_screen, &frame_bytes);
+                }
+            })
+            .map_err(|e| format!("No se pudo iniciar hilo transmisor de vídeo P2P: {e}"))?;
 
         Ok(session)
     }
@@ -1487,10 +1507,30 @@ impl P2pMediaSession {
         self.peers_tx.read().is_ok_and(|g| !g.is_empty())
     }
 
-    /// Splits a hardware-coded (AV1/HEVC/H.264) or webcam JPEG video frame into encrypted MTU-safe
-    /// UDP chunks with **Leaky-Bucket pacing** and caches screen chunks for instant NACK retransmission.
+    /// Enqueues a hardware-coded (AV1/HEVC/H.264) or webcam JPEG video frame onto the dedicated
+    /// `echo-p2p-vtx` leaky-bucket transmission thread in `< 0.02 ms` so UDP packet pacing NEVER
+    /// stalls the 120 FPS hardware capture/encode thread.
     pub fn send_video_jpeg(&self, is_screen: bool, frame_bytes: &[u8]) {
-        if frame_bytes.is_empty() || frame_bytes.len() > 3_500_000 || !self.has_peers() {
+        if frame_bytes.is_empty() || frame_bytes.len() > 4_500_000 || !self.has_peers() {
+            return;
+        }
+        if is_screen && !self.has_screen_watchers() {
+            return;
+        }
+        let sender_opt = self.video_tx_queue.lock().ok().and_then(|g| g.clone());
+        if let Some(tx) = sender_opt {
+            if is_screen && is_wire_video_keyframe(frame_bytes) {
+                let _ = tx.send((is_screen, frame_bytes.to_vec()));
+            } else {
+                let _ = tx.try_send((is_screen, frame_bytes.to_vec()));
+            }
+        }
+    }
+
+    /// Splits a video frame into encrypted MTU-safe UDP chunks with **Leaky-Bucket pacing** on
+    /// `echo-p2p-vtx` and caches screen chunks in the 10-frame TX ring for instant NACK recovery.
+    fn send_video_frame_paced(&self, is_screen: bool, frame_bytes: &[u8]) {
+        if frame_bytes.is_empty() || frame_bytes.len() > 4_500_000 || !self.has_peers() {
             return;
         }
         let target_filter: Option<HashSet<String>> = if is_screen {
@@ -1516,7 +1556,7 @@ impl P2pMediaSession {
         };
 
         if is_screen {
-            // Store chunks in the 6-frame TX cache so incoming NACKs retransmit in < 1 ms!
+            // Store chunks in the 10-frame TX cache so incoming NACKs retransmit in < 1 ms at 120 FPS!
             if let Ok(mut cache) = self.tx_screen_cache.lock() {
                 cache.insert(
                     frame_id,
@@ -1525,7 +1565,7 @@ impl P2pMediaSession {
                         chunks: chunks.iter().map(|c| (*c).to_vec()).collect(),
                     },
                 );
-                while cache.len() > 6 {
+                while cache.len() > 10 {
                     if let Some(oldest) = cache.keys().next().copied() {
                         cache.remove(&oldest);
                     } else {
@@ -1553,10 +1593,10 @@ impl P2pMediaSession {
             return;
         }
 
-        // True Leaky-Bucket schedule: smoothly meters large frames (especially IDR keyframes)
-        // across up to 4.5 ms (~28 µs/chunk) so router/NIC queues never suffer micro-burst tail drops.
+        // True Leaky-Bucket schedule on `echo-p2p-vtx`: meters large frames across up to 2.5 ms
+        // (~18 µs/chunk) so 50-100 Mbps @ 120 FPS fits comfortably inside 8.33 ms without micro-burst drops.
         let spread_us: u64 = if total_chunks > 12 {
-            ((total_chunks as u64) * 28).min(4_500)
+            ((total_chunks as u64) * 18).min(2_500)
         } else {
             0
         };
@@ -1627,9 +1667,12 @@ impl P2pMediaSession {
         std::mem::take(&mut *guard)
     }
 
-    /// Stops the background receiver thread and closes P2P media transport.
+    /// Stops the background receiver and video transmitter threads and closes P2P media transport.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+        if let Ok(mut q) = self.video_tx_queue.lock() {
+            *q = None;
+        }
     }
 
     fn broadcast_encrypted(&self, kind: u8, body: &[u8]) {

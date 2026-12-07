@@ -578,10 +578,9 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
     }
 
     if let CallFullscreenTarget::RemoteScreen(uid) = target {
-        let stream_muted = state
-            .remote_screen_tiles
-            .get(uid)
-            .is_some_and(|t| t.audio_muted);
+        let tile_st = state.remote_screen_tiles.get(uid);
+        let stream_muted = tile_st.is_some_and(|t| t.audio_muted);
+        let stream_vol = tile_st.map_or(100.0, |t| t.audio_volume_pct);
         controls_row = controls_row
             .push(
                 button(
@@ -593,9 +592,9 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                         },
                         Space::with_width(4),
                         text(if stream_muted {
-                            "Stream silenciado"
+                            "Stream silenciado".to_owned()
                         } else {
-                            "Audio stream"
+                            format!("Audio {stream_vol:.0}%")
                         })
                         .size(11),
                     ]
@@ -840,6 +839,18 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         );
     }
 
+    let remote_stream_ctx = match target {
+        CallFullscreenTarget::RemoteScreen(uid) => {
+            let peer_name = state
+                .spatial_avatars
+                .iter()
+                .find(|p| p.user_id == *uid)
+                .map_or_else(|| "Participante".to_owned(), |p| p.nombre.clone());
+            Some((uid.clone(), peer_name))
+        }
+        _ => None,
+    };
+
     let has_video_frame = main_frame.is_some();
     let video_body: Element<'_, EchoUiMessage> = if let Some(frame) = main_frame {
         container(
@@ -852,6 +863,7 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 pan_y: state.call_fullscreen_pan_y,
                 open_t,
                 origin_rect: state.call_fs_origin_rect,
+                remote_stream_ctx,
             })
             .width(Length::Fill)
             .height(Length::Fill),
@@ -962,6 +974,7 @@ struct CallVideoFullscreenCanvas<'a> {
     pan_y: f32,
     open_t: f32,
     origin_rect: Option<Rectangle>,
+    remote_stream_ctx: Option<(String, String)>,
 }
 
 impl CallVideoFullscreenCanvas<'_> {
@@ -1106,9 +1119,23 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
                     return (canvas::event::Status::Captured, None);
                 }
             }
-            canvas::Event::Mouse(mouse::Event::ButtonPressed(
-                mouse::Button::Right | mouse::Button::Middle,
-            )) => {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                if cursor.position_in(bounds).is_some() {
+                    if let Some((ref uid, ref display_name)) = self.remote_stream_ctx {
+                        return (
+                            canvas::event::Status::Captured,
+                            Some(EchoUiMessage::OpenContextMenu(
+                                ContextMenuTarget::RemoteStream {
+                                    user_id: uid.clone(),
+                                    display_name: display_name.clone(),
+                                },
+                            )),
+                        );
+                    }
+                    return (canvas::event::Status::Captured, None);
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)) => {
                 if cursor.position_in(bounds).is_some() {
                     return (canvas::event::Status::Captured, None);
                 }

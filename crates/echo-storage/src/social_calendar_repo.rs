@@ -585,7 +585,7 @@ impl EchoSqliteDatabase {
                 valid_w,
                 valid_h,
                 cfg.fps,
-                cfg.bitrate_mbps.clamp(2, 25),
+                cfg.bitrate_mbps.clamp(2, 100),
                 cfg.audio_sample_rate_hz,
                 cfg.audio_bit_depth,
                 cfg.modo_audio_llamada,

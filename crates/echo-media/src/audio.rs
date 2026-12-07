@@ -270,7 +270,7 @@ struct RemoteSpatialStream {
 }
 
 impl RemoteSpatialStream {
-    fn new(channels: usize, muted: bool) -> Self {
+    fn new(channels: usize, muted: bool, volume: f32) -> Self {
         Self {
             decoder: crate::spatial_codec::SpatialStreamDecoderState::default(),
             sample_rate_hz: crate::spatial_codec::STREAM_AUDIO_SAMPLE_RATE_HZ,
@@ -282,7 +282,7 @@ impl RemoteSpatialStream {
             curr_frame: [0.0; 8],
             underrun_fade: 0.0,
             muted,
-            volume: 1.0,
+            volume: volume.clamp(0.0, 2.0),
         }
     }
 
@@ -356,7 +356,15 @@ impl RemoteSpatialStream {
         let gain = self.volume * self.underrun_fade;
         let mix_ch = dst_channels.min(ch).min(8);
         for c in 0..mix_ch {
-            let v = (self.prev_frame[c] + (self.curr_frame[c] - self.prev_frame[c]) * t) * gain;
+            let raw = (self.prev_frame[c] + (self.curr_frame[c] - self.prev_frame[c]) * t) * gain;
+            // Apply transparent C¹ soft-knee limiting when boosted above 100% (up to 200%)
+            let v = if gain > 1.0 && raw.abs() > 0.85 {
+                let sign = raw.signum();
+                let excess = (raw.abs() - 0.85) / 0.14;
+                sign * (0.85 + 0.14 * excess.tanh())
+            } else {
+                raw
+            };
             dst[c] += v;
         }
     }
@@ -844,6 +852,8 @@ struct SharedAudioState {
     remote_screen_streams: Mutex<HashMap<String, RemoteSpatialStream>>,
     /// Per-broadcaster screen-share audio mute flags (persisted even before first packet arrives).
     remote_screen_muted: Mutex<HashMap<String, bool>>,
+    /// Per-broadcaster screen-share audio linear volume (`0.0..=2.0`, default `1.0` = 100%).
+    remote_screen_volumes: Mutex<HashMap<String, f32>>,
     /// `true` while sharing our screen so WASAPI loopback captures desktop/game spatial audio.
     screen_audio_capture_enabled: AtomicBool,
     /// Callback receiving universal ~640 kbps spatial audio packets from WASAPI loopback.
@@ -892,6 +902,7 @@ impl AudioEngineHandle {
             remote_streams: Mutex::new(HashMap::new()),
             remote_screen_streams: Mutex::new(HashMap::new()),
             remote_screen_muted: Mutex::new(HashMap::new()),
+            remote_screen_volumes: Mutex::new(HashMap::new()),
             screen_audio_capture_enabled: AtomicBool::new(false),
             screen_audio_tx_sink: Mutex::new(None),
             peer_mix: Mutex::new(HashMap::new()),
@@ -974,14 +985,35 @@ impl AudioEngineHandle {
             .remote_screen_muted
             .lock()
             .is_ok_and(|g| g.get(user_id).copied().unwrap_or(false));
+        let volume = self
+            .shared
+            .remote_screen_volumes
+            .lock()
+            .ok()
+            .and_then(|g| g.get(user_id).copied())
+            .unwrap_or(1.0);
         let out_ch = (self.shared.active_output_channels.load(Ordering::Relaxed) as usize).max(2);
         if let Ok(mut guard) = self.shared.remote_screen_streams.lock() {
             let stream = guard
                 .entry(user_id.to_owned())
-                .or_insert_with(|| RemoteSpatialStream::new(out_ch, muted));
+                .or_insert_with(|| RemoteSpatialStream::new(out_ch, muted, volume));
             stream.muted = muted;
+            stream.volume = volume;
             if !muted {
                 stream.push_packet(packet, out_ch);
+            }
+        }
+    }
+
+    /// Adjusts the desktop/game audio volume of a specific remote screen share (`0.0..=200.0%`).
+    pub fn set_remote_screen_audio_volume(&self, user_id: &str, volume_pct: f32) {
+        let linear = (volume_pct / 100.0).clamp(0.0, 2.0);
+        if let Ok(mut v) = self.shared.remote_screen_volumes.lock() {
+            v.insert(user_id.to_owned(), linear);
+        }
+        if let Ok(mut guard) = self.shared.remote_screen_streams.lock() {
+            if let Some(stream) = guard.get_mut(user_id) {
+                stream.volume = linear;
             }
         }
     }
@@ -1016,6 +1048,9 @@ impl AudioEngineHandle {
         }
         if let Ok(mut m) = self.shared.remote_screen_muted.lock() {
             m.clear();
+        }
+        if let Ok(mut v) = self.shared.remote_screen_volumes.lock() {
+            v.clear();
         }
     }
 
@@ -3064,6 +3099,7 @@ mod tests {
             remote_streams: Mutex::new(HashMap::new()),
             remote_screen_streams: Mutex::new(HashMap::new()),
             remote_screen_muted: Mutex::new(HashMap::new()),
+            remote_screen_volumes: Mutex::new(HashMap::new()),
             screen_audio_capture_enabled: AtomicBool::new(false),
             screen_audio_tx_sink: Mutex::new(None),
             peer_mix: Mutex::new(HashMap::new()),

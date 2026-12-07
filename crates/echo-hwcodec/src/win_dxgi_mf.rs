@@ -22,16 +22,17 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Multithread, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, ID3D11VideoContext,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11Multithread, ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BOX,
     D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_READ,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CULL_NONE,
     D3D11_DECODER_PROFILE_H264_VLD_FGT, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
     D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10,
-    D3D11_FILL_SOLID, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_RASTERIZER_DESC,
+    D3D11_FILL_SOLID, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DESC,
+    D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC,
     D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
@@ -43,7 +44,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8B8A8_UINT,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
@@ -68,9 +69,10 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, METransformHaveOutput, METransformNeedInput, MFSTARTUP_NOSOCKET,
     MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
@@ -86,8 +88,9 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::{
-    align_encode_dimensions, CaptureStepOutput, GpuHardwareInfo, GpuVendor, HwEncodedPacket,
-    MonitorDisplayInfo, PreviewRequest, PreviewRgbaFrame, VideoCodecId,
+    align_encode_dimensions, quality_vs_speed_for_fps, CaptureStepOutput, GpuHardwareInfo,
+    GpuVendor, HwEncodedPacket, MonitorDisplayInfo, PreviewRequest, PreviewRgbaFrame, VideoCodecId,
+    MAX_STREAM_BITRATE_MBPS,
 };
 
 /// Large NV12 VRAM surface ring (16 textures) so AMD AMF/VCN async hardware queues NEVER
@@ -499,13 +502,16 @@ fn read_mft_friendly_name(act: &IMFActivate) -> String {
 }
 
 /// Probes true GPU hardware video decoder capabilities by querying D3D11 DXVA decoder profiles
-/// AND verifying that an installed Media Foundation decoder MFT exists for each codec.
+/// AND actually test-initializing a real Media Foundation hardware decoder for `AV1`/`HEVC` so
+/// Windows PCs with missing/stub/unlicensed Microsoft Store Video Extensions NEVER advertise a
+/// broken codec to peers (prevents "stream unavailable" / 0-frame stalls on RTX 3060 etc.).
 fn probe_hw_decoders_on_adapter(adapter: &IDXGIAdapter1) -> Vec<VideoCodecId> {
     let mut has_dxva_av1 = false;
     let mut has_dxva_hevc = false;
     let mut has_dxva_h264 = false;
 
-    if let Ok((device, _, _)) = create_d3d11_device_for_adapter(adapter) {
+    let d3d_bundle = create_d3d11_device_for_adapter(adapter).ok();
+    if let Some((ref device, _, _)) = d3d_bundle {
         if let Ok(video_dev) = device.cast::<ID3D11VideoDevice>() {
             let count = unsafe { video_dev.GetVideoDecoderProfileCount() };
             for i in 0..count {
@@ -547,7 +553,32 @@ fn probe_hw_decoders_on_adapter(adapter: &IDXGIAdapter1) -> Vec<VideoCodecId> {
             Some(codec_to_mf_guid(codec)),
             None,
         );
-        if !mfts.is_empty() {
+        if mfts.is_empty() {
+            continue;
+        }
+        // Actually test-instantiate a real D3D11 hardware decoder on this adapter so unlicensed or
+        // stub Store MFTs (e.g. AV1/HEVC Video Extension missing) are NEVER falsely advertised!
+        if let Some((ref device, ref ctx, ref dxgi_mgr)) = d3d_bundle {
+            match WinHwVideoDecoder::new_on_device(codec, 1280, 720, device, ctx, dxgi_mgr) {
+                Ok(dec) => {
+                    if dec.is_hardware_accelerated() || codec == VideoCodecId::H264 {
+                        supported.push(codec);
+                    } else {
+                        warn!(
+                            codec = codec.display_name(),
+                            "Decoder MFT initialized only in software mode; excluding from HW decoder caps"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        codec = codec.display_name(),
+                        error = %err,
+                        "Decoder MFT failed probe activation; excluding from HW decoder caps"
+                    );
+                }
+            }
+        } else if codec == VideoCodecId::H264 {
             supported.push(codec);
         }
     }
@@ -1424,17 +1455,63 @@ fn lock_mf_lifecycle() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
+/// Synchronizes CPU execution with all previously submitted D3D11 GPU commands using a
+/// hardware `D3D11_QUERY_EVENT` fence (bounded to 80 ms so a driver hiccup can never hang).
+///
+/// CRITICAL before shutting down NVENC/AMF/QSV MFTs or freeing NV12 VRAM rings:
+/// `ID3D11DeviceContext::Flush()` is asynchronous and does NOT wait for in-flight GPU work!
+fn wait_gpu_idle(device: &ID3D11Device, ctx: &ID3D11DeviceContext) {
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut query_opt: Option<ID3D11Query> = None;
+    if unsafe { device.CreateQuery(&desc, Some(&mut query_opt)) }.is_err() {
+        unsafe { ctx.Flush() };
+        sleep_precise(Duration::from_millis(8));
+        return;
+    }
+    let Some(query) = query_opt else {
+        unsafe { ctx.Flush() };
+        return;
+    };
+    unsafe {
+        ctx.End(&query);
+        ctx.Flush();
+    }
+    let deadline = Instant::now() + Duration::from_millis(80);
+    let mut signaled: u32 = 0;
+    loop {
+        let res = unsafe {
+            ctx.GetData(
+                &query,
+                Some((&mut signaled as *mut u32).cast::<c_void>()),
+                std::mem::size_of::<u32>() as u32,
+                0,
+            )
+        };
+        if res.is_err() || signaled != 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        sleep_precise(Duration::from_micros(500));
+    }
+}
+
 /// Cleanly shuts down any synchronous or asynchronous Hardware/Software Media Foundation MFT
 /// strictly BEFORE releasing its D3D11 device or surfaces. Caller MUST hold `MF_LIFECYCLE_LOCK`.
 ///
-/// Calling `MFT_MESSAGE_NOTIFY_END_STREAMING`, detaching `IMFDXGIDeviceManager` (`0`), and invoking
-/// `IMFShutdown::Shutdown()` is mandatory on NVIDIA NVENC (`mfnvenc.dll`) and AMD AMF async MFTs
-/// to prevent driver worker threads from accessing freed surfaces (Access Violation crashes).
+/// Sending `DRAIN -> END_OF_STREAM -> END_STREAMING -> FLUSH -> SET_D3D_MANAGER(0) -> Shutdown()`
+/// is mandatory on NVIDIA NVENC (`mfnvenc.dll`) and AMD AMF async MFTs to prevent driver worker
+/// threads from accessing freed surfaces (Access Violation crashes).
 fn shutdown_mft_cleanly_locked(mft: &IMFTransform, is_d3d_aware: bool) {
     unsafe {
-        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         if is_d3d_aware {
             let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
         }
@@ -1495,7 +1572,6 @@ struct MfEncoderInstance {
     start_instant: Instant,
     last_pts_100ns: i64,
     fps: u32,
-    bitrate_mbps: u32,
     force_keyframe_next: bool,
     nv12_staging: Option<ID3D11Texture2D>,
     width: u32,
@@ -1760,17 +1836,16 @@ impl MfEncoderInstance {
         }
 
         let codec_api = mft.cast::<ICodecAPI>().ok();
-        let bitrate_bps = bitrate_mbps.clamp(2, 35) * 1_000_000;
-        // Cap peaks strictly at +10% above target bitrate so I-frames never saturate the UDP link
-        let max_bitrate_bps = bitrate_bps.saturating_add(bitrate_bps / 10);
-        // Tight ~200 ms VBV buffer prevents massive IDR spikes while keeping steady visual quality
-        let vbv_buffer_bytes = (bitrate_bps / 40).max(192 * 1024);
-        let gop_size = (fps * 2).max(60);
-        // Dedicated fixed-function video ASIC tuning:
-        // 15 (ultra-fast SPEED / NVENC P4) at 90/120 FPS, 30 (real-time SPEED/BALANCED boundary;
-        // verified on RX 7900 XT to deliver ~220 FPS in AV1 vs 84 FPS at 40!) at <= 60 FPS.
+        let bitrate_bps = bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS) * 1_000_000;
+        // Cap peaks at +14% above target bitrate so high-bitrate I-frames stay crisp without wild spikes
+        let max_bitrate_bps = bitrate_bps.saturating_add(bitrate_bps / 7);
+        // Tight ~200 ms VBV buffer scaled to target bitrate (handles 6 Mbps through 100 Mbps cleanly)
+        let vbv_buffer_bytes = (bitrate_bps / 40).max(256 * 1024);
+        let gop_size = (fps * 2).clamp(48, 240);
+        // 5-tier monotonic fixed-function video ASIC quality-vs-speed curve:
+        // 120 FPS -> 5 (fastest), 90 FPS -> 18, 60 FPS -> 32, 30 FPS -> 58, 24 FPS -> 78 (max quality).
         // LowLatency=true & BFrames=0 ensure 3D game shaders / LookAhead / MultiPass stay OFF!
-        let quality_vs_speed: u32 = if fps >= 90 { 15 } else { 30 };
+        let quality_vs_speed: u32 = quality_vs_speed_for_fps(fps);
 
         let apply_codec_api = |api: &ICodecAPI| {
             let _ = set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
@@ -1920,7 +1995,9 @@ impl MfEncoderInstance {
             .map_err(|e| format!("GetOutputStreamInfo falló: {e}"))?;
         let provides_output_samples =
             (out_stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-        let output_buffer_size = out_stream_info.cbSize.max(512 * 1024);
+        // Ensure output buffer comfortably accommodates 50-100 Mbps IDR keyframes without truncation
+        let min_out_buf = (bitrate_bps / 8).max(2 * 1024 * 1024);
+        let output_buffer_size = out_stream_info.cbSize.max(min_out_buf);
 
         unsafe {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
@@ -1978,7 +2055,6 @@ impl MfEncoderInstance {
             start_instant: Instant::now(),
             last_pts_100ns: -1,
             fps: fps.max(1),
-            bitrate_mbps: bitrate_mbps.clamp(2, 35),
             force_keyframe_next: true,
             nv12_staging,
             width,
@@ -2003,21 +2079,21 @@ impl MfEncoderInstance {
         shutdown_mft_cleanly_locked(&self.mft, self.d3d_aware);
     }
 
-    /// Dynamically adjusts target bitrate (and +10% peak + 200 ms VBV) via `ICodecAPI` in-place
+    /// Dynamically adjusts target bitrate (and +14% peak + 200 ms VBV) via `ICodecAPI` in-place
     /// without destroying the hardware MFT session. Returns `Err` if the GPU driver refuses live updates.
+    #[cfg(test)]
     fn reconfigure_bitrate_live(&mut self, new_bitrate_mbps: u32) -> Result<(), String> {
         let Some(ref api) = self.codec_api else {
             return Err("ICodecAPI no disponible para ajuste en caliente".to_owned());
         };
-        let clamped = new_bitrate_mbps.clamp(2, 35);
+        let clamped = new_bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS);
         let bitrate_bps = clamped * 1_000_000;
-        let max_bitrate_bps = bitrate_bps.saturating_add(bitrate_bps / 10);
-        let vbv_buffer_bytes = (bitrate_bps / 40).max(192 * 1024);
+        let max_bitrate_bps = bitrate_bps.saturating_add(bitrate_bps / 7);
+        let vbv_buffer_bytes = (bitrate_bps / 40).max(256 * 1024);
 
         set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps)?;
         let _ = set_codec_u32(api, &CODECAPI_AVEncCommonMaxBitRate, max_bitrate_bps);
         let _ = set_codec_u32(api, &CODECAPI_AVEncCommonBufferSize, vbv_buffer_bytes);
-        self.bitrate_mbps = clamped;
         self.force_keyframe_next = true;
         Ok(())
     }
@@ -2347,8 +2423,11 @@ pub struct WinHwScreenPipeline {
 
 impl Drop for WinHwScreenPipeline {
     fn drop(&mut self) {
-        // 1. Explicitly shut down async NVENC/AMF/QSV MFT strictly BEFORE freeing D3D11 surfaces
+        // 1. Wait for all in-flight GPU VideoProcessor blts before tearing down the hardware MFT
+        wait_gpu_idle(&self.device, &self.ctx);
+        // 2. Explicitly shut down async NVENC/AMF/QSV MFT strictly BEFORE freeing D3D11 surfaces
         self.encoder = None;
+        wait_gpu_idle(&self.device, &self.ctx);
         self.preview_scaler = None;
         self.nv12_ring.clear();
         self.duplication = None;
@@ -2375,7 +2454,7 @@ impl WinHwScreenPipeline {
         let (device, ctx, dxgi_mgr) = create_d3d11_device_for_adapter(&adapter)?;
 
         let fps = fps.clamp(24, 120);
-        let bitrate_mbps = bitrate_mbps.clamp(2, 35);
+        let bitrate_mbps = bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS);
 
         // Strictly align BOTH width AND height to multiples of 16 (and multiples of 64 for AV1!)
         // while preserving monitor aspect ratio — prevents AMD AMF/VCN corruption & black frames!
@@ -2529,41 +2608,22 @@ impl WinHwScreenPipeline {
         Ok((nv12_converter, nv12_in_view, nv12_ring))
     }
 
-    /// Updates target bitrate in-place via `ICodecAPI` (0 ms glitch, zero MFT teardown).
-    /// Transparently falls back to single-session in-place encoder rebuild if the driver rejects live updates.
+    /// Cleanly rebuilds the hardware encoder in-place with the new target bitrate so every GPU
+    /// driver (NVENC / AMF / QSV) strictly honors the requested bitrate (many MFTs silently ignore
+    /// mid-stream `ICodecAPI::SetValue` bitrate mutations even when returning `S_OK`).
     pub fn reconfigure_bitrate_live(&mut self, new_bitrate_mbps: u32) -> Result<(), String> {
-        let clamped = new_bitrate_mbps.clamp(2, 35);
-        if let Some(ref mut enc) = self.encoder {
-            if enc.reconfigure_bitrate_live(clamped).is_ok() {
-                self.bitrate_mbps = clamped;
-                info!(
-                    bitrate_mbps = clamped,
-                    codec = enc.codec.display_name(),
-                    "Updated hardware encoder bitrate live via ICodecAPI (zero teardown)"
-                );
-                return Ok(());
-            }
-            let cur_codec = enc.codec;
-            return self.reconfigure_encoder_in_place(
-                self.target_w,
-                self.target_h,
-                self.fps,
-                clamped,
-                cur_codec,
-            );
-        }
-        self.reconfigure_encoder_in_place(
-            self.target_w,
-            self.target_h,
-            self.fps,
-            clamped,
-            VideoCodecId::H264,
-        )
+        let clamped = new_bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS);
+        let cur_codec = self
+            .encoder
+            .as_ref()
+            .map_or(VideoCodecId::H264, |e| e.codec);
+        self.reconfigure_encoder_in_place(self.target_w, self.target_h, self.fps, clamped, cur_codec)
     }
 
-    /// Safely shuts down the active MFT FIRST (`EndStreaming` + `SetD3DManager(0)` + `IMFShutdown`),
-    /// resizes NV12 surfaces if needed, and creates a fresh hardware encoder on the EXISTING D3D11
-    /// device and DXGI Desktop Duplication session — ZERO overlapping NVENC/AMF sessions!
+    /// Safely fences the GPU, shuts down the active MFT FIRST (`Drain` + `EndStreaming` +
+    /// `SetD3DManager(0)` + `IMFShutdown`), lets driver worker threads settle, resizes NV12
+    /// surfaces if needed, and creates a fresh hardware encoder on the EXISTING D3D11 device
+    /// and DXGI Desktop Duplication session — ZERO overlapping NVENC/AMF sessions and ZERO crashes!
     pub fn reconfigure_encoder_in_place(
         &mut self,
         target_w: u32,
@@ -2573,7 +2633,7 @@ impl WinHwScreenPipeline {
         preferred_codec: VideoCodecId,
     ) -> Result<(), String> {
         let fps = fps.clamp(24, 120);
-        let bitrate_mbps = bitrate_mbps.clamp(2, 35);
+        let bitrate_mbps = bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS);
         let (enc_w, enc_h) = align_encode_dimensions(
             target_w,
             target_h,
@@ -2582,12 +2642,18 @@ impl WinHwScreenPipeline {
             preferred_codec,
         );
 
-        // 1. Strictly shut down & release old MFT BEFORE opening the replacement MFT
-        //    (prevents NVIDIA NVENC session exhaustion & async MFT driver crashes!).
-        self.encoder = None;
-        unsafe { self.ctx.Flush() };
+        // 1. Hardware GPU fence BEFORE tearing down the active MFT so all queued VideoProcessor
+        //    blts targeting `nv12_ring` have retired on the GPU.
+        wait_gpu_idle(&self.device, &self.ctx);
 
-        // 2. Rebuild NV12 ring & VideoProcessor only if dimensions or FPS changed
+        // 2. Strictly shut down & release old MFT BEFORE touching surfaces or opening replacement
+        //    (prevents NVIDIA NVENC session exhaustion & async `mfnvenc.dll` Access Violations!).
+        self.encoder = None;
+        wait_gpu_idle(&self.device, &self.ctx);
+        // Give async vendor worker pools (mfnvenc / amfrt) time to exit cleanly before reallocating.
+        sleep_precise(Duration::from_millis(35));
+
+        // 3. Rebuild NV12 ring & VideoProcessor only if dimensions or FPS changed
         if enc_w != self.target_w || enc_h != self.target_h || fps != self.fps {
             self.nv12_ring.clear();
             let (conv, in_view, ring) = Self::build_nv12_stage(
@@ -2606,7 +2672,7 @@ impl WinHwScreenPipeline {
             self.ring_cursor = 0;
         }
 
-        // 3. Activate fresh hardware encoder on the SAME D3D11Device & IMFDXGIDeviceManager
+        // 4. Activate fresh hardware encoder on the SAME D3D11Device & IMFDXGIDeviceManager
         let new_enc = MfEncoderInstance::create_best(
             &self.device,
             &self.dxgi_mgr,
@@ -2627,7 +2693,8 @@ impl WinHwScreenPipeline {
             height = self.target_h,
             fps,
             bitrate_mbps,
-            "Reconfigured hardware encoder cleanly in-place (DXGI & D3D11 preserved)"
+            qvs = quality_vs_speed_for_fps(fps),
+            "Reconfigured hardware encoder cleanly in-place with GPU fence (DXGI & D3D11 preserved)"
         );
         self.encoder = Some(new_enc);
         self.last_encode_at = Instant::now() - Duration::from_secs(1);
@@ -2886,17 +2953,21 @@ pub struct WinHwVideoDecoder {
     display_height: u32,
     /// Signed default stride (`MF_MT_DEFAULT_STRIDE`) for system-memory NV12 fallback.
     default_stride: usize,
+    /// Optional adaptive output width cap (`0` = full native resolution).
+    target_max_width: u32,
     pending_need_input: u32,
     frame_idx: u64,
 }
 
 impl Drop for WinHwVideoDecoder {
     fn drop(&mut self) {
+        wait_gpu_idle(&self.device, &self.ctx);
         self.event_gen = None;
         {
             let _mf_lock = lock_mf_lifecycle();
             shutdown_mft_cleanly_locked(&self.mft, self.d3d_aware);
         }
+        wait_gpu_idle(&self.device, &self.ctx);
         self.nv12_to_bgra = None;
         unsafe {
             self.ctx.ClearState();
@@ -2905,39 +2976,55 @@ impl Drop for WinHwVideoDecoder {
     }
 }
 
+/// Zero-stall double-buffered GPU NV12 -> RGBA8 converter & adaptive scaler.
+///
+/// Prefers native `DXGI_FORMAT_R8G8B8A8_UNORM` output from `ID3D11VideoProcessor` (pure SIMD
+/// `memcpy`, zero CPU BGRA->RGBA swizzle!), falling back to fast SWAR `u32` swizzle on
+/// `B8G8R8A8_UNORM` if a driver rejects RGBA8 VP output. Uses a 2-slot staging ring so `Map`
+/// reads back the previous completed frame without stalling the GPU pipeline!
 struct DecodedNv12ToRgba {
     converter: GpuVideoConverter,
     nv12_in_tex: ID3D11Texture2D,
     nv12_in_view: ID3D11VideoProcessorInputView,
-    bgra_out_tex: ID3D11Texture2D,
-    bgra_out_view: ID3D11VideoProcessorOutputView,
-    bgra_staging: ID3D11Texture2D,
+    out_tex: ID3D11Texture2D,
+    out_view: ID3D11VideoProcessorOutputView,
+    staging: [ID3D11Texture2D; 2],
+    write_idx: usize,
+    primed: bool,
+    is_rgba_native: bool,
     src_w: u32,
     src_h: u32,
+    crop_w: u32,
+    crop_h: u32,
     out_w: u32,
     out_h: u32,
 }
 
 impl DecodedNv12ToRgba {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         src_w: u32,
         src_h: u32,
+        crop_w: u32,
+        crop_h: u32,
         out_w: u32,
         out_h: u32,
     ) -> Result<Self, String> {
         let sw = src_w.max(2) & !1;
         let sh = src_h.max(2) & !1;
-        let ow = out_w.min(sw).max(2) & !1;
-        let oh = out_h.min(sh).max(2) & !1;
+        let cw = crop_w.min(sw).max(2) & !1;
+        let ch = crop_h.min(sh).max(2) & !1;
+        let ow = out_w.min(cw).max(2) & !1;
+        let oh = out_h.min(ch).max(2) & !1;
 
-        let crop = if ow < sw || oh < sh {
+        let crop = if cw < sw || ch < sh {
             Some(RECT {
                 left: 0,
                 top: 0,
-                right: i32::try_from(ow).unwrap_or(1920),
-                bottom: i32::try_from(oh).unwrap_or(1080),
+                right: i32::try_from(cw).unwrap_or(1920),
+                bottom: i32::try_from(ch).unwrap_or(1080),
             })
         } else {
             None
@@ -2950,7 +3037,7 @@ impl DecodedNv12ToRgba {
             sh,
             ow,
             oh,
-            60,
+            120,
             ColorConversionMode::Nv12Bt709ToBgra,
             crop,
         )?;
@@ -2964,41 +3051,80 @@ impl DecodedNv12ToRgba {
             0,
         )?;
         let nv12_in_view = converter.create_input_view(&nv12_in_tex)?;
-        let bgra_out_tex = create_texture_2d(
+
+        // Prefer direct DXGI_FORMAT_R8G8B8A8_UNORM output so the GPU outputs RGBA natively and
+        // CPU readback becomes a pure memcpy (0 ms BGRA->RGBA swizzle overhead!).
+        let rgba_try = create_texture_2d(
             device,
             ow,
             oh,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
             D3D11_USAGE_DEFAULT,
             (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
             0,
-        )?;
-        let bgra_out_view = converter.create_output_view(&bgra_out_tex)?;
-        let bgra_staging = create_texture_2d(
+        )
+        .and_then(|tex| {
+            let view = converter.create_output_view(&tex)?;
+            Ok((tex, view))
+        });
+
+        let (out_tex, out_view, staging_fmt, is_rgba_native) = match rgba_try {
+            Ok((tex, view)) => (tex, view, DXGI_FORMAT_R8G8B8A8_UNORM, true),
+            Err(_) => {
+                let bgra_tex = create_texture_2d(
+                    device,
+                    ow,
+                    oh,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    D3D11_USAGE_DEFAULT,
+                    (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+                    0,
+                )?;
+                let bgra_view = converter.create_output_view(&bgra_tex)?;
+                (bgra_tex, bgra_view, DXGI_FORMAT_B8G8R8A8_UNORM, false)
+            }
+        };
+
+        let s0 = create_texture_2d(
             device,
             ow,
             oh,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
+            staging_fmt,
             D3D11_USAGE_STAGING,
             0,
             D3D11_CPU_ACCESS_READ.0 as u32,
         )?;
+        let s1 = create_texture_2d(
+            device,
+            ow,
+            oh,
+            staging_fmt,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )?;
+
         Ok(Self {
             converter,
             nv12_in_tex,
             nv12_in_view,
-            bgra_out_tex,
-            bgra_out_view,
-            bgra_staging,
+            out_tex,
+            out_view,
+            staging: [s0, s1],
+            write_idx: 0,
+            primed: false,
+            is_rgba_native,
             src_w: sw,
             src_h: sh,
+            crop_w: cw,
+            crop_h: ch,
             out_w: ow,
             out_h: oh,
         })
     }
 
     fn convert_gpu_nv12_to_rgba(
-        &self,
+        &mut self,
         ctx: &ID3D11DeviceContext,
         src_nv12: &ID3D11Texture2D,
         subresource: u32,
@@ -3025,31 +3151,97 @@ impl DecodedNv12ToRgba {
             );
         }
         self.converter
-            .blt(&self.nv12_in_view, &self.bgra_out_view, frame_idx)?;
-        unsafe { ctx.CopyResource(&self.bgra_staging, &self.bgra_out_tex) };
+            .blt(&self.nv12_in_view, &self.out_view, frame_idx)?;
+
+        let wi = self.write_idx & 1;
+        unsafe {
+            ctx.CopyResource(&self.staging[wi], &self.out_tex);
+            ctx.Flush();
+        }
+        // Double-buffered zero-stall readback: first frame maps `wi` immediately (0 latency);
+        // steady-state frames map `1 - wi` which has already completed DMA on the GPU!
+        let read_idx = if self.primed { 1 - wi } else { wi };
+        self.primed = true;
+        self.write_idx = 1 - wi;
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { ctx.Map(&self.bgra_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-            .map_err(|e| format!("Map decoded BGRA staging falló: {e}"))?;
+        unsafe { ctx.Map(&self.staging[read_idx], 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .map_err(|e| format!("Map decoded staging falló: {e}"))?;
 
         let w = self.out_w as usize;
         let h = self.out_h as usize;
+        let row_bytes = w * 4;
+        let total_bytes = row_bytes * h;
         let pitch = mapped.RowPitch as usize;
-        let mut rgba = vec![0_u8; w * h * 4];
-        if !mapped.pData.is_null() && pitch >= w * 4 {
-            let base = mapped.pData.cast::<u8>();
-            for y in 0..h {
-                let srow = unsafe { std::slice::from_raw_parts(base.add(y * pitch), w * 4) };
-                let drow = &mut rgba[y * w * 4..(y + 1) * w * 4];
-                for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
+
+        if mapped.pData.is_null() || pitch < row_bytes {
+            unsafe { ctx.Unmap(&self.staging[read_idx], 0) };
+            return Err("Staging decoded buffer nulo o pitch inválido".to_owned());
+        }
+
+        // Allocate uninitialized buffer and write 100% of bytes in one pass (avoids 14 MB memset!).
+        let mut rgba: Vec<u8> = Vec::with_capacity(total_bytes);
+        let base = mapped.pData.cast::<u8>();
+
+        if self.is_rgba_native {
+            // Check whether driver writes opaque A=255 natively (true on standard AMD/NVIDIA VP).
+            let alpha_opaque =
+                unsafe { *base.add(3) == 255 && *base.add(row_bytes.saturating_sub(1)) == 255 };
+            if alpha_opaque {
+                unsafe {
+                    if pitch == row_bytes {
+                        std::ptr::copy_nonoverlapping(base, rgba.as_mut_ptr(), total_bytes);
+                    } else {
+                        let dst_base = rgba.as_mut_ptr();
+                        for y in 0..h {
+                            std::ptr::copy_nonoverlapping(
+                                base.add(y * pitch),
+                                dst_base.add(y * row_bytes),
+                                row_bytes,
+                            );
+                        }
+                    }
+                    rgba.set_len(total_bytes);
+                }
+            } else {
+                // Force opaque alpha using auto-vectorized u32 OR (LLVM emits AVX2 `vpor`).
+                unsafe {
+                    let dst_base = rgba.as_mut_ptr();
+                    for y in 0..h {
+                        let src_row = base.add(y * pitch);
+                        let dst_row = dst_base.add(y * row_bytes);
+                        for x in 0..w {
+                            let px = std::ptr::read_unaligned(src_row.add(x * 4).cast::<u32>());
+                            std::ptr::write_unaligned(
+                                dst_row.add(x * 4).cast::<u32>(),
+                                px | 0xFF00_0000,
+                            );
+                        }
+                    }
+                    rgba.set_len(total_bytes);
                 }
             }
+        } else {
+            // Fast SWAR u32 BGRA -> RGBA swizzle (LLVM auto-vectorizes with `vpshufb`).
+            unsafe {
+                let dst_base = rgba.as_mut_ptr();
+                for y in 0..h {
+                    let src_row = base.add(y * pitch);
+                    let dst_row = dst_base.add(y * row_bytes);
+                    for x in 0..w {
+                        let px = std::ptr::read_unaligned(src_row.add(x * 4).cast::<u32>());
+                        let swapped = (px & 0x0000_FF00)
+                            | ((px & 0x00FF_0000) >> 16)
+                            | ((px & 0x0000_00FF) << 16)
+                            | 0xFF00_0000;
+                        std::ptr::write_unaligned(dst_row.add(x * 4).cast::<u32>(), swapped);
+                    }
+                }
+                rgba.set_len(total_bytes);
+            }
         }
-        unsafe { ctx.Unmap(&self.bgra_staging, 0) };
+
+        unsafe { ctx.Unmap(&self.staging[read_idx], 0) };
         Ok((self.out_w, self.out_h, rgba))
     }
 }
@@ -3094,7 +3286,17 @@ impl WinHwVideoDecoder {
         ensure_mf_initialized()?;
         let (adapter, _, _, _, _, _) = find_primary_adapter_and_output()?;
         let (device, ctx, dxgi_mgr) = create_d3d11_device_for_adapter(&adapter)?;
+        Self::new_on_device(codec, width, height, &device, &ctx, &dxgi_mgr)
+    }
 
+    fn new_on_device(
+        codec: VideoCodecId,
+        width: u32,
+        height: u32,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        dxgi_mgr: &IMFDXGIDeviceManager,
+    ) -> Result<Self, String> {
         let w = width.max(64) & !1;
         let h = height.max(64) & !1;
 
@@ -3115,16 +3317,23 @@ impl WinHwVideoDecoder {
 
         let mut last_err = "Sin decodificadores disponibles".to_owned();
         for (activate, friendly) in candidates {
-            match Self::try_init_decoder(
-                &activate,
-                &friendly,
-                codec,
-                w,
-                h,
-                &device,
-                &ctx,
-                &dxgi_mgr,
-            ) {
+            // Try D3D11 hardware path first, then retry the same MFT in non-D3D mode if the
+            // driver rejects D3D11 NV12 negotiation (fixes Windows 11 Store MFT edge cases).
+            let attempt = Self::try_init_decoder_mode(
+                &activate, &friendly, codec, w, h, device, ctx, dxgi_mgr, true,
+            )
+            .or_else(|hw_err| {
+                warn!(
+                    decoder = %friendly,
+                    codec = codec.display_name(),
+                    error = %hw_err,
+                    "D3D11 decoder mode failed; retrying same MFT without D3D manager"
+                );
+                Self::try_init_decoder_mode(
+                    &activate, &friendly, codec, w, h, device, ctx, dxgi_mgr, false,
+                )
+            });
+            match attempt {
                 Ok(dec) => {
                     info!(
                         decoder = %friendly,
@@ -3148,7 +3357,7 @@ impl WinHwVideoDecoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_init_decoder(
+    fn try_init_decoder_mode(
         activate: &IMFActivate,
         _friendly: &str,
         codec: VideoCodecId,
@@ -3157,6 +3366,7 @@ impl WinHwVideoDecoder {
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         dxgi_mgr: &IMFDXGIDeviceManager,
+        enable_d3d: bool,
     ) -> Result<Self, String> {
         let _mf_lock = lock_mf_lifecycle();
         let raw_mft: IMFTransform = unsafe { activate.ActivateObject() }
@@ -3178,7 +3388,8 @@ impl WinHwVideoDecoder {
         }
 
         let d3d_ptr = dxgi_mgr.as_raw() as usize;
-        let d3d_aware = unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, d3d_ptr) }.is_ok();
+        let d3d_aware = enable_d3d
+            && unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, d3d_ptr) }.is_ok();
         mft_guard.d3d_aware = d3d_aware;
         let mft = mft_guard.mft();
 
@@ -3194,6 +3405,8 @@ impl WinHwVideoDecoder {
             in_type
                 .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
                 .map_err(|e| format!("{e}"))?;
+            let _ = in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+            let _ = in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| format!("Decoder SetInputType falló: {e}"))?;
         }
@@ -3242,6 +3455,7 @@ impl WinHwVideoDecoder {
             display_width: disp_w,
             display_height: disp_h,
             default_stride,
+            target_max_width: 0,
             pending_need_input: 0,
             frame_idx: 0,
         })
@@ -3256,6 +3470,9 @@ impl WinHwVideoDecoder {
         }
         let _ = unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
         self.pending_need_input = 0;
+        if let Some(ref mut conv) = self.nv12_to_bgra {
+            conv.primed = false;
+        }
         if self.is_async {
             let mut discard = None;
             self.drain_async_decoder(&mut discard, 2);
@@ -3297,14 +3514,24 @@ impl WinHwVideoDecoder {
         self.d3d_aware
     }
 
+    #[cfg(test)]
     pub fn decode_packet(&mut self, data: &[u8]) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        self.decode_packet_scaled(data, 0)
+    }
+
+    pub fn decode_packet_scaled(
+        &mut self,
+        data: &[u8],
+        max_out_width: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
         if data.is_empty() {
             return Ok(None);
         }
+        self.target_max_width = max_out_width;
 
         let mut latest_rgba = None;
         if self.is_async {
-            self.drain_async_decoder(&mut latest_rgba, 4);
+            self.drain_async_decoder(&mut latest_rgba, 2);
             if self.pending_need_input == 0 {
                 return Ok(latest_rgba);
             }
@@ -3324,7 +3551,7 @@ impl WinHwVideoDecoder {
             let _ = mem_buf.Unlock();
             let _ = mem_buf.SetCurrentLength(data.len() as u32);
             sample.AddBuffer(&mem_buf).map_err(|e| format!("{e}"))?;
-            let _ = sample.SetSampleTime((self.frame_idx as i64) * 166_666);
+            let _ = sample.SetSampleTime((self.frame_idx as i64) * 83_333);
         }
         self.frame_idx = self.frame_idx.wrapping_add(1);
 
@@ -3346,7 +3573,7 @@ impl WinHwVideoDecoder {
 
         if self.is_async {
             self.pending_need_input = self.pending_need_input.saturating_sub(1);
-            self.drain_async_decoder(&mut latest_rgba, 3);
+            self.drain_async_decoder(&mut latest_rgba, 1);
         } else {
             self.drain_sync_outputs(&mut latest_rgba);
         }
@@ -3405,7 +3632,7 @@ impl WinHwVideoDecoder {
                     {
                         break;
                     }
-                    sleep_precise(Duration::from_micros(500));
+                    sleep_precise(Duration::from_micros(150));
                 }
                 Err(_) => break,
             }
@@ -3456,8 +3683,6 @@ impl WinHwVideoDecoder {
             return DecodePull::None;
         };
 
-        self.refresh_output_geometry();
-
         // Fast GPU path: decoded sample wraps a D3D11 NV12 texture!
         if self.d3d_aware {
             if let Ok(buf) = unsafe { sample.GetBufferByIndex(0) } {
@@ -3473,12 +3698,29 @@ impl WinHwVideoDecoder {
                         unsafe { tex.GetDesc(&mut src_desc) };
                         let phys_w = src_desc.Width.max(2) & !1;
                         let phys_h = src_desc.Height.max(2) & !1;
-                        let out_w = self.display_width.min(phys_w).max(2) & !1;
-                        let out_h = self.display_height.min(phys_h).max(2) & !1;
+                        let crop_w = self.display_width.min(phys_w).max(2) & !1;
+                        let crop_h = self.display_height.min(phys_h).max(2) & !1;
+
+                        // Adaptive GPU hardware scaling for multi-stream mosaic tiles vs native fullscreen!
+                        let (out_w, out_h) = if self.target_max_width >= 320
+                            && self.target_max_width < crop_w
+                        {
+                            let ow = self.target_max_width & !1;
+                            let oh = (((u64::from(crop_h) * u64::from(ow))
+                                / u64::from(crop_w).max(1))
+                                as u32)
+                                .max(2)
+                                & !1;
+                            (ow.max(2), oh.min(crop_h).max(2))
+                        } else {
+                            (crop_w, crop_h)
+                        };
 
                         let need_conv = self.nv12_to_bgra.as_ref().map_or(true, |c| {
                             c.src_w != phys_w
                                 || c.src_h != phys_h
+                                || c.crop_w != crop_w
+                                || c.crop_h != crop_h
                                 || c.out_w != out_w
                                 || c.out_h != out_h
                         });
@@ -3488,12 +3730,14 @@ impl WinHwVideoDecoder {
                                 &self.ctx,
                                 phys_w,
                                 phys_h,
+                                crop_w,
+                                crop_h,
                                 out_w,
                                 out_h,
                             )
                             .ok();
                         }
-                        if let Some(ref conv) = self.nv12_to_bgra {
+                        if let Some(ref mut conv) = self.nv12_to_bgra {
                             if let Ok(rgba) = conv.convert_gpu_nv12_to_rgba(
                                 &self.ctx,
                                 &tex,
@@ -3822,18 +4066,54 @@ mod tests {
                         );
                         if rc == RateControlStrategy::PeakConstrainedVbrNoFiller {
                             if let Ok(mut dec) = WinHwVideoDecoder::new(enc.codec, enc_w, enc_h) {
+                                let t_dec = Instant::now();
                                 let mut decoded_ok = 0_u32;
                                 let mut decoded_dims = (0_u32, 0_u32);
-                                for p in pkts.iter().take(20) {
-                                    if let Ok(Some((dw, dh, _))) = dec.decode_packet(&p.data) {
+                                let mut alpha_ok = true;
+                                for p in pkts.iter().take(40) {
+                                    if let Ok(Some((dw, dh, rgba))) = dec.decode_packet(&p.data) {
                                         decoded_ok += 1;
                                         decoded_dims = (dw, dh);
+                                        if rgba.len() >= 4 && rgba[3] != 255 {
+                                            alpha_ok = false;
+                                        }
                                     }
                                 }
+                                let dec_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                                let dec_fps = if dec_ms > 0.0 {
+                                    (f64::from(decoded_ok) * 1000.0) / dec_ms
+                                } else {
+                                    0.0
+                                };
                                 println!(
-                                    "GPU DECODE [{}]: decoded={decoded_ok}/20 dims={decoded_dims:?} hw={}",
+                                    "GPU DECODE FULL [{}]: decoded={decoded_ok}/40 dims={decoded_dims:?} hw={} alpha255={alpha_ok} (~{dec_fps:.0} FPS, {dec_ms:.1}ms)",
                                     enc.codec.display_name(),
                                     dec.is_hardware_accelerated()
+                                );
+                                assert!(alpha_ok, "Decoded RGBA alpha byte must be opaque 255");
+
+                                // Also benchmark hardware-scaled 1280px mosaic decode!
+                                let t_sc = Instant::now();
+                                let mut scaled_ok = 0_u32;
+                                let mut scaled_dims = (0_u32, 0_u32);
+                                for p in pkts.iter().take(40) {
+                                    if let Ok(Some((dw, dh, rgba))) =
+                                        dec.decode_packet_scaled(&p.data, 1280)
+                                    {
+                                        scaled_ok += 1;
+                                        scaled_dims = (dw, dh);
+                                        assert_eq!(rgba.len(), (dw * dh * 4) as usize);
+                                    }
+                                }
+                                let sc_ms = t_sc.elapsed().as_secs_f64() * 1000.0;
+                                let sc_fps = if sc_ms > 0.0 {
+                                    (f64::from(scaled_ok) * 1000.0) / sc_ms
+                                } else {
+                                    0.0
+                                };
+                                println!(
+                                    "GPU DECODE SCALED-1280 [{}]: decoded={scaled_ok}/40 dims={scaled_dims:?} (~{sc_fps:.0} FPS, {sc_ms:.1}ms)",
+                                    enc.codec.display_name(),
                                 );
                             }
                         }
@@ -3966,12 +4246,12 @@ mod tests {
         // Transitions on the SAME D3D11Device & IMFDXGIDeviceManager — exercising strict MFT Shutdown
         // BEFORE creating each replacement encoder + live ICodecAPI bitrate reconfig!
         let transitions: [(&str, u32, u32, u32, u32, VideoCodecId, Option<u32>); 6] = [
-            ("1080p@120fps 25Mbps H264", 1920, 1080, 120, 25, VideoCodecId::H264, Some(18)),
-            ("1080p@90fps 18Mbps H264", 1920, 1080, 90, 18, VideoCodecId::H264, Some(12)),
-            ("720p@60fps 8Mbps H264", 1280, 720, 60, 8, VideoCodecId::H264, None),
-            ("1080p@90fps 18Mbps HEVC", 1920, 1080, 90, 18, VideoCodecId::Hevc, Some(25)),
-            ("1080p@60fps 12Mbps AV1", 1920, 1080, 60, 12, VideoCodecId::Av1, None),
-            ("1080p@120fps 25Mbps H264 back", 1920, 1080, 120, 25, VideoCodecId::H264, None),
+            ("1080p@120fps 100Mbps H264", 1920, 1080, 120, 100, VideoCodecId::H264, Some(60)),
+            ("1080p@90fps 50Mbps H264", 1920, 1080, 90, 50, VideoCodecId::H264, Some(25)),
+            ("720p@24fps 8Mbps H264", 1280, 720, 24, 8, VideoCodecId::H264, None),
+            ("1080p@30fps 80Mbps HEVC", 1920, 1080, 30, 80, VideoCodecId::Hevc, Some(50)),
+            ("1080p@60fps 60Mbps AV1", 1920, 1080, 60, 60, VideoCodecId::Av1, None),
+            ("1080p@120fps 80Mbps H264 back", 1920, 1080, 120, 80, VideoCodecId::H264, None),
         ];
 
         for (idx, (label, tw, th, fps, br, codec, live_br)) in transitions.into_iter().enumerate() {

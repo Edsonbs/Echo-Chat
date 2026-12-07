@@ -1537,6 +1537,8 @@ pub struct RemoteScreenTileState {
     pub preview_seq: u64,
     /// Whether the local user has muted this remote screen share's positional game/system audio.
     pub audio_muted: bool,
+    /// Independent volume percentage (`0.0..=200.0`, default `100.0`) for this remote stream's audio.
+    pub audio_volume_pct: f32,
     /// Last monotonic instant a bootstrap `PKT_SCREEN_WATCH` + `PLI` retry was sent while
     /// actively watching this stream before the very first decoded live video frame arrives.
     pub last_bootstrap_pli_at: Option<Instant>,
@@ -1551,6 +1553,7 @@ impl Default for RemoteScreenTileState {
             preview_blur_levels: None,
             preview_seq: 0,
             audio_muted: false,
+            audio_volume_pct: 100.0,
             last_bootstrap_pli_at: None,
         }
     }
@@ -2150,6 +2153,9 @@ pub struct EchoUiState {
     pub webcam_capture: Option<WebcamCaptureHandle>,
     /// Active background zero-copy GPU hardware screen-share capture & encoder worker.
     pub screen_capture: Option<ScreenCaptureHandle>,
+    /// Anti-spam debounce deadline (6 s after last live stream setting change) before committing
+    /// a single clean GPU-fenced encoder reconfiguration so rapid dropdown clicks NEVER crash GPU drivers.
+    pub pending_screen_reconfig_at: Option<Instant>,
     /// Latest local webcam GPU texture handle for zero-copy preview.
     pub local_webcam_frame: Option<LiveVideoFrame>,
     /// Latest local screen share GPU texture handle for zero-copy preview.
@@ -2247,8 +2253,11 @@ impl EchoUiState {
         // Keep startup instantaneous: defer heavy OS hardware probes (DXGI/NVENC/AMF GPU codecs,
         // xcap monitors, nokhwa webcams, cpal WASAPI microphones/outputs) to an immediate
         // background task right after the window opens (`HardwareDevicesProbed`).
-        if !matches!(device_config.bitrate_mbps, 6 | 8 | 12 | 18 | 25 | 32) {
-            device_config.bitrate_mbps = device_config.bitrate_mbps.clamp(6, 32);
+        if !matches!(
+            device_config.bitrate_mbps,
+            6 | 8 | 12 | 18 | 25 | 32 | 50 | 60 | 80 | 100
+        ) {
+            device_config.bitrate_mbps = device_config.bitrate_mbps.clamp(6, 100);
         }
         let available_codecs = vec![
             "AV1".to_owned(),
@@ -2548,6 +2557,7 @@ impl EchoUiState {
             remote_video_decoder: RemoteVideoDecoderHandle::spawn(),
             webcam_capture: None,
             screen_capture: None,
+            pending_screen_reconfig_at: None,
             local_webcam_frame: None,
             local_screen_frame: None,
             remote_webcam_frames: HashMap::new(),
@@ -3126,6 +3136,11 @@ impl EchoUiState {
         if let Some(scr) = self.screen_capture.take() {
             scr.stop();
         }
+        self.pending_screen_reconfig_at = None;
+        let active_stream_uids: Vec<String> = self.remote_screen_tiles.keys().cloned().collect();
+        for uid in active_stream_uids {
+            self.remote_video_decoder.reset_screen_stream(&uid);
+        }
         self.selected_webcam = None;
         self.call_fullscreen_video = None;
         self.call_fullscreen_zoom = 1.0;
@@ -3157,6 +3172,49 @@ impl EchoUiState {
         self.locally_muted_peers.clear();
         self.call_phase = CallSessionPhase::Idle;
         self.sync_mosaic_tile_targets();
+    }
+
+    /// Synchronizes adaptive GPU output width caps across all watched remote screen-share decoders:
+    /// - Fullscreen stream -> `0` (native full resolution, e.g. 1440p / 3440×1440!)
+    /// - 1–2 mosaic streams -> `1280` px max width
+    /// - 3+ simultaneous mosaic streams -> `960` px max width (prevents PCIe/memory bandwidth contention)
+    pub fn sync_remote_decoder_resolutions(&self) {
+        let watched_count = self
+            .remote_screen_tiles
+            .values()
+            .filter(|t| t.is_watching)
+            .count();
+        let tile_cap = if watched_count >= 3 { 960_u32 } else { 1280_u32 };
+        let fs_uid = match &self.call_fullscreen_video {
+            Some(CallFullscreenTarget::RemoteScreen(uid)) if !self.call_fs_closing => {
+                Some(uid.as_str())
+            }
+            _ => None,
+        };
+        for (uid, tile) in &self.remote_screen_tiles {
+            if tile.is_watching {
+                let cap = if fs_uid == Some(uid.as_str()) {
+                    0
+                } else {
+                    tile_cap
+                };
+                self.remote_video_decoder.set_stream_max_width(uid, cap);
+            }
+        }
+    }
+
+    /// Returns whole seconds remaining until a debounced live screen-share setting change commits.
+    #[must_use]
+    pub fn pending_screen_reconfig_remaining_secs(&self) -> Option<u64> {
+        let target = self.pending_screen_reconfig_at?;
+        let now = Instant::now();
+        if target <= now {
+            Some(0)
+        } else {
+            let rem_ms = target.duration_since(now).as_millis();
+            #[allow(clippy::cast_possible_truncation)]
+            Some(((rem_ms + 999) / 1000).max(1) as u64)
+        }
     }
 
     /// Returns the authoritative ongoing call room for `conv_id`, if at least one participant is in it.
