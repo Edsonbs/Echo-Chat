@@ -758,6 +758,11 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             .on_press(EchoUiMessage::HangupActiveCall),
         );
 
+    let open_t = state.call_fs_zoom_spring.value().clamp(0.0, 1.0);
+    if state.call_fs_closing && open_t <= 0.003 {
+        return None;
+    }
+
     // Compact top-left floating banner (only occupies the width needed by its buttons, NEVER full width!)
     let compact_banner = container(column![header_line, controls_row].spacing(7))
         .padding([9, 13])
@@ -770,13 +775,14 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             s
         });
 
+    let banner_fade = ((open_t - 0.12) / 0.88).clamp(0.0, 1.0);
     let banner_overlay = EdgeSlideOverlay::new(
         compact_banner,
         EdgeSlideAnchor::TopLeft {
             pad_x: 12.0,
             pad_y: 12.0,
         },
-        state.call_fs_banner_spring.value(),
+        state.call_fs_banner_spring.value() * banner_fade,
     );
 
     // Top-edge reveal chevron (`⌄`): drops down with bounce when cursor approaches top edge while banner is hidden
@@ -834,6 +840,7 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         );
     }
 
+    let has_video_frame = main_frame.is_some();
     let video_body: Element<'_, EchoUiMessage> = if let Some(frame) = main_frame {
         container(
             Canvas::new(CallVideoFullscreenCanvas {
@@ -843,6 +850,8 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 zoom: state.call_fullscreen_zoom.max(1.0),
                 pan_x: state.call_fullscreen_pan_x,
                 pan_y: state.call_fullscreen_pan_y,
+                open_t,
+                origin_rect: state.call_fs_origin_rect,
             })
             .width(Length::Fill)
             .height(Length::Fill),
@@ -909,7 +918,12 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         fs_stack = fs_stack.push(stats_hud);
     }
 
-    Some(OpaqueStageBarrier::new(fs_stack, Color::BLACK).into())
+    let stage_bg = if has_video_frame {
+        Color::TRANSPARENT
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, open_t)
+    };
+    Some(OpaqueStageBarrier::new(fs_stack, stage_bg).into())
 }
 
 #[derive(Default)]
@@ -946,6 +960,8 @@ struct CallVideoFullscreenCanvas<'a> {
     zoom: f32,
     pan_x: f32,
     pan_y: f32,
+    open_t: f32,
+    origin_rect: Option<Rectangle>,
 }
 
 impl CallVideoFullscreenCanvas<'_> {
@@ -1227,44 +1243,111 @@ impl canvas::Program<EchoUiMessage> for CallVideoFullscreenCanvas<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        let t = self.open_t.clamp(0.0, 1.0);
 
-        // 0. Pure solid black backdrop (edge-to-edge letterboxing / pillarboxing with zero background bleed)
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::BLACK);
+        // 0. Progressive cinema black backdrop fading smoothly from 0% -> 100% during zoom-in (and reverse on exit)
+        frame.fill_rectangle(
+            Point::ORIGIN,
+            bounds.size(),
+            Color::from_rgba(0.0, 0.0, 0.0, t),
+        );
 
-        // 1. Primary fullscreen video stream (zero gray border!)
-        let vid_rect = self.compute_video_rect(bounds);
+        // 1. Primary fullscreen video stream zooming smoothly from its exact mosaic tile rect (or gentle centered 72%)
+        let target_rect = self.compute_video_rect(bounds);
+        let vid_rect = if t >= 0.998 {
+            target_rect
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let nat_w = self.frame.width.max(1) as f32;
+            #[allow(clippy::cast_precision_loss)]
+            let nat_h = self.frame.height.max(1) as f32;
+
+            let start_rect = if let Some(orig) = self.origin_rect {
+                let fit = (orig.width / nat_w).min(orig.height / nat_h);
+                let sw = (nat_w * fit).max(48.0);
+                let sh = (nat_h * fit).max(32.0);
+                Rectangle {
+                    x: orig.x + (orig.width - sw) * 0.5,
+                    y: orig.y + (orig.height - sh) * 0.5,
+                    width: sw,
+                    height: sh,
+                }
+            } else {
+                let scale0 = 0.72_f32;
+                let sw = (target_rect.width * scale0).max(64.0);
+                let sh = (target_rect.height * scale0).max(40.0);
+                Rectangle {
+                    x: target_rect.x + (target_rect.width - sw) * 0.5,
+                    y: target_rect.y + (target_rect.height - sh) * 0.5,
+                    width: sw,
+                    height: sh,
+                }
+            };
+
+            Rectangle {
+                x: start_rect.x + (target_rect.x - start_rect.x) * t,
+                y: start_rect.y + (target_rect.y - start_rect.y) * t,
+                width: (start_rect.width + (target_rect.width - start_rect.width) * t).max(16.0),
+                height: (start_rect.height + (target_rect.height - start_rect.height) * t).max(16.0),
+            }
+        };
+
+        if t < 0.995 {
+            // Subtle elevation shadow beneath the zooming stream card before it locks edge-to-edge
+            let lift = (1.0 - t).clamp(0.0, 1.0);
+            let glow_rect = Path::rectangle(
+                Point::new(vid_rect.x - 6.0 * lift, vid_rect.y + 6.0 * lift),
+                Size::new(
+                    vid_rect.width + 12.0 * lift,
+                    vid_rect.height + 12.0 * lift,
+                ),
+            );
+            frame.fill(&glow_rect, Color::from_rgba(0.0, 0.0, 0.0, 0.42 * lift));
+        }
         frame.draw_image(vid_rect, &self.frame.handle);
 
-        // 2. Floating interactive Picture-in-Picture (PiP) overlay with shadow, luminous glass frame & resize grip
-        if let (Some(pf), Some(pip_rect)) = (self.pip_frame, self.compute_pip_rect(bounds)) {
-            let shadow_rect = Path::rectangle(
-                Point::new(pip_rect.x - 4.0, pip_rect.y + 4.0),
-                Size::new(pip_rect.width + 8.0, pip_rect.height + 8.0),
-            );
-            frame.fill(&shadow_rect, Color::from_rgba(0.0, 0.0, 0.0, 0.55));
-
-            frame.draw_image(pip_rect, &pf.handle);
-
-            let pip_border = Path::rectangle(
-                Point::new(pip_rect.x, pip_rect.y),
-                Size::new(pip_rect.width, pip_rect.height),
-            );
-            frame.stroke(
-                &pip_border,
-                Stroke::default()
-                    .with_width(2.0)
-                    .with_color(Color::from_rgba(0.506, 0.549, 0.973, 0.72)),
-            );
-
-            let gx = pip_rect.x + pip_rect.width;
-            let gy = pip_rect.y + pip_rect.height;
-            let grip_col = Color::from_rgba(1.0, 1.0, 1.0, 0.75);
-            for offset in [6.0_f32, 11.0, 16.0] {
-                let line = Path::line(
-                    Point::new(gx - offset, gy - 3.0),
-                    Point::new(gx - 3.0, gy - offset),
+        // 2. Floating interactive Picture-in-Picture (PiP) overlay fading/scaling cleanly into place
+        if t > 0.25 {
+            if let (Some(pf), Some(pip_rect_full)) = (self.pip_frame, self.compute_pip_rect(bounds)) {
+                let pip_t = ((t - 0.25) / 0.75).clamp(0.0, 1.0);
+                let pip_s = 0.75 + 0.25 * pip_t;
+                let pw = pip_rect_full.width * pip_s;
+                let ph = pip_rect_full.height * pip_s;
+                let pip_rect = Rectangle {
+                    x: pip_rect_full.x + (pip_rect_full.width - pw) * 0.5,
+                    y: pip_rect_full.y + (pip_rect_full.height - ph) * 0.5,
+                    width: pw,
+                    height: ph,
+                };
+                let shadow_rect = Path::rectangle(
+                    Point::new(pip_rect.x - 4.0, pip_rect.y + 4.0),
+                    Size::new(pip_rect.width + 8.0, pip_rect.height + 8.0),
                 );
-                frame.stroke(&line, Stroke::default().with_width(1.3).with_color(grip_col));
+                frame.fill(&shadow_rect, Color::from_rgba(0.0, 0.0, 0.0, 0.55 * pip_t));
+
+                frame.draw_image(pip_rect, &pf.handle);
+
+                let pip_border = Path::rectangle(
+                    Point::new(pip_rect.x, pip_rect.y),
+                    Size::new(pip_rect.width, pip_rect.height),
+                );
+                frame.stroke(
+                    &pip_border,
+                    Stroke::default()
+                        .with_width(2.0)
+                        .with_color(Color::from_rgba(0.506, 0.549, 0.973, 0.72 * pip_t)),
+                );
+
+                let gx = pip_rect.x + pip_rect.width;
+                let gy = pip_rect.y + pip_rect.height;
+                let grip_col = Color::from_rgba(1.0, 1.0, 1.0, 0.75 * pip_t);
+                for offset in [6.0_f32, 11.0, 16.0] {
+                    let line = Path::line(
+                        Point::new(gx - offset, gy - 3.0),
+                        Point::new(gx - 3.0, gy - offset),
+                    );
+                    frame.stroke(&line, Stroke::default().with_width(1.3).with_color(grip_col));
+                }
             }
         }
 

@@ -135,6 +135,10 @@ pub enum EchoUiMessage {
         section: crate::state::FriendMorphSection,
     },
 
+    /// Opens a member's Profile modal as a nested hero-morph ON TOP of the open `GroupInfoAndMembers` modal,
+    /// returning smoothly back into that member row while keeping `GroupInfoAndMembers` open underneath.
+    InspectGroupMemberUser(String),
+
     /// Selects a conversation (`CONVERSACION.id`) and reloads its messages & participants from SQLite.
     SelectConversacion(String),
 
@@ -280,6 +284,15 @@ pub enum EchoUiMessage {
     /// Callback carrying the 4-level progressive Gaussian blur pyramid textures for the modal backdrop.
     ModalBlurReady(Option<[iced::widget::image::Handle; 4]>),
 
+    /// Callback carrying the exact laid-out screen `Rectangle` of the member row clicked inside `GroupInfoAndMembers`.
+    NestedModalOriginBoundsReady(Option<iced::Rectangle>),
+
+    /// Live window framebuffer screenshot captured with `GroupInfoAndMembers` visible before launching nested morph.
+    NestedModalBackdropCaptured(iced::window::Screenshot),
+
+    /// Callback carrying the 4-level progressive Gaussian blur pyramid textures for the nested member profile modal.
+    NestedModalBlurReady(Option<[iced::widget::image::Handle; 4]>),
+
     /// No-op click barrier on a modal card surface so clicks inside empty modal area don't dismiss it.
     ModalSurfaceClicked,
 
@@ -354,6 +367,8 @@ pub enum EchoUiMessage {
 
     /// Toggles the local user's deafen ("Ensordecer") state in the call (silences incoming audio + mic).
     ToggleLocalDeafen,
+    /// Toggles intelligent neural microphone noise suppression ON/OFF (persisted locally).
+    ToggleNoiseSuppression,
 
     /// Toggles the local user's `AV1` screen share stream.
     ToggleLocalScreenShare,
@@ -637,6 +652,8 @@ pub enum EchoUiMessage {
     SwapFullscreenAndPip,
     /// Opens a live call webcam or screen-share stream in full-window view.
     OpenCallVideoFullscreen(CallFullscreenTarget),
+    /// Callback with exact mosaic stage bounds so fullscreen stream zoom-in launches from the clicked tile.
+    CallFullscreenStageBoundsReady(u64, Option<iced::Rectangle>),
     /// Exits full-window call video view back to the call room.
     CloseCallVideoFullscreen,
     /// Zooms the live fullscreen screen share or webcam in/out (mouse wheel or +/- buttons).

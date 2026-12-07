@@ -12,6 +12,7 @@ cpal.workspace = true
 echo-domain.workspace = true
 echo-hwcodec.workspace = true
 image.workspace = true
+nnnoiseless.workspace = true
 nokhwa.workspace = true
 tracing.workspace = true
 xcap.workspace = true

@@ -599,6 +599,8 @@ pub enum ModalSourceKind {
     CallHeaderTitle,
     /// Specific user row inside `"Vínculos y Solicitudes"` (Friends, Pending, or Sent Requests).
     FriendListUser,
+    /// Specific member row clicked inside an open `GroupInfoAndMembers` modal.
+    GroupMemberRow,
     /// Contact/friend card clicked elsewhere (`@mention`, message avatar).
     ExternalContact,
 }
@@ -663,6 +665,48 @@ impl FriendMorphSource {
     #[must_use]
     pub fn matches(&self, section: FriendMorphSection, user_id: &str) -> bool {
         self.section == section && self.user_id == user_id
+    }
+}
+
+/// Snapshot of a member row clicked inside `ActiveModal::GroupInfoAndMembers` so the
+/// nested `UserProfile` modal launches with a pixel-exact hero-morph from that row,
+/// hides that exact row in-place while open/closing, and flies back into it leaving
+/// `GroupInfoAndMembers` open underneath!
+#[derive(Debug, Clone)]
+pub struct NestedMemberMorphSource {
+    /// Clicked member's user UUID.
+    pub user_id: String,
+    /// Display name (including `" (Tú)"` for the local user, matching the exact member row).
+    pub display_name: String,
+    /// Public `@handle` (without `@`).
+    pub handle: String,
+    /// Localized role label (`"Propietario"`, `"Admin"`, `"Miembro"`).
+    pub role_label: String,
+    /// Member's status ID (for exact status color).
+    pub status_id: String,
+    /// Localized status label (`"En línea"`, etc.).
+    pub status_label: String,
+    /// Member's group role level (for exact Crown / Shield / User icon).
+    pub role_level: echo_storage::models::RolGrupoNivel,
+    /// Avatar URL or hex color.
+    pub avatar_url: Option<String>,
+    /// Fallback initials when no photo is loaded.
+    pub initials: String,
+    /// Whether this member currently displays the tiny emerald in-call dot.
+    pub in_active_call: bool,
+}
+
+impl NestedMemberMorphSource {
+    /// Deterministic `container::Id` for a member row inside `GroupInfoAndMembers`.
+    #[must_use]
+    pub fn container_id_for(user_id: &str) -> container::Id {
+        container::Id::new(format!("group_member_morph_{user_id}"))
+    }
+
+    /// Returns this member row's deterministic `container::Id`.
+    #[must_use]
+    pub fn container_id(&self) -> container::Id {
+        Self::container_id_for(&self.user_id)
     }
 }
 
@@ -1218,7 +1262,9 @@ pub fn build_blurred_backdrop_levels(
                 | ModalSourceKind::NewChatButton => {
                     [18_u8, 18, 21] // ISLAND_SURFACE (#121215)
                 }
-                ModalSourceKind::FriendListUser | ModalSourceKind::ExternalContact => {
+                ModalSourceKind::FriendListUser
+                | ModalSourceKind::GroupMemberRow
+                | ModalSourceKind::ExternalContact => {
                     [24_u8, 24, 27] // ZINC_900 (#18181b) — exact resonance_card_style background
                 }
                 ModalSourceKind::None => return None,
@@ -1872,6 +1918,22 @@ pub struct EchoUiState {
     pub hidden_morph_source: ModalSourceKind,
     /// Exact clicked row in `"Vínculos y Solicitudes"` participating in a profile modal hero-morph.
     pub active_friend_morph: Option<FriendMorphSource>,
+    /// Nested user profile modal opened ON TOP of an already-open `GroupInfoAndMembers` modal.
+    pub nested_user_modal: Option<Box<UsuarioRecord>>,
+    /// Spring (`0.0` closed -> `1.0` open) driving the nested user profile hero-morph.
+    pub nested_modal_spring: DampedSpring,
+    /// `true` while the nested user profile modal is playing its reverse close hero-morph.
+    pub nested_modal_closing: bool,
+    /// Exact logical window origin rectangle of the clicked member row inside `GroupInfoAndMembers`.
+    pub nested_modal_origin: ModalOriginRect,
+    /// 4-level progressive Gaussian blur backdrop captured with `GroupInfoAndMembers` visible behind.
+    pub nested_modal_blur_levels: Option<[iced_image::Handle; 4]>,
+    /// Pending nested user profile modal waiting for `visible_bounds` + clean screenshot before launching.
+    pub pending_nested_modal_open: Option<(Box<UsuarioRecord>, ModalOriginRect)>,
+    /// Exact clicked member row inside `GroupInfoAndMembers` participating in the nested hero-morph.
+    pub nested_member_morph: Option<NestedMemberMorphSource>,
+    /// `true` once the clicked member row inside `GroupInfoAndMembers` is hidden in-place.
+    pub nested_member_hidden: bool,
     /// Stable widget ID for the top-nav profile avatar container (for pixel-exact bounds query).
     pub my_profile_btn_id: container::Id,
     /// Stable widget ID for the sidebar `"+ Nuevo"` button container (for pixel-exact bounds query).
@@ -1970,6 +2032,8 @@ pub struct EchoUiState {
     pub pre_deafen_muted: bool,
     /// Local user's own microphone transmit gain percentage (`0.0..=200.0`, persisted across restarts).
     pub mic_volume_pct: f32,
+    /// Whether intelligent neural microphone noise suppression (RNNoise GRU) is enabled.
+    pub noise_suppression_enabled: bool,
     /// Native `cpal` audio engine (harmonic ringtone + real mic + 2D/3D HRTF mixer).
     pub audio_engine: AudioEngineHandle,
     /// Active direct E2EE P2P UDP media transport session during an active call.
@@ -2030,12 +2094,24 @@ pub struct EchoUiState {
     pub call_pill_last_title: String,
     /// Per-participant animated mosaic tile springs & speaking echo-ring phase (`user_id -> state`).
     pub call_tile_anims: HashMap<String, CallTileAnimState>,
+    /// Stable widget ID for the Call mosaic stage container (used to measure exact stream tile rect for zoom-in).
+    pub call_mosaic_stage_id: container::Id,
+    /// Most recently measured logical window rectangle of `call_mosaic_stage_id`.
+    pub last_mosaic_stage_rect: Option<iced::Rectangle>,
     /// Live real-time RMS speech energy (`0.0..=1.0`) per participant (`user_id -> energy`).
     pub speaking_levels: HashMap<String, f32>,
     /// Floating Picture-in-Picture overlay physics & controls in fullscreen call mode.
     pub call_pip: CallPipState,
     /// Optional fullscreen video target during a call (local/remote webcam or screen share).
     pub call_fullscreen_video: Option<CallFullscreenTarget>,
+    /// Smooth zoom-in / zoom-out spring (`0.0` tile -> `1.0` fullscreen) for fullscreen call streams.
+    pub call_fs_zoom_spring: DampedSpring,
+    /// `true` while the fullscreen call stream is playing its reverse zoom-out exit animation.
+    pub call_fs_closing: bool,
+    /// Exact logical window rectangle of the clicked mosaic tile launching fullscreen zoom-in/out.
+    pub call_fs_origin_rect: Option<iced::Rectangle>,
+    /// Monotonic sequence counter preventing stale mosaic stage bounds callbacks.
+    pub call_fs_open_seq: u64,
     /// Current zoom multiplier for fullscreen call video (`1.0..=6.0`, default `1.0`).
     pub call_fullscreen_zoom: f32,
     /// Horizontal pan offset in logical pixels for fullscreen call video.
@@ -2209,8 +2285,10 @@ impl EchoUiState {
 
         let audio_prefs = load_audio_prefs();
         let mic_volume_pct = audio_prefs.mic_volume_pct.clamp(0.0, 200.0);
+        let noise_suppression_enabled = audio_prefs.noise_suppression_enabled;
         let audio_engine = AudioEngineHandle::start();
         audio_engine.set_mic_gain_pct(mic_volume_pct);
+        audio_engine.set_noise_suppression_enabled(noise_suppression_enabled);
         let active_input_audio_fmt = audio_engine.active_input_format();
         let active_output_audio_fmt = audio_engine.active_output_format();
         let initial_mode_pos = if device_config.modo_audio_llamada == "3D" {
@@ -2344,6 +2422,14 @@ impl EchoUiState {
             pending_modal_open: None,
             hidden_morph_source: ModalSourceKind::None,
             active_friend_morph: None,
+            nested_user_modal: None,
+            nested_modal_spring: DampedSpring::new(0.0, SpringConfig::HERO_MORPH),
+            nested_modal_closing: false,
+            nested_modal_origin: ModalOriginRect::default(),
+            nested_modal_blur_levels: None,
+            pending_nested_modal_open: None,
+            nested_member_morph: None,
+            nested_member_hidden: false,
             my_profile_btn_id: container::Id::unique(),
             new_chat_btn_id: container::Id::unique(),
             chat_header_title_id: container::Id::unique(),
@@ -2393,6 +2479,7 @@ impl EchoUiState {
             is_deafened: false,
             pre_deafen_muted: false,
             mic_volume_pct,
+            noise_suppression_enabled,
             audio_engine,
             p2p: None,
             available_webcams,
@@ -2425,9 +2512,15 @@ impl EchoUiState {
             call_pill_last_status: String::new(),
             call_pill_last_title: String::new(),
             call_tile_anims: HashMap::new(),
+            call_mosaic_stage_id: container::Id::unique(),
+            last_mosaic_stage_rect: None,
             speaking_levels: HashMap::new(),
             call_pip: CallPipState::default(),
             call_fullscreen_video: None,
+            call_fs_zoom_spring: DampedSpring::new(0.0, SpringConfig::HERO_MORPH),
+            call_fs_closing: false,
+            call_fs_origin_rect: None,
+            call_fs_open_seq: 0,
             call_fullscreen_zoom: 1.0,
             call_fullscreen_pan_x: 0.0,
             call_fullscreen_pan_y: 0.0,
@@ -3191,6 +3284,7 @@ impl EchoUiState {
         !self.sidebar_spring.is_at_rest()
             || !self.inspector_spring.is_at_rest()
             || !self.modal_spring.is_at_rest()
+            || !self.nested_modal_spring.is_at_rest()
             || !self.lightbox_spring.is_at_rest()
             || !self.reply_banner_spring.is_at_rest()
             || !self.nav_pill_spring.is_at_rest()
@@ -3208,6 +3302,7 @@ impl EchoUiState {
             || !self.call_pill_shift_spring.is_at_rest()
             || !self.call_pill_drop_spring.is_at_rest()
             || !self.call_fs_banner_spring.is_at_rest()
+            || !self.call_fs_zoom_spring.is_at_rest()
             || !self.call_fs_top_chevron_spring.is_at_rest()
             || !self.call_dock_spring.is_at_rest()
             || !self.call_dock_chevron_spring.is_at_rest()
@@ -3270,6 +3365,17 @@ impl EchoUiState {
                 .active_friend_morph
                 .as_ref()
                 .is_some_and(|src| src.matches(section, user_id))
+    }
+
+    /// Returns `true` when the specific member row `user_id` inside `GroupInfoAndMembers`
+    /// is currently hidden in-place while its nested user profile modal is flying to/from center.
+    #[must_use]
+    pub fn is_nested_member_hidden(&self, user_id: &str) -> bool {
+        self.nested_member_hidden
+            && self
+                .nested_member_morph
+                .as_ref()
+                .is_some_and(|src| src.user_id == user_id)
     }
 
     /// Returns `true` when the floating active-call pill dock should keep animating (either live

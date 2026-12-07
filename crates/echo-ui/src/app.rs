@@ -57,9 +57,9 @@ use crate::state::{
     is_safe_inline_image_name, prepare_avatar_png_bytes, probe_hardware_devices,
     round_rgba_corners, ActiveCallDropdown, ActiveModal, CallPipState, CallSessionPhase,
     DecodedGifFrames, EchoUiState, FriendMorphSection, FriendMorphSource, ImageLightboxState,
-    LiveVideoFrame, ModalOriginRect, ModalSourceKind, PendingAuthChallenge, PendingCalendarSlide,
-    PendingChatSlide, PendingPaneSlide, SendingMessageAnimation, StagedAttachment,
-    MAX_ATTACHMENT_BYTES, TIMEOUT_LEVELS,
+    LiveVideoFrame, ModalOriginRect, ModalSourceKind, NestedMemberMorphSource,
+    PendingAuthChallenge, PendingCalendarSlide, PendingChatSlide, PendingPaneSlide,
+    SendingMessageAnimation, StagedAttachment, MAX_ATTACHMENT_BYTES, TIMEOUT_LEVELS,
 };
 use crate::theme::{
     acoustic_resonance_theme, modal_card_style, obsidian_backdrop_style,
@@ -79,7 +79,8 @@ use crate::views::media_overlay::{
     render_call_fullscreen_overlay, render_chat_autoscroll_overlay, render_image_lightbox,
 };
 use crate::views::modals::{
-    render_active_modal, render_context_menu_overlay, render_update_overlay,
+    render_active_modal, render_context_menu_overlay, render_nested_user_modal,
+    render_update_overlay,
 };
 use crate::views::sidebar::{render_sidebar, render_top_nav_island};
 use crate::views::spatial_room::{
@@ -638,6 +639,73 @@ impl EchoApp {
                     self.state.last_animation_instant = None;
                 }
             }
+            EchoUiMessage::NestedModalOriginBoundsReady(rect_opt) => {
+                if let Some((_, ref mut origin)) = self.state.pending_nested_modal_open {
+                    if let Some(r) = rect_opt {
+                        origin.x = r.x;
+                        origin.y = r.y;
+                        origin.width = r.width.max(32.0);
+                        origin.height = r.height.max(28.0);
+                    }
+                    self.state.nested_modal_origin = *origin;
+                }
+                if let Some(wid) = self.state.main_window_id {
+                    return window::screenshot(wid).map(EchoUiMessage::NestedModalBackdropCaptured);
+                }
+                return window::get_latest().then(|id_opt| match id_opt {
+                    Some(id) => {
+                        window::screenshot(id).map(EchoUiMessage::NestedModalBackdropCaptured)
+                    }
+                    None => Task::done(EchoUiMessage::NestedModalBlurReady(None)),
+                });
+            }
+            EchoUiMessage::NestedModalBackdropCaptured(shot) => {
+                let erase_origin =
+                    if let Some((user, origin)) = self.state.pending_nested_modal_open.take() {
+                        self.state.nested_modal_origin = origin;
+                        self.state.nested_member_hidden = true;
+                        self.state.nested_user_modal = Some(user);
+                        self.state.nested_modal_closing = false;
+                        self.state.nested_modal_spring =
+                            DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                        self.state.nested_modal_spring.set_target(1.0);
+                        self.state.last_animation_instant = None;
+                        Some((origin, shot.scale_factor))
+                    } else {
+                        Some((self.state.nested_modal_origin, shot.scale_factor))
+                    };
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            build_blurred_backdrop_levels(
+                                &shot.bytes,
+                                shot.size.width,
+                                shot.size.height,
+                                erase_origin,
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    },
+                    EchoUiMessage::NestedModalBlurReady,
+                );
+            }
+            EchoUiMessage::NestedModalBlurReady(levels_opt) => {
+                if self.state.nested_user_modal.is_some() {
+                    self.state.nested_modal_blur_levels = levels_opt;
+                } else if let Some((user, origin)) = self.state.pending_nested_modal_open.take() {
+                    self.state.nested_modal_blur_levels = levels_opt;
+                    self.state.nested_modal_origin = origin;
+                    self.state.nested_member_hidden = true;
+                    self.state.nested_user_modal = Some(user);
+                    self.state.nested_modal_closing = false;
+                    self.state.nested_modal_spring =
+                        DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                    self.state.nested_modal_spring.set_target(1.0);
+                    self.state.last_animation_instant = None;
+                }
+            }
             EchoUiMessage::ModalSurfaceClicked => {}
             EchoUiMessage::MediaUiTick => {
                 self.refresh_live_clock_and_calendar_rollover();
@@ -763,6 +831,24 @@ impl EchoApp {
                             && !self.state.avatar_handles.contains_key(&url)
                         {
                             tasks.push(spawn_download_avatar(self.state.api.clone(), url));
+                        }
+                    }
+                    if let Some(ref mut cur) = self.state.nested_user_modal {
+                        if cur.id == fresh.id && !self.state.nested_modal_closing {
+                            **cur = fresh.clone();
+                        }
+                    } else if let Some((ref mut cur, _)) = self.state.pending_nested_modal_open {
+                        if cur.id == fresh.id {
+                            **cur = fresh.clone();
+                        }
+                    }
+                    if let Some(ref mut src) = self.state.nested_member_morph {
+                        if src.user_id == fresh.id {
+                            if fresh.url_foto_perfil.is_some() {
+                                src.avatar_url = fresh.url_foto_perfil.clone();
+                            }
+                            src.status_id = fresh.estado_id.clone();
+                            src.status_label = fresh.estado_nombre.clone();
                         }
                     }
                     if let ActiveModal::UserProfile(ref mut cur) = self.state.active_modal {
@@ -984,7 +1070,19 @@ impl EchoApp {
                         }
                     }
                 }
+                self.state.call_fs_open_seq = self.state.call_fs_open_seq.wrapping_add(1);
+                let fs_seq = self.state.call_fs_open_seq;
+                let cached_origin = self
+                    .state
+                    .last_mosaic_stage_rect
+                    .and_then(|stage| self.call_fullscreen_tile_rect(&target, stage));
                 self.state.call_fullscreen_video = Some(target);
+                self.state.call_fs_closing = false;
+                self.state.call_fs_origin_rect = cached_origin;
+                self.state.call_fs_zoom_spring = DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                if cached_origin.is_some() {
+                    self.state.call_fs_zoom_spring.set_target(1.0);
+                }
                 self.state.call_fullscreen_zoom = 1.0;
                 self.state.call_fullscreen_pan_x = 0.0;
                 self.state.call_fullscreen_pan_y = 0.0;
@@ -1000,20 +1098,36 @@ impl EchoApp {
                 self.close_call_dropdown_immediate();
                 self.close_context_menu_immediate();
                 self.state.sync_screen_share_preview_mode();
+                return container::visible_bounds(self.state.call_mosaic_stage_id.clone())
+                    .map(move |r| EchoUiMessage::CallFullscreenStageBoundsReady(fs_seq, r));
+            }
+            EchoUiMessage::CallFullscreenStageBoundsReady(seq, rect_opt) => {
+                if let Some(r) = rect_opt {
+                    self.state.last_mosaic_stage_rect = Some(r);
+                }
+                if seq == self.state.call_fs_open_seq && !self.state.call_fs_closing {
+                    if let (Some(stage), Some(ref target)) =
+                        (rect_opt, &self.state.call_fullscreen_video)
+                    {
+                        self.state.call_fs_origin_rect =
+                            self.call_fullscreen_tile_rect(target, stage);
+                    }
+                    self.state.call_fs_zoom_spring.set_target(1.0);
+                    self.state.last_animation_instant = None;
+                }
             }
             EchoUiMessage::CloseCallVideoFullscreen => {
-                self.state.call_fullscreen_video = None;
-                self.state.call_fullscreen_zoom = 1.0;
-                self.state.call_fullscreen_pan_x = 0.0;
-                self.state.call_fullscreen_pan_y = 0.0;
-                self.state.call_fs_banner_visible = true;
-                self.state.call_fs_banner_spring =
-                    DampedSpring::new(1.0, SpringConfig::EDGE_BOUNCE);
-                self.state.call_fs_top_hover = false;
-                self.state.call_fs_top_chevron_spring =
-                    DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
-                self.state.call_pip.reset();
-                self.state.sync_screen_share_preview_mode();
+                if self.state.call_fullscreen_video.is_some() && !self.state.call_fs_closing {
+                    self.state.call_fs_closing = true;
+                    self.state.call_fs_zoom_spring.set_target(0.0);
+                    self.state
+                        .call_fs_banner_spring
+                        .set_config(SpringConfig::SIDEBAR_GLIDE);
+                    self.state.call_fs_banner_spring.set_target(0.0);
+                    self.state.call_fs_top_hover = false;
+                    self.state.call_fs_top_chevron_spring.set_target(0.0);
+                    self.state.last_animation_instant = None;
+                }
                 return self.exit_call_os_fullscreen_task();
             }
             EchoUiMessage::ZoomCallFullscreen(delta) => {
@@ -1400,6 +1514,7 @@ impl EchoApp {
                 self.state.last_animation_instant = None;
                 self.state.viewport.viewport_height_px = (height - 220.0).max(240.0);
                 self.state.last_composer_rect = None;
+                self.state.last_mosaic_stage_rect = None;
                 self.state.sending_flight = None;
                 self.sync_windows_ime_caret();
                 let is_now_overlay =
@@ -1437,6 +1552,20 @@ impl EchoApp {
                     self.state.active_friend_morph = None;
                     self.state.modal_spring = DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
                 }
+                self.state.nested_modal_spring.step(dt);
+                if self.state.nested_modal_closing
+                    && (self.state.nested_modal_spring.value() <= 0.002
+                        || self.state.nested_modal_spring.is_at_rest())
+                {
+                    self.state.nested_user_modal = None;
+                    self.state.nested_modal_closing = false;
+                    self.state.nested_modal_blur_levels = None;
+                    self.state.nested_member_hidden = false;
+                    self.state.nested_member_morph = None;
+                    self.state.modal_show_calendar = false;
+                    self.state.nested_modal_spring =
+                        DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                }
                 self.state.lightbox_spring.step(dt);
                 if self.state.lightbox_closing && self.state.lightbox_spring.value() <= 0.02 {
                     self.state.image_lightbox = None;
@@ -1456,6 +1585,25 @@ impl EchoApp {
                 self.state.call_pill_shift_spring.step(dt);
                 self.state.call_pill_drop_spring.step(dt);
                 self.state.call_fs_banner_spring.step(dt);
+                self.state.call_fs_zoom_spring.step(dt);
+                if self.state.call_fs_closing
+                    && (self.state.call_fs_zoom_spring.value() <= 0.004
+                        || self.state.call_fs_zoom_spring.is_at_rest())
+                {
+                    self.state.call_fullscreen_video = None;
+                    self.state.call_fs_closing = false;
+                    self.state.call_fs_origin_rect = None;
+                    self.state.call_fullscreen_zoom = 1.0;
+                    self.state.call_fullscreen_pan_x = 0.0;
+                    self.state.call_fullscreen_pan_y = 0.0;
+                    self.state.call_fs_banner_visible = true;
+                    self.state.call_fs_banner_spring =
+                        DampedSpring::new(1.0, SpringConfig::EDGE_BOUNCE);
+                    self.state.call_fs_zoom_spring =
+                        DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                    self.state.call_pip.reset();
+                    self.state.sync_screen_share_preview_mode();
+                }
                 self.state.call_fs_top_chevron_spring.step(dt);
                 self.state.call_dock_spring.step(dt);
                 self.state.call_dock_chevron_spring.step(dt);
@@ -1703,12 +1851,17 @@ impl EchoApp {
                         self.state.last_animation_instant = None;
                         return self.exit_call_os_fullscreen_task();
                     }
-                    self.state.call_fullscreen_video = None;
-                    self.state.call_fullscreen_zoom = 1.0;
-                    self.state.call_fullscreen_pan_x = 0.0;
-                    self.state.call_fullscreen_pan_y = 0.0;
-                    self.state.call_pip.reset();
-                    self.state.sync_screen_share_preview_mode();
+                    if !self.state.call_fs_closing {
+                        self.state.call_fs_closing = true;
+                        self.state.call_fs_zoom_spring.set_target(0.0);
+                        self.state
+                            .call_fs_banner_spring
+                            .set_config(SpringConfig::SIDEBAR_GLIDE);
+                        self.state.call_fs_banner_spring.set_target(0.0);
+                        self.state.call_fs_top_hover = false;
+                        self.state.call_fs_top_chevron_spring.set_target(0.0);
+                        self.state.last_animation_instant = None;
+                    }
                 } else if self.state.emoji_picker_open && !self.state.emoji_picker_closing {
                     self.close_emoji_picker_animated();
                 } else if self.state.chat_msg_search_open {
@@ -2168,6 +2321,9 @@ impl EchoApp {
         }
         if let Some(modal) = render_active_modal(&self.state) {
             layers.push(modal);
+        }
+        if let Some(nested_modal) = render_nested_user_modal(&self.state) {
+            layers.push(nested_modal);
         }
         if let Some(ctx) = render_context_menu_overlay(&self.state) {
             layers.push(ctx);
@@ -4370,6 +4526,12 @@ impl EchoApp {
         match message {
             EchoUiMessage::OpenMyProfileModal => {
                 self.close_context_menu_animated();
+                self.state.nested_user_modal = None;
+                self.state.nested_modal_closing = false;
+                self.state.nested_modal_blur_levels = None;
+                self.state.pending_nested_modal_open = None;
+                self.state.nested_member_hidden = false;
+                self.state.nested_member_morph = None;
                 self.state.profile_name_input = self.state.local_user.nombre.clone();
                 self.state.profile_handle_input = self.state.local_user.id_publico.clone();
                 self.state.profile_email_input = self.state.local_user.correo.clone();
@@ -4720,6 +4882,85 @@ impl EchoApp {
                 );
                 return Task::perform(
                     async move { api.inspect_user(&user_id).await },
+                    EchoUiMessage::UserInspectedResult,
+                );
+            }
+            EchoUiMessage::InspectGroupMemberUser(uid) => {
+                self.close_context_menu_animated();
+                let part_opt = self
+                    .state
+                    .participantes
+                    .iter()
+                    .find(|p| p.usuario.id == uid)
+                    .cloned();
+                let api = self.state.api.clone();
+                if let Some(part) = part_opt {
+                    let is_self = part.usuario.id == self.state.local_user.id;
+                    let in_active_call = self
+                        .state
+                        .spatial_avatars
+                        .iter()
+                        .any(|a| a.user_id == part.usuario.id)
+                        && self.state.call_context_conv_id() == self.state.active_conversacion_id;
+                    let display_name = if is_self {
+                        format!("{} (Tú)", part.usuario.nombre)
+                    } else {
+                        part.usuario.nombre.clone()
+                    };
+                    let morph_src = NestedMemberMorphSource {
+                        user_id: part.usuario.id.clone(),
+                        display_name,
+                        handle: part.usuario.id_publico.clone(),
+                        role_label: part.rol_nombre.clone(),
+                        status_id: part.usuario.estado_id.clone(),
+                        status_label: part.usuario.estado_nombre.clone(),
+                        role_level: part.nivel_rol(),
+                        avatar_url: part.usuario.url_foto_perfil.clone(),
+                        initials: part.usuario.initials(),
+                        in_active_call,
+                    };
+
+                    let mut tasks = Vec::new();
+                    if let Some(url) = part.usuario.url_foto_perfil.clone() {
+                        if url.starts_with("/api/v1/avatars/")
+                            && !self.state.avatar_handles.contains_key(&url)
+                        {
+                            tasks.push(spawn_download_avatar(self.state.api.clone(), url));
+                        }
+                    }
+
+                    let row_cid = morph_src.container_id();
+                    self.state.nested_member_morph = Some(morph_src);
+                    self.state.nested_member_hidden = false;
+                    self.state.modal_show_calendar = false;
+                    self.state.modal_cal_year = self.state.now.year();
+                    self.state.modal_cal_month = self.state.now.month();
+                    self.state.modal_cal_day = self.state.now.day();
+
+                    let fallback_origin = self.clicked_origin(
+                        self.state.window_width * 0.45,
+                        self.state.window_height * 0.45,
+                        240.0,
+                        40.0,
+                        8.0,
+                        ModalSourceKind::GroupMemberRow,
+                    );
+                    self.state.pending_nested_modal_open =
+                        Some((Box::new(part.usuario), fallback_origin));
+
+                    tasks.push(
+                        container::visible_bounds(row_cid)
+                            .map(EchoUiMessage::NestedModalOriginBoundsReady),
+                    );
+                    tasks.push(Task::perform(
+                        async move { api.inspect_user(&uid).await },
+                        EchoUiMessage::UserInspectedRefreshResult,
+                    ));
+                    return Task::batch(tasks);
+                }
+
+                return Task::perform(
+                    async move { api.inspect_user(&uid).await },
                     EchoUiMessage::UserInspectedResult,
                 );
             }
@@ -5278,7 +5519,7 @@ impl EchoApp {
                 );
             }
             EchoUiMessage::OpenFriendDirectChat(friend_uid) => {
-                self.close_modal_animated();
+                self.close_all_modals_animated();
                 self.close_context_menu_animated();
                 return self.open_or_create_friend_dm(&friend_uid);
             }
@@ -5319,6 +5560,7 @@ impl EchoApp {
                     self.state.audio_engine.set_mic_gain_pct(clamped);
                     save_audio_prefs_async(AudioPrefs {
                         mic_volume_pct: clamped,
+                        noise_suppression_enabled: self.state.noise_suppression_enabled,
                     });
                 }
                 if let Some(peer) = self
@@ -5330,6 +5572,16 @@ impl EchoApp {
                     peer.volume_pct = clamped;
                 }
                 self.refresh_audio_mixer_gains();
+            }
+            EchoUiMessage::ToggleNoiseSuppression => {
+                self.state.noise_suppression_enabled = !self.state.noise_suppression_enabled;
+                self.state
+                    .audio_engine
+                    .set_noise_suppression_enabled(self.state.noise_suppression_enabled);
+                save_audio_prefs_async(AudioPrefs {
+                    mic_volume_pct: self.state.mic_volume_pct,
+                    noise_suppression_enabled: self.state.noise_suppression_enabled,
+                });
             }
             EchoUiMessage::MoveSpatialAvatarTo { x, z } => {
                 self.state.ensure_local_call_participant();
@@ -6244,7 +6496,9 @@ impl EchoApp {
                 .active_friend_morph
                 .as_ref()
                 .map(FriendMorphSource::container_id),
-            ModalSourceKind::ExternalContact | ModalSourceKind::None => None,
+            ModalSourceKind::GroupMemberRow
+            | ModalSourceKind::ExternalContact
+            | ModalSourceKind::None => None,
         };
 
         self.state.pending_modal_open = Some((modal, fallback_origin));
@@ -6257,6 +6511,49 @@ impl EchoApp {
     }
 
     fn close_modal_animated(&mut self) {
+        // If a nested UserProfile modal is open on top of GroupInfoAndMembers, close ONLY the
+        // nested modal with its reverse hero-morph back into the member row while keeping
+        // GroupInfoAndMembers open underneath!
+        if self.state.pending_nested_modal_open.take().is_some()
+            && self.state.nested_user_modal.is_none()
+        {
+            self.state.nested_member_hidden = false;
+            self.state.nested_member_morph = None;
+            return;
+        }
+        if self.state.nested_user_modal.is_some() {
+            if !self.state.nested_modal_closing {
+                self.state.nested_modal_closing = true;
+                self.state.nested_modal_spring.set_target(0.0);
+                self.state.last_animation_instant = None;
+            }
+            return;
+        }
+        if self.state.pending_modal_open.take().is_some()
+            && matches!(self.state.active_modal, ActiveModal::None)
+        {
+            self.state.hidden_morph_source = ModalSourceKind::None;
+            self.state.active_friend_morph = None;
+        }
+        if !matches!(self.state.active_modal, ActiveModal::None) {
+            self.state.modal_closing = true;
+            self.state.modal_spring.set_target(0.0);
+            self.state.last_animation_instant = None;
+        }
+    }
+
+    fn close_all_modals_animated(&mut self) {
+        if self.state.pending_nested_modal_open.take().is_some()
+            && self.state.nested_user_modal.is_none()
+        {
+            self.state.nested_member_hidden = false;
+            self.state.nested_member_morph = None;
+        }
+        if self.state.nested_user_modal.is_some() {
+            self.state.nested_modal_closing = true;
+            self.state.nested_modal_spring.set_target(0.0);
+            self.state.last_animation_instant = None;
+        }
         if self.state.pending_modal_open.take().is_some()
             && matches!(self.state.active_modal, ActiveModal::None)
         {
@@ -6865,6 +7162,35 @@ impl EchoApp {
                 None => Task::none(),
             })
         }
+    }
+
+    fn call_fullscreen_tile_rect(
+        &self,
+        target: &crate::state::CallFullscreenTarget,
+        stage: iced::Rectangle,
+    ) -> Option<iced::Rectangle> {
+        let key: Cow<'_, str> = match target {
+            crate::state::CallFullscreenTarget::LocalScreen => Cow::Borrowed("__screen_local__"),
+            crate::state::CallFullscreenTarget::RemoteScreen(uid) => {
+                Cow::Owned(format!("__screen_{uid}__"))
+            }
+            crate::state::CallFullscreenTarget::LocalWebcam => {
+                if self.state.local_user.id.is_empty() {
+                    Cow::Borrowed("__local_preview__")
+                } else {
+                    Cow::Borrowed(self.state.local_user.id.as_str())
+                }
+            }
+            crate::state::CallFullscreenTarget::RemoteWebcam(uid) => Cow::Borrowed(uid.as_str()),
+        };
+        let norm = self.state.call_tile_anims.get(key.as_ref())?.current_rect();
+        let gap = 10.0_f32;
+        Some(iced::Rectangle {
+            x: stage.x + norm.x * stage.width + gap * 0.5,
+            y: stage.y + norm.y * stage.height + gap * 0.5,
+            width: (norm.width * stage.width - gap).max(48.0),
+            height: (norm.height * stage.height - gap).max(48.0),
+        })
     }
 
     fn exit_call_os_fullscreen_task(&mut self) -> Task<EchoUiMessage> {

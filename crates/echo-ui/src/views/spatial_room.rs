@@ -836,7 +836,11 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
         ));
     }
 
-    AnimatedMosaicLayout::new(items, 10.0).into()
+    container(AnimatedMosaicLayout::new(items, 10.0))
+        .id(state.call_mosaic_stage_id.clone())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2127,6 +2131,51 @@ pub fn render_active_call_dropdown_overlay(
                     .width(Length::Fill)
                     .clip(true)
                     .style(call_dock_group_style),
+                );
+                let ns_on = state.noise_suppression_enabled;
+                col = col.push(
+                    button(
+                        row![
+                            Icon::Shield.view(
+                                13.0,
+                                if ns_on {
+                                    ACCENT_EMERALD_SYNC
+                                } else {
+                                    TEXT_ZINC_500
+                                }
+                            ),
+                            Space::with_width(8),
+                            column![
+                                text("Supresión de ruido").size(11).color(TEXT_PRIMARY),
+                                text(if ns_on {
+                                    "Filtra teclado y fondo sin cortar tu voz"
+                                } else {
+                                    "Desactivada · Micrófono directo sin filtro"
+                                })
+                                .size(10)
+                                .color(TEXT_MUTED),
+                            ]
+                            .spacing(1),
+                            Space::with_width(Length::Fill),
+                            container(
+                                text(if ns_on { "ON" } else { "OFF" }).size(10).color(
+                                    if ns_on {
+                                        ACCENT_EMERALD_SYNC
+                                    } else {
+                                        TEXT_ZINC_500
+                                    }
+                                ),
+                            )
+                            .padding([3, 8])
+                            .clip(true)
+                            .style(active_resonance_badge_style),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 9])
+                    .width(Length::Fill)
+                    .style(call_dropdown_option_style(ns_on, ACCENT_EMERALD_SYNC))
+                    .on_press(EchoUiMessage::ToggleNoiseSuppression),
                 );
                 col = col.push(horizontal_rule(1).style(subtle_rule_style));
                 col = col.push(dropdown_option_row(

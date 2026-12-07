@@ -18,7 +18,7 @@ use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
 use crate::state::{
     format_file_size, ActiveModal, CallSessionPhase, DayAvailabilityStatus, EchoUiState,
-    ModalSourceKind, TIMEOUT_LEVELS,
+    ModalSourceKind, NestedMemberMorphSource, TIMEOUT_LEVELS,
 };
 use crate::theme::{
     active_resonance_badge_style, amber_pill_button_style, avatar_circle_style, composite_over,
@@ -78,7 +78,9 @@ pub fn render_active_modal(state: &EchoUiState) -> Option<Element<'_, EchoUiMess
             (metrics.modal_scroll_height(240.0) + 275.0).min(max_modal_h),
         ),
         ActiveModal::GroupInfoAndMembers => {
-            let show_cal = state.modal_show_calendar;
+            let show_cal = state.modal_show_calendar
+                && state.nested_user_modal.is_none()
+                && state.pending_nested_modal_open.is_none();
             let w = if show_cal { 740.0 } else { 640.0 };
             let h = if show_cal {
                 metrics.modal_scroll_height(265.0) + 275.0
@@ -224,6 +226,257 @@ pub fn render_active_modal(state: &EchoUiState) -> Option<Element<'_, EchoUiMess
             .height(Length::Fill)
             .into(),
     )
+}
+
+/// Renders the nested User Profile modal layered ON TOP of an open `GroupInfoAndMembers` modal
+/// with pixel-exact shared-element hero-morph from the clicked member row and back into it!
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn render_nested_user_modal(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
+    let user = state.nested_user_modal.as_ref()?;
+    let anim_t = state.nested_modal_spring.value().clamp(0.0, 1.0);
+    if anim_t <= 0.001 && state.nested_modal_closing {
+        return None;
+    }
+
+    let metrics = state.responsive();
+    let win_w = state.window_width.max(360.0);
+    let win_h = state.window_height.max(300.0);
+    let max_modal_h = (win_h - 48.0).max(260.0);
+
+    let show_cal = user.id != state.local_user.id && state.modal_show_calendar;
+    let (end_w, end_h) = if show_cal {
+        (
+            metrics.modal_width(720.0),
+            (metrics.modal_scroll_height(265.0) + 255.0).min(max_modal_h),
+        )
+    } else {
+        (metrics.modal_width(460.0), 380.0_f32.min(max_modal_h))
+    };
+
+    let origin = state.nested_modal_origin;
+    let end_left = ((win_w - end_w) * 0.5).max(8.0);
+    let end_top = ((win_h - end_h) * 0.5).max(8.0);
+
+    let cur_left = origin.x + (end_left - origin.x) * anim_t;
+    let cur_top = origin.y + (end_top - origin.y) * anim_t;
+    let cur_w = (origin.width + (end_w - origin.width) * anim_t).max(32.0);
+    let cur_h = (origin.height + (end_h - origin.height) * anim_t).max(28.0);
+    let cur_radius = origin.radius + (24.0 - origin.radius) * anim_t;
+
+    let mut bg_layers: Vec<Element<'_, EchoUiMessage>> = Vec::with_capacity(3);
+    if let Some(ref levels) = state.nested_modal_blur_levels {
+        let stage = anim_t * 4.0;
+        if stage < 1.0 {
+            bg_layers.push(
+                iced_image(levels[0].clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Fill)
+                    .opacity(stage.clamp(0.0, 1.0))
+                    .into(),
+            );
+        } else if stage < 2.0 {
+            bg_layers.push(
+                iced_image(levels[0].clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Fill)
+                    .into(),
+            );
+            bg_layers.push(
+                iced_image(levels[1].clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Fill)
+                    .opacity((stage - 1.0).clamp(0.0, 1.0))
+                    .into(),
+            );
+        } else if stage < 3.0 {
+            bg_layers.push(
+                iced_image(levels[1].clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Fill)
+                    .into(),
+            );
+            bg_layers.push(
+                iced_image(levels[2].clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Fill)
+                    .opacity((stage - 2.0).clamp(0.0, 1.0))
+                    .into(),
+            );
+        } else {
+            bg_layers.push(
+                iced_image(levels[2].clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Fill)
+                    .into(),
+            );
+            bg_layers.push(
+                iced_image(levels[3].clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Fill)
+                    .opacity((stage - 3.0).clamp(0.0, 1.0))
+                    .into(),
+            );
+        }
+    }
+
+    bg_layers.push(
+        container(Space::new(Length::Fill, Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(modal_dim_30pct_style(anim_t))
+            .into(),
+    );
+
+    let backdrop = mouse_area(
+        stack(bg_layers)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(EchoUiMessage::CloseModal);
+
+    let inner_card: Element<'_, EchoUiMessage> = if anim_t < 0.24 {
+        render_nested_member_origin_pill(state, user, cur_w, cur_h, cur_radius, anim_t)
+    } else {
+        render_user_profile_modal(state, user, cur_w, cur_h, cur_radius, anim_t)
+    };
+
+    let interactive_card = mouse_area(inner_card).on_press(EchoUiMessage::ModalSurfaceClicked);
+
+    let positioned_card = container(interactive_card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top: cur_top,
+            left: cur_left,
+            right: 0.0,
+            bottom: 0.0,
+        })
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Start);
+
+    Some(
+        stack![backdrop, positioned_card]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    )
+}
+
+/// Renders a 1:1 pixel-matched replica of the hidden member row inside `GroupInfoAndMembers`
+/// during the first/last 24% of the nested profile modal flight for zero pop or offset.
+fn render_nested_member_origin_pill<'a>(
+    state: &'a EchoUiState,
+    user: &'a UsuarioRecord,
+    cur_w: f32,
+    cur_h: f32,
+    cur_radius: f32,
+    anim_t: f32,
+) -> Element<'a, EchoUiMessage> {
+    if let Some(src) = state.nested_member_morph.as_ref() {
+        let role_icon = match src.role_level {
+            RolGrupoNivel::Propietario => Icon::Crown.view(13.0, ACCENT_HARMONIC_AMBER),
+            RolGrupoNivel::Admin => Icon::Shield.view(13.0, ACCENT_RESONANCE_CYAN),
+            RolGrupoNivel::Miembro => Icon::User.view(13.0, TEXT_ZINC_500),
+        };
+        let mut name_line = row![
+            role_icon,
+            Space::with_width(5),
+            text(&src.display_name)
+                .size(13)
+                .color(TEXT_PRIMARY)
+                .wrapping(text::Wrapping::None),
+        ]
+        .align_y(Alignment::Center);
+
+        if src.in_active_call {
+            name_line = name_line.push(Space::with_width(7)).push(
+                container(Space::new(Length::Fixed(7.0), Length::Fixed(7.0)))
+                    .clip(true)
+                    .style(|_theme: &iced::Theme| container::Style {
+                        background: Some(iced::Background::Color(ACCENT_EMERALD_SYNC)),
+                        border: iced::Border {
+                            radius: 999.0.into(),
+                            ..iced::Border::default()
+                        },
+                        ..container::Style::default()
+                    }),
+            );
+        }
+
+        container(
+            row![
+                crate::views::render_user_avatar(
+                    state,
+                    src.avatar_url.as_deref(),
+                    src.initials.clone(),
+                    32.0,
+                    11,
+                ),
+                Space::with_width(10),
+                column![
+                    name_line,
+                    text(format!(
+                        "@{} • {} • {}",
+                        src.handle, src.role_label, src.status_label
+                    ))
+                    .size(11)
+                    .color(status_dot_color(&src.status_id))
+                    .wrapping(text::Wrapping::None),
+                ]
+                .spacing(1),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([2, 4])
+        .width(Length::Fixed(cur_w))
+        .height(Length::Fixed(cur_h))
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Center)
+        .clip(true)
+        .style(modal_card_morph_style_ex(anim_t, cur_radius, true))
+        .into()
+    } else {
+        container(
+            row![
+                crate::views::render_user_avatar(
+                    state,
+                    user.url_foto_perfil.as_deref(),
+                    user.initials(),
+                    32.0,
+                    11,
+                ),
+                Space::with_width(10),
+                column![
+                    text(&user.nombre)
+                        .size(13)
+                        .color(TEXT_PRIMARY)
+                        .wrapping(text::Wrapping::None),
+                    text(format!("@{}", user.id_publico))
+                        .size(11)
+                        .color(ACCENT_RESONANCE_CYAN)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .spacing(1),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([2, 4])
+        .width(Length::Fixed(cur_w))
+        .height(Length::Fixed(cur_h))
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Center)
+        .clip(true)
+        .style(modal_card_morph_style_ex(anim_t, cur_radius, true))
+        .into()
+    }
 }
 
 /// Renders a 1:1 pixel-matched visual replica of the exact hidden source widget during the
@@ -1222,6 +1475,20 @@ fn render_call_participant_context_menu<'a>(
             .width(Length::Fill)
             .clip(true)
             .style(resonance_card_style),
+            context_menu_item(
+                Icon::Shield,
+                if state.noise_suppression_enabled {
+                    ACCENT_EMERALD_SYNC
+                } else {
+                    TEXT_ZINC_500
+                },
+                if state.noise_suppression_enabled {
+                    "Supresión de ruido: Activada"
+                } else {
+                    "Supresión de ruido: Desactivada"
+                },
+                EchoUiMessage::ToggleNoiseSuppression,
+            ),
             context_menu_item(
                 if peer_is_muted {
                     Icon::Mic
@@ -2378,37 +2645,55 @@ fn render_group_info_modal(
             );
         }
 
-        let mut item_row = row![
-            button(
-                row![
-                    crate::views::render_user_avatar(
-                        state,
-                        part.usuario.url_foto_perfil.as_deref(),
-                        part.usuario.initials(),
-                        32.0,
-                        11,
-                    ),
-                    Space::with_width(10),
-                    column![
-                        name_line,
-                        text(format!(
-                            "@{} • {} • {}",
-                            part.usuario.id_publico, part.rol_nombre, part.usuario.estado_nombre
-                        ))
-                        .size(11)
-                        .color(dot_color),
-                    ]
-                    .spacing(1),
-                ]
-                .align_y(Alignment::Center)
-            )
-            .padding([2, 4])
-            .style(ghost_text_button_style)
-            .on_press(EchoUiMessage::InspectUserById(part.usuario.id.clone())),
-            Space::with_width(Length::Fill),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let member_cid = NestedMemberMorphSource::container_id_for(&part.usuario.id);
+        let member_btn: Element<'_, EchoUiMessage> =
+            if state.is_nested_member_hidden(&part.usuario.id) {
+                container(Space::new(
+                    Length::Fixed(state.nested_modal_origin.width.max(40.0)),
+                    Length::Fixed(state.nested_modal_origin.height.max(36.0)),
+                ))
+                .id(member_cid)
+                .into()
+            } else {
+                container(
+                    button(
+                        row![
+                            crate::views::render_user_avatar(
+                                state,
+                                part.usuario.url_foto_perfil.as_deref(),
+                                part.usuario.initials(),
+                                32.0,
+                                11,
+                            ),
+                            Space::with_width(10),
+                            column![
+                                name_line,
+                                text(format!(
+                                    "@{} • {} • {}",
+                                    part.usuario.id_publico,
+                                    part.rol_nombre,
+                                    part.usuario.estado_nombre
+                                ))
+                                .size(11)
+                                .color(dot_color),
+                            ]
+                            .spacing(1),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([2, 4])
+                    .style(ghost_text_button_style)
+                    .on_press(EchoUiMessage::InspectGroupMemberUser(
+                        part.usuario.id.clone(),
+                    )),
+                )
+                .id(member_cid)
+                .into()
+            };
+
+        let mut item_row = row![member_btn, Space::with_width(Length::Fill),]
+            .spacing(6)
+            .align_y(Alignment::Center);
 
         if is_group && !is_self {
             if my_role.can_promote_to_admin(target_role) {
@@ -2591,7 +2876,9 @@ fn render_group_info_modal(
                 .on_press(EchoUiMessage::CloseModal),
         );
 
-    let show_cal = state.modal_show_calendar;
+    let show_cal = state.modal_show_calendar
+        && state.nested_user_modal.is_none()
+        && state.pending_nested_modal_open.is_none();
 
     let tab_bar = row![
         button(

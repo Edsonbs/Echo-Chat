@@ -85,16 +85,24 @@ pub struct AudioPrefs {
     /// Local user microphone transmit volume percentage (`0.0..=200.0`, default `100.0`).
     #[serde(default = "default_mic_volume_pct")]
     pub mic_volume_pct: f32,
+    /// Whether intelligent neural noise suppression (RNNoise GRU) is enabled (`true` by default).
+    #[serde(default = "default_noise_suppression_enabled")]
+    pub noise_suppression_enabled: bool,
 }
 
 const fn default_mic_volume_pct() -> f32 {
     100.0
 }
 
+const fn default_noise_suppression_enabled() -> bool {
+    true
+}
+
 impl Default for AudioPrefs {
     fn default() -> Self {
         Self {
             mic_volume_pct: default_mic_volume_pct(),
+            noise_suppression_enabled: default_noise_suppression_enabled(),
         }
     }
 }

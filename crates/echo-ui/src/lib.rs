@@ -173,6 +173,8 @@ mod tests {
     #[test]
     fn composer_detects_at_mention_query_for_autocomplete_popup() {
         let mut state = crate::state::EchoUiState::new_boot();
+        state.todos_usuarios.clear();
+        state.participantes.clear();
         state.todos_usuarios.push(echo_storage::models::UsuarioRecord {
             id: "usr_test_elena".to_owned(),
             nombre: "Elena".to_owned(),
