@@ -999,6 +999,43 @@ pub fn emerald_pill_button_style(_theme: &Theme, status: button::Status) -> butt
     }
 }
 
+/// High-contrast vibrant emerald pill button replacing separate Voice + Video call icons whenever
+/// a conversation (group or 1-on-1 DM) already has an active call (`"Unirse"` / `"En llamada"`).
+#[must_use]
+pub fn join_call_green_pill_button_style(
+    already_in_call: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, border_col, text_col) = if already_in_call {
+            let b = composite_over(ISLAND_SURFACE, ACCENT_EMERALD_SYNC, if hovered { 0.34 } else { 0.24 });
+            (
+                b,
+                composite_over(b, ACCENT_EMERALD_SYNC, 0.72),
+                Color::from_rgb(0.655, 0.953, 0.816),
+            )
+        } else {
+            let base = Color::from_rgb(0.055, 0.625, 0.435);
+            let b = if hovered {
+                Color::from_rgb(0.075, 0.725, 0.510)
+            } else {
+                base
+            };
+            (b, Color::from_rgba(0.655, 0.953, 0.816, 0.50), Color::WHITE)
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: text_col,
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
 /// Amber/yellow pill button for partially-busy calendar days (`radius: 10px`).
 #[must_use]
 pub fn amber_pill_button_style(_theme: &Theme, status: button::Status) -> button::Style {

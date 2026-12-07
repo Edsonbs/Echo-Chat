@@ -589,10 +589,17 @@ pub enum EchoUiMessage {
     PollRealtimeTick,
 
     // ---------------- REAL P2P CALLS, RINGTONE, WEBCAM & SCREEN SHARE ----------------
-    /// Initiates an outgoing voice or video call in the active conversation (rings remote participants).
+    /// Initiates an outgoing voice or video call in the active conversation (rings remote participants),
+    /// or automatically joins the existing active call if one is already running in that conversation.
     StartOutgoingCall {
         /// `true` for video call, `false` for audio-only call.
         with_video: bool,
+    },
+    /// Joins the single ongoing active call in `conversacion_id` without creating a second call
+    /// or re-ringing existing participants (unified green "Unirse" button in groups & 1-on-1 DMs).
+    JoinExistingCall {
+        /// Conversation ID containing the active call to join.
+        conversacion_id: String,
     },
     /// Accepts an incoming ringing call, stops the ringtone, and starts direct P2P media.
     AcceptIncomingCall,

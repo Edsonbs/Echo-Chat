@@ -125,6 +125,26 @@ pub struct ExpulsionTemporalDto {
     pub segundos_restantes: u64,
 }
 
+/// Summary of a user currently connected inside an active voice/video call room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallParticipantSummaryDto {
+    pub user_id: String,
+    pub nombre: String,
+    pub id_publico: String,
+    pub url_foto_perfil: Option<String>,
+}
+
+/// Authoritative server snapshot of the single active call room for a conversation (1-on-1 or group).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCallRoomDto {
+    pub call_id: String,
+    pub conversacion_id: String,
+    pub initiator_id: String,
+    pub with_video: bool,
+    pub audio_mode: String,
+    pub participants: Vec<CallParticipantSummaryDto>,
+}
+
 /// Complete workspace snapshot returned by `GET /api/v1/sync` (minimizes roundtrips on slow networks).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceSnapshotDto {
@@ -139,6 +159,8 @@ pub struct WorkspaceSnapshotDto {
     pub proveedores_calendario: Vec<ProveedorCalendarioDto>,
     #[serde(default)]
     pub expulsiones_activas: Vec<ExpulsionTemporalDto>,
+    #[serde(default)]
+    pub llamadas_activas: Vec<ActiveCallRoomDto>,
     #[serde(default)]
     pub server_date: String,
 }
@@ -318,6 +340,20 @@ pub enum WsPacket {
         user_name: String,
         user_handle: String,
         user_avatar: Option<String>,
+    },
+    /// Client -> Server: explicitly join the single active call room in `conversacion_id`
+    /// without starting a new call or re-ringing existing participants.
+    CallJoin {
+        call_id: String,
+        conversacion_id: String,
+        #[serde(default)]
+        with_video: bool,
+    },
+    /// Server -> Client: authoritative single-call room snapshot for `conversacion_id`
+    /// (`room: None` when the call has ended and zero participants remain).
+    CallRoomState {
+        conversacion_id: String,
+        room: Option<ActiveCallRoomDto>,
     },
     /// Client <-> Server: decline an incoming call.
     CallReject {

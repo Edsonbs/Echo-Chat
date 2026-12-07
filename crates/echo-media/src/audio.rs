@@ -864,6 +864,7 @@ struct SharedAudioState {
 }
 
 /// Thread-safe handle to the background native `cpal` Hi-Fi audio engine.
+#[derive(Clone)]
 pub struct AudioEngineHandle {
     shared: Arc<SharedAudioState>,
 }

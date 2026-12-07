@@ -234,8 +234,12 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         .or_else(|| state.active_conversacion());
     let conv_title = call_conv.map_or("Sala de Llamada", |c| c.titulo.as_str());
     let conv_photo = call_conv.and_then(|c| c.url_foto.as_deref());
-    let duration_label = state.call_duration_label();
     let is_call_live = matches!(state.call_phase, CallSessionPhase::Active { .. });
+    let duration_label = if is_call_live && state.spatial_avatars.len() <= 1 {
+        format!("{} · Esperando participantes", state.call_duration_label())
+    } else {
+        state.call_duration_label()
+    };
     let initials: String = conv_title
         .split_whitespace()
         .filter(|w| w.chars().any(char::is_alphanumeric))
@@ -1765,6 +1769,24 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         .padding([10, 16])
         .style(call_quick_action_button_style(CallActionTone::Crimson))
         .on_press(EchoUiMessage::HangupActiveCall)
+        .into()
+    } else if state
+        .active_call_for_conv(&state.active_conversacion_id)
+        .is_some()
+    {
+        button(
+            row![
+                Icon::Phone.view(16.0, ACCENT_EMERALD_SYNC),
+                Space::with_width(6),
+                text("Unirse").size(12).color(ACCENT_EMERALD_SYNC),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 16])
+        .style(call_quick_action_button_style(CallActionTone::Emerald))
+        .on_press(EchoUiMessage::JoinExistingCall {
+            conversacion_id: state.active_conversacion_id.clone(),
+        })
         .into()
     } else {
         button(

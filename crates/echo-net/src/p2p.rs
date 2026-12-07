@@ -1,13 +1,13 @@
-//! Direct Peer-to-Peer (P2P) UDP Media Transport with RFC 5389 STUN NAT traversal,
-//! UDP Hole Punching, 8 MB/4 MB OS socket buffers (`SO_RCVBUF`/`SO_SNDBUF`), leaky-bucket
+//! Direct Peer-to-Peer (P2P) UDP Media Transport with multi-server RFC 5389 STUN + Symmetric
+//! NAT detection, rapid UDP Hole Punching + sequential port prediction, automatic zero-knowledge
+//! E2EE binary audio relay fallback (24 kHz IMA-ADPCM over `/ws` ONLY for Symmetric NAT / CGNAT
+//! peer pairs whose direct UDP path cannot punch), 8 MB/4 MB OS socket buffers, leaky-bucket
 //! packet pacing, sliding-window frame reassembly, active NACK fast retransmission + PLI
-//! keyframe recovery, hardware decoder capability negotiation, live network telemetry,
+//! keyframe recovery, zero-hop real-time audio/video RX callbacks, live network telemetry,
 //! and End-to-End Encryption (**X25519 ECDH + ChaCha20-Poly1305 AEAD**).
-//!
-//! Zero audio, webcam, or screen-share bytes EVER pass through the signaling server!
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -41,11 +41,32 @@ pub const PKT_SCREEN_PLI: u8 = 0x09;
 /// P2P Negative Acknowledgement requesting fast retransmission of specific missing UDP chunks
 /// (`[frame_id: u32 le][count: u8][chunk_idx_0: u16 le]...`).
 pub const PKT_SCREEN_NACK: u8 = 0x0A;
+/// Compact 24 kHz IMA-ADPCM voice packet (used for automatic zero-knowledge E2EE relay fallback).
+pub const PKT_AUDIO_ADPCM: u8 = 0x0B;
+
+/// Magic byte identifying Echo zero-knowledge E2EE binary call-relay frames on `/ws`.
+pub const E2EE_RELAY_MAGIC: u8 = 0xEC;
+/// Kind byte identifying an E2EE peer media datagram forwarded between verified room peers.
+pub const E2EE_RELAY_KIND_MEDIA: u8 = 0x01;
 
 /// Maximum unencrypted video chunk payload per UDP datagram (MTU-safe even over PPPoE/VPN).
 const MAX_VIDEO_CHUNK_BYTES: usize = 1_200;
 /// Maximum unencrypted audio bytes per UDP datagram (strictly MTU-safe).
 const MAX_AUDIO_DATAGRAM_BYTES: usize = 1_200;
+/// Maximum wire length of an E2EE binary relay frame sent over `/ws`.
+const MAX_RELAY_WIRE_BYTES: usize = 2_048;
+/// Target sample rate for compact IMA-ADPCM E2EE relayed voice (24 kHz = crisp 12 kHz voice bandwidth).
+const RELAY_VOICE_SAMPLE_RATE_HZ: u32 = 24_000;
+/// 20 ms block size at 24 kHz (`480` samples -> 50 pkt/s, ~15 KB/s including AEAD & framing).
+const RELAY_VOICE_BLOCK_SAMPLES: usize = 480;
+/// Direct UDP route is considered healthy while verified RX packets arrive within this window.
+const UDP_HEALTHY_TIMEOUT: Duration = Duration::from_secs(6);
+/// Relayed route is considered healthy while E2EE relayed RX packets arrive within this window.
+const RELAY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(8);
+/// Grace period attempting pure direct UDP hole punching before activating E2EE relay (Cone NAT).
+const RELAY_FALLBACK_GRACE_CONE: Duration = Duration::from_millis(1_800);
+/// Short grace period when local NAT was detected as Symmetric NAT (fast seamless failover!).
+const RELAY_FALLBACK_GRACE_SYMMETRIC: Duration = Duration::from_millis(600);
 /// Target OS UDP receive socket buffer (8 MB — prevents kernel drops on 1440p/Ultrawide IDR keyframes).
 const UDP_RECV_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// Target OS UDP send socket buffer (4 MB — absorbs high-bitrate IDR bursts cleanly).
@@ -62,6 +83,28 @@ pub type ScreenFrameRxSink = Arc<dyn Fn(String, Vec<u8>) + Send + Sync>;
 /// Direct zero-hop callback invoked on `echo-p2p-rx` when a remote viewer requests an immediate
 /// IDR keyframe (`PKT_SCREEN_PLI`) or codec step-down.
 pub type ScreenPliRxSink = Arc<dyn Fn() + Send + Sync>;
+
+/// Direct zero-hop callback invoked on `echo-p2p-rx` or `echo-ws-client` as soon as decrypted
+/// mono PCM voice arrives (`user_id`, `sample_rate_hz`, `samples`), eliminating UI-thread jitter!
+pub type AudioFrameRxSink = Arc<dyn Fn(&str, u32, &[f32]) + Send + Sync>;
+
+/// Direct zero-hop callback invoked on `echo-p2p-rx` when spatial screen-share audio arrives.
+pub type ScreenAudioRxSink = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
+
+/// Outbound callback emitting an opaque zero-knowledge E2EE binary relay frame to `/ws`
+/// (ONLY invoked for peer pairs whose direct UDP path is blocked by Symmetric NAT / CGNAT).
+pub type RelayTxSink = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
+/// Live transport path status for one remote peer in a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerTransportStatus {
+    /// Direct encrypted UDP P2P path verified and healthy (0 bytes on server).
+    DirectUdp,
+    /// Automatic zero-knowledge E2EE binary voice relay active over `/ws` (NAT/CGNAT fallback).
+    RelayedE2ee,
+    /// Initial handshake / hole punching in progress.
+    Connecting,
+}
 
 /// Live real-time P2P screen-share transport telemetry (powers the optional "Stats for Nerds" overlay).
 #[derive(Debug, Clone, Copy, Default)]
@@ -147,7 +190,41 @@ struct PeerTxState {
     remote_pubkey_hex: String,
     cipher: ChaCha20Poly1305,
     candidate_addrs: Vec<SocketAddr>,
+    /// Adjacent ports (`±1`, `±2`) around STUN public port for sequential Symmetric NAT traversal.
+    probe_addrs: Vec<SocketAddr>,
     verified_addr: Option<SocketAddr>,
+    registered_at: Instant,
+    last_udp_rx_at: Option<Instant>,
+    last_relay_rx_at: Option<Instant>,
+}
+
+impl PeerTxState {
+    fn is_udp_healthy(&self) -> bool {
+        self.verified_addr.is_some()
+            && self
+                .last_udp_rx_at
+                .is_some_and(|t| t.elapsed() < UDP_HEALTHY_TIMEOUT)
+    }
+
+    fn is_relay_healthy(&self) -> bool {
+        self.last_relay_rx_at
+            .is_some_and(|t| t.elapsed() < RELAY_HEALTHY_TIMEOUT)
+    }
+
+    fn should_use_relay(&self, local_symmetric_nat: bool) -> bool {
+        if self.is_udp_healthy() {
+            return false;
+        }
+        if self.is_relay_healthy() {
+            return true;
+        }
+        let grace = if local_symmetric_nat {
+            RELAY_FALLBACK_GRACE_SYMMETRIC
+        } else {
+            RELAY_FALLBACK_GRACE_CONE
+        };
+        self.registered_at.elapsed() >= grace
+    }
 }
 
 /// RX-side per-peer state (reassemblers + PLI throttle).
@@ -504,7 +581,7 @@ struct CachedTxFrame {
     chunks: Vec<Vec<u8>>,
 }
 
-/// Active direct P2P UDP media transport session for a voice/video/screen-share call.
+/// Active direct P2P UDP media transport session with automatic zero-knowledge E2EE relay fallback.
 pub struct P2pMediaSession {
     socket: Arc<UdpSocket>,
     local_secret: StaticSecret,
@@ -514,6 +591,8 @@ pub struct P2pMediaSession {
     pub public_addr: Option<String>,
     /// Local LAN `ip:port` for ultra-low-latency direct LAN peering.
     pub local_addr: Option<String>,
+    /// `true` when multi-server STUN detected port-varying Symmetric NAT / CGNAT locally.
+    pub symmetric_nat: bool,
     /// Read-mostly TX peer table (shared read lock during high-rate UDP sending!).
     peers_tx: Arc<RwLock<HashMap<String, PeerTxState>>>,
     /// RX peer decryption & reassembly state (owned primarily by `echo-p2p-rx`).
@@ -530,6 +609,15 @@ pub struct P2pMediaSession {
     screen_rx_sink: Arc<RwLock<Option<ScreenFrameRxSink>>>,
     /// Optional direct zero-hop callback when a remote viewer sends PLI (immediate IDR keyframe!).
     screen_pli_sink: Arc<RwLock<Option<ScreenPliRxSink>>>,
+    /// Optional direct zero-hop callback for incoming decrypted mono voice PCM (UDP & E2EE relay!).
+    audio_rx_sink: Arc<RwLock<Option<AudioFrameRxSink>>>,
+    /// Optional direct zero-hop callback for incoming spatial screen-share audio packets.
+    screen_audio_rx_sink: Arc<RwLock<Option<ScreenAudioRxSink>>>,
+    /// Optional zero-knowledge E2EE binary relay sink (`(call_id, send_fn)`) used ONLY for peers
+    /// whose direct UDP route cannot punch through Symmetric NAT / CGNAT.
+    relay_tx: Arc<RwLock<Option<(String, RelayTxSink)>>>,
+    /// 24 kHz mono PCM accumulator batching 20 ms IMA-ADPCM voice blocks for relayed peers.
+    relay_pcm_accum: Arc<Mutex<Vec<f32>>>,
     /// Real-time screen-share bitrate, loss %, NACK, and PLI telemetry.
     telemetry: Arc<Mutex<TelemetryState>>,
     incoming: Arc<Mutex<Vec<P2pIncomingMedia>>>,
@@ -539,8 +627,8 @@ pub struct P2pMediaSession {
 }
 
 impl P2pMediaSession {
-    /// Binds an ephemeral local UDP socket with 8 MB RX / 4 MB TX buffers, runs a fast STUN probe,
-    /// generates an ephemeral X25519 keypair, and starts the background P2P receiver thread.
+    /// Binds an ephemeral local UDP socket with 8 MB RX / 4 MB TX buffers, runs a fast multi-server
+    /// STUN + Symmetric NAT probe, generates an ephemeral X25519 keypair, and starts `echo-p2p-rx`.
     ///
     /// # Errors
     ///
@@ -551,7 +639,8 @@ impl P2pMediaSession {
 
         let local_ip = discover_local_lan_ip().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let local_addr = Some(SocketAddr::new(local_ip, bound_port).to_string());
-        let public_addr = discover_stun_public_addr(&socket).map(|a| a.to_string());
+        let (stun_addr, symmetric_nat) = discover_stun_public_addr_and_nat(&socket);
+        let public_addr = stun_addr.map(|a| a.to_string());
 
         let local_secret = StaticSecret::random_from_rng(OsRng);
         let public_key = PublicKey::from(&local_secret);
@@ -560,9 +649,10 @@ impl P2pMediaSession {
         info!(
             local = ?local_addr,
             public = ?public_addr,
+            symmetric_nat,
             rx_buf_mb = UDP_RECV_BUFFER_BYTES / (1024 * 1024),
             tx_buf_mb = UDP_SEND_BUFFER_BYTES / (1024 * 1024),
-            "Initialized high-throughput E2EE P2P UDP media transport (NACK + PLI + Leaky-Bucket)"
+            "Initialized E2EE P2P UDP media transport (multi-STUN + NACK/PLI + E2EE relay fallback)"
         );
 
         let session = Arc::new(Self {
@@ -571,6 +661,7 @@ impl P2pMediaSession {
             public_key_hex,
             public_addr,
             local_addr,
+            symmetric_nat,
             peers_tx: Arc::new(RwLock::new(HashMap::new())),
             peers_rx: Arc::new(Mutex::new(HashMap::new())),
             tx_screen_cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -579,6 +670,10 @@ impl P2pMediaSession {
             local_decoder_caps: AtomicU8::new(0x01),
             screen_rx_sink: Arc::new(RwLock::new(None)),
             screen_pli_sink: Arc::new(RwLock::new(None)),
+            audio_rx_sink: Arc::new(RwLock::new(None)),
+            screen_audio_rx_sink: Arc::new(RwLock::new(None)),
+            relay_tx: Arc::new(RwLock::new(None)),
+            relay_pcm_accum: Arc::new(Mutex::new(Vec::with_capacity(RELAY_VOICE_BLOCK_SAMPLES * 2))),
             telemetry: Arc::new(Mutex::new(TelemetryState::default())),
             incoming: Arc::new(Mutex::new(Vec::new())),
             running: Arc::new(AtomicBool::new(true)),
@@ -626,25 +721,46 @@ impl P2pMediaSession {
         }
     }
 
+    /// Registers a direct zero-hop callback for incoming decrypted mono voice PCM (both UDP & E2EE relay).
+    pub fn set_audio_rx_sink(&self, sink: Option<AudioFrameRxSink>) {
+        if let Ok(mut g) = self.audio_rx_sink.write() {
+            *g = sink;
+        }
+    }
+
+    /// Registers a direct zero-hop callback for incoming spatial screen-share audio packets.
+    pub fn set_screen_audio_rx_sink(&self, sink: Option<ScreenAudioRxSink>) {
+        if let Ok(mut g) = self.screen_audio_rx_sink.write() {
+            *g = sink;
+        }
+    }
+
+    /// Configures the automatic zero-knowledge E2EE binary relay fallback for `call_id`
+    /// (ONLY used for peer pairs whose direct UDP hole punching is blocked by Symmetric NAT / CGNAT).
+    pub fn set_relay_context(&self, call_id: String, sink: Option<RelayTxSink>) {
+        if let Ok(mut g) = self.relay_tx.write() {
+            *g = sink.and_then(|s| (!call_id.is_empty()).then_some((call_id, s)));
+        }
+    }
+
     /// Registers or updates a remote peer's verified STUN/LAN endpoints and X25519 public key.
     ///
-    /// Idempotent for identical `remote_pubkey_hex`: if the peer is already registered with the
-    /// same ephemeral key (e.g. from a reconnect or retry `P2pOffer`), merges any new candidate
-    /// addresses and sends a keepalive punch WITHOUT wiping `verified_addr` or active video reassemblers!
-    /// If the peer reconnected with a brand-new keypair, cleanly replaces both TX and RX cipher state.
+    /// Returns `true` if this peer was newly added or rotated their ephemeral X25519 keypair
+    /// (signaling the caller to immediately reply with our own `P2pOffer`), or `false` if this was
+    /// an idempotent update for the exact same keypair.
     pub fn register_peer(
         &self,
         user_id: &str,
         public_addr: Option<&str>,
         local_addr: Option<&str>,
         remote_pubkey_hex: &str,
-    ) {
+    ) -> bool {
         let trimmed_hex = remote_pubkey_hex.trim();
         let Ok(raw_pub) = hex::decode(trimmed_hex) else {
-            return;
+            return false;
         };
         let Ok(pub_bytes): Result<[u8; 32], _> = raw_pub.try_into() else {
-            return;
+            return false;
         };
 
         let mut candidates = Vec::new();
@@ -653,15 +769,29 @@ impl P2pMediaSession {
                 candidates.push(sa);
             }
         }
+        let mut probe_addrs = Vec::new();
         if let Some(addr_str) = public_addr {
             if let Ok(sa) = addr_str.parse::<SocketAddr>() {
                 if !candidates.contains(&sa) {
                     candidates.push(sa);
                 }
+                // Sequential Symmetric NAT port prediction (±1, ±2)
+                for delta in [1_i32, -1, 2, -2] {
+                    let next_port = i32::from(sa.port()) + delta;
+                    if let Ok(p) = u16::try_from(next_port) {
+                        if p > 1024 {
+                            let predicted = SocketAddr::new(sa.ip(), p);
+                            if !candidates.contains(&predicted) && !probe_addrs.contains(&predicted)
+                            {
+                                probe_addrs.push(predicted);
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Fast idempotent path: same X25519 key -> preserve verified UDP route & live video streams
+        // Fast idempotent path: same X25519 key -> preserve verified UDP/relay route & live video streams
         if let Ok(mut guard) = self.peers_tx.write() {
             if let Some(existing) = guard.get_mut(user_id) {
                 if existing.remote_pubkey_hex.eq_ignore_ascii_case(trimmed_hex) {
@@ -670,9 +800,15 @@ impl P2pMediaSession {
                             existing.candidate_addrs.push(sa);
                         }
                     }
+                    for sa in probe_addrs {
+                        if !existing.probe_addrs.contains(&sa) {
+                            existing.probe_addrs.push(sa);
+                        }
+                    }
+                    let peer_snap = existing.clone();
                     drop(guard);
-                    self.broadcast_encrypted(PKT_KEEPALIVE, b"echo-punch");
-                    return;
+                    self.punch_single_peer(&peer_snap, !peer_snap.is_udp_healthy());
+                    return false;
                 }
             }
         }
@@ -680,23 +816,27 @@ impl P2pMediaSession {
         let remote_pub = PublicKey::from(pub_bytes);
         let shared = self.local_secret.diffie_hellman(&remote_pub);
         let Ok(cipher_tx) = ChaCha20Poly1305::new_from_slice(shared.as_bytes()) else {
-            return;
+            return false;
         };
         let Ok(cipher_rx) = ChaCha20Poly1305::new_from_slice(shared.as_bytes()) else {
-            return;
+            return false;
         };
 
+        let new_tx = PeerTxState {
+            user_id: user_id.to_owned(),
+            remote_pubkey_hex: trimmed_hex.to_owned(),
+            cipher: cipher_tx,
+            candidate_addrs: candidates,
+            probe_addrs,
+            verified_addr: None,
+            registered_at: Instant::now(),
+            last_udp_rx_at: None,
+            last_relay_rx_at: None,
+        };
+        let peer_snap = new_tx.clone();
+
         if let Ok(mut guard) = self.peers_tx.write() {
-            guard.insert(
-                user_id.to_owned(),
-                PeerTxState {
-                    user_id: user_id.to_owned(),
-                    remote_pubkey_hex: trimmed_hex.to_owned(),
-                    cipher: cipher_tx,
-                    candidate_addrs: candidates,
-                    verified_addr: None,
-                },
-            );
+            guard.insert(user_id.to_owned(), new_tx);
         }
         if let Ok(mut guard) = self.peers_rx.lock() {
             guard.insert(
@@ -713,22 +853,239 @@ impl P2pMediaSession {
             );
         }
 
-        self.broadcast_encrypted(PKT_KEEPALIVE, b"echo-punch");
+        // Immediate dual-shot UDP hole punch on registration
+        self.punch_single_peer(&peer_snap, true);
+        true
     }
 
-    /// Returns `true` if `user_id` has an active bidirectional verified UDP endpoint in this P2P session.
+    /// Returns `true` if `user_id` is currently registered with an X25519 key in this session.
+    #[must_use]
+    pub fn has_registered_peer(&self, user_id: &str) -> bool {
+        self.peers_tx
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(user_id))
+    }
+
+    /// Returns `true` if `user_id` has an active, recently verified direct UDP endpoint.
     #[must_use]
     pub fn has_verified_peer(&self, user_id: &str) -> bool {
         self.peers_tx
             .read()
             .ok()
-            .and_then(|g| g.get(user_id).map(|p| p.verified_addr.is_some()))
+            .and_then(|g| g.get(user_id).map(PeerTxState::is_udp_healthy))
             .unwrap_or(false)
     }
 
-    /// Sends an immediate encrypted UDP hole-punching keepalive to all registered peers.
+    /// Returns `true` if `user_id` has EITHER a healthy direct UDP route OR an active E2EE relay route.
+    #[must_use]
+    pub fn has_connected_peer(&self, user_id: &str) -> bool {
+        self.peers_tx
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.get(user_id)
+                    .map(|p| p.is_udp_healthy() || p.is_relay_healthy())
+            })
+            .unwrap_or(false)
+    }
+
+    /// Reports the live transport path status (`DirectUdp`, `RelayedE2ee`, or `Connecting`) for `user_id`.
+    #[must_use]
+    pub fn peer_transport_status(&self, user_id: &str) -> PeerTransportStatus {
+        let Ok(g) = self.peers_tx.read() else {
+            return PeerTransportStatus::Connecting;
+        };
+        let Some(p) = g.get(user_id) else {
+            return PeerTransportStatus::Connecting;
+        };
+        if p.is_udp_healthy() {
+            PeerTransportStatus::DirectUdp
+        } else if p.is_relay_healthy() || p.should_use_relay(self.symmetric_nat) {
+            PeerTransportStatus::RelayedE2ee
+        } else {
+            PeerTransportStatus::Connecting
+        }
+    }
+
+    /// Sends an immediate encrypted UDP hole-punching keepalive to all registered peers
+    /// (probing candidate & predicted ports for any unverified peers).
     pub fn punch_keepalive(&self) {
-        self.broadcast_encrypted(PKT_KEEPALIVE, b"echo-punch");
+        let peers: Vec<PeerTxState> = self
+            .peers_tx
+            .read()
+            .ok()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for peer in &peers {
+            self.punch_single_peer(peer, !peer.is_udp_healthy());
+        }
+    }
+
+    fn punch_single_peer(&self, peer: &PeerTxState, include_probes: bool) {
+        let mut plaintext = [0_u8; 11];
+        plaintext[0] = PKT_KEEPALIVE;
+        plaintext[1..11].copy_from_slice(b"echo-punch");
+
+        let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+        let mut nonce_bytes = [0_u8; 12];
+        nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext.as_ref()) else {
+            return;
+        };
+        let mut datagram = Vec::with_capacity(12 + ciphertext.len());
+        datagram.extend_from_slice(&nonce_bytes);
+        datagram.extend_from_slice(&ciphertext);
+
+        if peer.is_udp_healthy() {
+            if let Some(verified) = peer.verified_addr {
+                let _ = self.socket.send_to(&datagram, verified);
+                return;
+            }
+        }
+        // Unverified or stale route: punch verified_addr (if any), all candidate addrs, and predicted ports!
+        if let Some(verified) = peer.verified_addr {
+            let _ = self.socket.send_to(&datagram, verified);
+        }
+        for &addr in &peer.candidate_addrs {
+            let _ = self.socket.send_to(&datagram, addr);
+        }
+        if include_probes {
+            for &addr in &peer.probe_addrs {
+                let _ = self.socket.send_to(&datagram, addr);
+            }
+        }
+    }
+
+    fn send_relayed_encrypted_to_peer(&self, peer: &PeerTxState, plaintext: &[u8]) {
+        let relay_ctx = self.relay_tx.read().ok().and_then(|g| g.clone());
+        let Some((call_id, sink)) = relay_ctx else {
+            return;
+        };
+        let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+        let mut nonce_bytes = [0_u8; 12];
+        nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext) else {
+            return;
+        };
+        let mut e2ee_payload = Vec::with_capacity(12 + ciphertext.len());
+        e2ee_payload.extend_from_slice(&nonce_bytes);
+        e2ee_payload.extend_from_slice(&ciphertext);
+
+        if let Some(wire) = build_e2ee_relay_frame(&peer.user_id, &call_id, &e2ee_payload) {
+            sink(wire);
+        }
+    }
+
+    /// Decrypts and dispatches an incoming zero-knowledge E2EE binary relay frame received from `/ws`.
+    /// Called directly from the WebSocket I/O thread for minimal voice latency.
+    pub fn ingest_relayed_frame(&self, frame: &[u8]) {
+        let Some((from_uid, call_id, e2ee_payload)) = parse_e2ee_relay_frame(frame) else {
+            return;
+        };
+        if e2ee_payload.len() < 29 {
+            return;
+        }
+        // Verify this relayed packet matches our active call_id (if configured)
+        if let Ok(g) = self.relay_tx.read() {
+            if let Some((active_cid, _)) = g.as_ref() {
+                if active_cid != call_id {
+                    return;
+                }
+            }
+        }
+
+        let nonce = Nonce::from_slice(&e2ee_payload[0..12]);
+        let ciphertext = &e2ee_payload[12..];
+
+        let (plain, needs_ts_refresh) = {
+            let Ok(guard) = self.peers_tx.read() else {
+                return;
+            };
+            let Some(peer) = guard.get(from_uid) else {
+                return;
+            };
+            let Ok(decrypted) = peer.cipher.decrypt(nonce, ciphertext) else {
+                return;
+            };
+            let refresh = peer
+                .last_relay_rx_at
+                .map_or(true, |t| t.elapsed() >= Duration::from_millis(750));
+            (decrypted, refresh)
+        };
+
+        if needs_ts_refresh {
+            if let Ok(mut guard) = self.peers_tx.write() {
+                if let Some(peer) = guard.get_mut(from_uid) {
+                    let first_relay = peer.last_relay_rx_at.is_none();
+                    peer.last_relay_rx_at = Some(Instant::now());
+                    if first_relay && !peer.is_udp_healthy() {
+                        info!(
+                            peer = %from_uid,
+                            "Activated automatic zero-knowledge E2EE audio relay fallback"
+                        );
+                    }
+                }
+            }
+        }
+
+        if plain.is_empty() {
+            return;
+        }
+        match plain[0] {
+            PKT_AUDIO_ADPCM => {
+                if let Some((sr, samples)) = decode_adpcm_voice_packet(&plain[1..]) {
+                    self.dispatch_incoming_audio(from_uid, sr, samples);
+                }
+            }
+            PKT_AUDIO_HIFI if plain.len() > 6 => {
+                if let Some((sr, samples)) = decode_hifi_audio_packet(&plain[1..]) {
+                    self.dispatch_incoming_audio(from_uid, sr, samples);
+                }
+            }
+            PKT_AUDIO_PCM if plain.len() > 2 => {
+                let pcm_bytes = &plain[1..];
+                let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
+                for chunk in pcm_bytes.chunks_exact(2) {
+                    let val = i16::from_le_bytes([chunk[0], chunk[1]]);
+                    samples.push(f32::from(val) / 32_767.0);
+                }
+                self.dispatch_incoming_audio(from_uid, 16_000, samples);
+            }
+            PKT_KEEPALIVE => {
+                debug!(peer = %from_uid, "E2EE relay keepalive verified");
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_incoming_audio(&self, user_id: &str, sample_rate_hz: u32, samples: Vec<f32>) {
+        if samples.is_empty() {
+            return;
+        }
+        let handled = self.audio_rx_sink.read().ok().is_some_and(|g| {
+            if let Some(ref sink) = *g {
+                sink(user_id, sample_rate_hz, &samples);
+                true
+            } else {
+                false
+            }
+        });
+        if !handled {
+            if let Ok(mut q) = self.incoming.lock() {
+                if q.len() < 480 {
+                    q.push(P2pIncomingMedia::AudioPcm {
+                        user_id: user_id.to_owned(),
+                        sample_rate_hz,
+                        samples,
+                    });
+                }
+            }
+        }
     }
 
     /// Removes a peer who hung up from the P2P mesh.
@@ -987,7 +1344,10 @@ impl P2pMediaSession {
     }
 
     /// Encrypts and sends mono studio Hi-Fi PCM audio at the exact chosen `sample_rate_hz`
-    /// and `bit_depth` directly P2P.
+    /// and `bit_depth`:
+    /// - Peers with a healthy direct P2P UDP path receive full native Hi-Fi PCM over UDP (0 bytes on server).
+    /// - Peers whose direct UDP path is blocked by Symmetric NAT / CGNAT automatically receive
+    ///   End-to-End Encrypted 24 kHz IMA-ADPCM voice via the zero-knowledge `/ws` binary relay!
     pub fn send_audio_hifi(&self, sample_rate_hz: u32, bit_depth: u32, samples: &[f32]) {
         if samples.is_empty() || !self.has_peers() {
             return;
@@ -1002,44 +1362,117 @@ impl P2pMediaSession {
         let bytes_per_sample = usize::from(bits / 8).max(1);
         let max_samples_per_pkt = (MAX_AUDIO_DATAGRAM_BYTES / bytes_per_sample).max(64);
 
-        for chunk in samples.chunks(max_samples_per_pkt) {
-            let mut payload = Vec::with_capacity(5 + chunk.len() * bytes_per_sample);
-            payload.extend_from_slice(&sample_rate_hz.to_le_bytes());
-            payload.push(bits);
-
-            match bits {
-                8 => {
-                    for &s in chunk {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let q = (s.clamp(-1.0, 1.0) * 127.0).round() as i8;
-                        payload.push(q.to_le_bytes()[0]);
+        let mut udp_targets: Vec<PeerTxState> = Vec::new();
+        let mut relay_targets: Vec<PeerTxState> = Vec::new();
+        if let Ok(guard) = self.peers_tx.read() {
+            for peer in guard.values() {
+                if peer.is_udp_healthy() {
+                    udp_targets.push(peer.clone());
+                } else {
+                    if peer.registered_at.elapsed() < Duration::from_secs(3) {
+                        udp_targets.push(peer.clone());
                     }
-                }
-                16 => {
-                    for &s in chunk {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
-                        payload.extend_from_slice(&q.to_le_bytes());
-                    }
-                }
-                24 => {
-                    for &s in chunk {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let q = (f64::from(s.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i32;
-                        let b = q.to_le_bytes();
-                        payload.push(b[0]);
-                        payload.push(b[1]);
-                        payload.push(b[2]);
-                    }
-                }
-                _ => {
-                    for &s in chunk {
-                        payload.extend_from_slice(&s.clamp(-1.0, 1.0).to_le_bytes());
+                    if peer.should_use_relay(self.symmetric_nat) {
+                        relay_targets.push(peer.clone());
                     }
                 }
             }
+        }
 
-            self.broadcast_encrypted(PKT_AUDIO_HIFI, &payload);
+        // 1. Direct P2P UDP path (full studio Hi-Fi PCM, 0 bytes touch server!)
+        if !udp_targets.is_empty() {
+            for chunk in samples.chunks(max_samples_per_pkt) {
+                let mut plaintext = Vec::with_capacity(6 + chunk.len() * bytes_per_sample);
+                plaintext.push(PKT_AUDIO_HIFI);
+                plaintext.extend_from_slice(&sample_rate_hz.to_le_bytes());
+                plaintext.push(bits);
+
+                match bits {
+                    8 => {
+                        for &s in chunk {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let q = (s.clamp(-1.0, 1.0) * 127.0).round() as i8;
+                            plaintext.push(q.to_le_bytes()[0]);
+                        }
+                    }
+                    16 => {
+                        for &s in chunk {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                            plaintext.extend_from_slice(&q.to_le_bytes());
+                        }
+                    }
+                    24 => {
+                        for &s in chunk {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let q = (f64::from(s.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i32;
+                            let b = q.to_le_bytes();
+                            plaintext.push(b[0]);
+                            plaintext.push(b[1]);
+                            plaintext.push(b[2]);
+                        }
+                    }
+                    _ => {
+                        for &s in chunk {
+                            plaintext.extend_from_slice(&s.clamp(-1.0, 1.0).to_le_bytes());
+                        }
+                    }
+                }
+
+                let seq = self.nonce_counter.fetch_add(1, Ordering::Relaxed);
+                let mut nonce_bytes = [0_u8; 12];
+                nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
+                let nonce = Nonce::from_slice(&nonce_bytes);
+
+                for peer in &udp_targets {
+                    let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext.as_ref()) else {
+                        continue;
+                    };
+                    let mut datagram = Vec::with_capacity(12 + ciphertext.len());
+                    datagram.extend_from_slice(&nonce_bytes);
+                    datagram.extend_from_slice(&ciphertext);
+
+                    if peer.is_udp_healthy() {
+                        if let Some(verified) = peer.verified_addr {
+                            let _ = self.socket.send_to(&datagram, verified);
+                            continue;
+                        }
+                    }
+                    for &addr in &peer.candidate_addrs {
+                        let _ = self.socket.send_to(&datagram, addr);
+                    }
+                }
+            }
+        }
+
+        // 2. Automatic zero-knowledge E2EE 24 kHz IMA-ADPCM relay fallback for NAT-blocked peers
+        if !relay_targets.is_empty() {
+            let has_relay = self.relay_tx.read().ok().is_some_and(|g| g.is_some());
+            if has_relay {
+                let mut ready_blocks: Vec<Vec<f32>> = Vec::new();
+                if let Ok(mut accum) = self.relay_pcm_accum.lock() {
+                    resample_mono_into(samples, sample_rate_hz, RELAY_VOICE_SAMPLE_RATE_HZ, &mut accum);
+                    while accum.len() >= RELAY_VOICE_BLOCK_SAMPLES {
+                        let block: Vec<f32> = accum.drain(..RELAY_VOICE_BLOCK_SAMPLES).collect();
+                        ready_blocks.push(block);
+                    }
+                }
+                for block in ready_blocks {
+                    let body = encode_adpcm_voice_packet(RELAY_VOICE_SAMPLE_RATE_HZ, &block);
+                    if !body.is_empty() {
+                        let mut plaintext = Vec::with_capacity(1 + body.len());
+                        plaintext.push(PKT_AUDIO_ADPCM);
+                        plaintext.extend_from_slice(&body);
+                        for peer in &relay_targets {
+                            self.send_relayed_encrypted_to_peer(peer, &plaintext);
+                        }
+                    }
+                }
+            }
+        } else if let Ok(mut accum) = self.relay_pcm_accum.lock() {
+            if !accum.is_empty() {
+                accum.clear();
+            }
         }
     }
 
@@ -1250,15 +1683,27 @@ impl P2pMediaSession {
         }
     }
 
-    fn update_peer_verified_addr(&self, user_id: &str, src_addr: SocketAddr) {
+    fn record_peer_udp_rx(&self, user_id: &str, src_addr: SocketAddr) {
         let needs_tx_update = self.peers_tx.read().is_ok_and(|g| {
-            g.get(user_id)
-                .is_some_and(|p| p.verified_addr != Some(src_addr))
+            g.get(user_id).is_some_and(|p| {
+                p.verified_addr != Some(src_addr)
+                    || p.last_udp_rx_at
+                        .map_or(true, |t| t.elapsed() >= Duration::from_millis(750))
+            })
         });
         if needs_tx_update {
             if let Ok(mut g) = self.peers_tx.write() {
                 if let Some(p) = g.get_mut(user_id) {
+                    let upgraded = !p.is_udp_healthy();
                     p.verified_addr = Some(src_addr);
+                    p.last_udp_rx_at = Some(Instant::now());
+                    if upgraded {
+                        info!(
+                            peer = %user_id,
+                            addr = %src_addr,
+                            "Direct P2P UDP route verified (0 bytes on server)"
+                        );
+                    }
                 }
             }
         }
@@ -1266,11 +1711,57 @@ impl P2pMediaSession {
 
     fn receive_loop(&self) {
         let mut buf = vec![0_u8; 2_048];
-        let mut last_punch = Instant::now();
+        let mut last_fast_punch = Instant::now();
+        let mut last_full_keepalive = Instant::now();
 
         while self.running.load(Ordering::Relaxed) {
-            if last_punch.elapsed() >= Duration::from_secs(2) {
-                self.broadcast_encrypted(PKT_KEEPALIVE, b"echo-ka");
+            // 1. Rapid 200 ms hole-punching burst for freshly added / unverified peers (first 4 s)
+            if last_fast_punch.elapsed() >= Duration::from_millis(200) {
+                let unverified_new: Vec<PeerTxState> = self
+                    .peers_tx
+                    .read()
+                    .ok()
+                    .map(|g| {
+                        g.values()
+                            .filter(|p| {
+                                !p.is_udp_healthy()
+                                    && p.registered_at.elapsed() < Duration::from_secs(4)
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for peer in &unverified_new {
+                    self.punch_single_peer(peer, true);
+                }
+                last_fast_punch = Instant::now();
+            }
+
+            // 2. Periodic 2 s keepalive (direct UDP + NAT re-probe for stale peers + relay keepalive)
+            if last_full_keepalive.elapsed() >= Duration::from_secs(2) {
+                let peers: Vec<PeerTxState> = self
+                    .peers_tx
+                    .read()
+                    .ok()
+                    .map(|g| g.values().cloned().collect())
+                    .unwrap_or_default();
+                let ka_plain = [
+                    PKT_KEEPALIVE,
+                    b'e',
+                    b'c',
+                    b'h',
+                    b'o',
+                    b'-',
+                    b'k',
+                    b'a',
+                ];
+                for peer in &peers {
+                    let unhealthy = !peer.is_udp_healthy();
+                    self.punch_single_peer(peer, unhealthy);
+                    if peer.should_use_relay(self.symmetric_nat) {
+                        self.send_relayed_encrypted_to_peer(peer, &ka_plain);
+                    }
+                }
                 if let Ok(wb) = self.watching_broadcasters.lock() {
                     let list: Vec<String> = wb.iter().cloned().collect();
                     drop(wb);
@@ -1279,7 +1770,7 @@ impl P2pMediaSession {
                         self.send_encrypted_to_one(&broadcaster_id, PKT_SCREEN_WATCH, &[1, caps]);
                     }
                 }
-                last_punch = Instant::now();
+                last_full_keepalive = Instant::now();
             }
 
             let Ok((len, src_addr)) = self.socket.recv_from(&mut buf) else {
@@ -1292,12 +1783,14 @@ impl P2pMediaSession {
             let ciphertext = &buf[12..len];
 
             let mut decoded_event: Option<P2pIncomingMedia> = None;
+            let mut direct_audio: Option<(String, u32, Vec<f32>)> = None;
+            let mut direct_screen_audio: Option<(String, Vec<u8>)> = None;
             let mut direct_screen_frame: Option<(String, Vec<u8>)> = None;
             let mut send_pli_to: Option<String> = None;
             let mut send_nack: Option<(String, u32, Vec<u16>)> = None;
             let mut incoming_nack: Option<(String, u32, Vec<u16>)> = None;
             let mut trigger_local_pli = false;
-            let mut verified_uid: Option<String> = None;
+            let mut rx_uid_for_health: Option<String> = None;
             let mut rx_screen_bytes_delta = 0_u64;
             let mut rx_chunks_ok_delta = 0_u64;
             let mut rx_chunks_lost_delta = 0_u64;
@@ -1309,29 +1802,32 @@ impl P2pMediaSession {
                     .find(|p| p.verified_addr == Some(src_addr))
                     .map(|p| p.user_id.clone());
 
-                let decrypted: Option<(String, Vec<u8>)> = if let Some(uid) = matched_uid {
-                    peers.get(&uid).and_then(|p| {
+                // Fast path by verified_addr, with automatic full-table fallback on NAT port reuse / key rotation
+                let mut decrypted: Option<(String, Vec<u8>)> = matched_uid.as_ref().and_then(|uid| {
+                    peers.get(uid).and_then(|p| {
                         p.cipher
                             .decrypt(nonce, ciphertext)
                             .ok()
-                            .map(|plain| (uid, plain))
+                            .map(|plain| (uid.clone(), plain))
                     })
-                } else {
-                    let mut found = None;
+                });
+                if decrypted.is_none() {
                     for peer in peers.values() {
+                        if matched_uid.as_deref() == Some(peer.user_id.as_str()) {
+                            continue;
+                        }
                         if let Ok(plain) = peer.cipher.decrypt(nonce, ciphertext) {
-                            found = Some((peer.user_id.clone(), plain));
+                            decrypted = Some((peer.user_id.clone(), plain));
                             break;
                         }
                     }
-                    found
-                };
+                }
 
                 if let Some((uid, plain)) = decrypted {
+                    rx_uid_for_health = Some(uid.clone());
                     if let Some(peer) = peers.get_mut(&uid) {
                         if peer.verified_addr != Some(src_addr) {
                             peer.verified_addr = Some(src_addr);
-                            verified_uid = Some(uid.clone());
                         }
                         if !plain.is_empty() {
                             match plain[0] {
@@ -1342,71 +1838,25 @@ impl P2pMediaSession {
                                         let val = i16::from_le_bytes([chunk[0], chunk[1]]);
                                         samples.push(f32::from(val) / 32_767.0);
                                     }
-                                    decoded_event = Some(P2pIncomingMedia::AudioPcm {
-                                        user_id: uid,
-                                        sample_rate_hz: 16_000,
-                                        samples,
-                                    });
+                                    if !samples.is_empty() {
+                                        direct_audio = Some((uid, 16_000, samples));
+                                    }
                                 }
                                 PKT_AUDIO_HIFI if plain.len() > 6 => {
-                                    let sample_rate_hz = u32::from_le_bytes([
-                                        plain[1], plain[2], plain[3], plain[4],
-                                    ])
-                                    .clamp(8_000, 192_000);
-                                    let bits = plain[5];
-                                    let pcm_bytes = &plain[6..];
-                                    let mut samples = Vec::new();
-                                    match bits {
-                                        8 => {
-                                            samples.reserve(pcm_bytes.len());
-                                            for &b in pcm_bytes {
-                                                let val = i8::from_le_bytes([b]);
-                                                samples.push(f32::from(val) / 127.0);
-                                            }
-                                        }
-                                        16 => {
-                                            samples.reserve(pcm_bytes.len() / 2);
-                                            for c in pcm_bytes.chunks_exact(2) {
-                                                let val = i16::from_le_bytes([c[0], c[1]]);
-                                                samples.push(f32::from(val) / 32_768.0);
-                                            }
-                                        }
-                                        24 => {
-                                            samples.reserve(pcm_bytes.len() / 3);
-                                            for c in pcm_bytes.chunks_exact(3) {
-                                                let sign =
-                                                    if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
-                                                let val =
-                                                    i32::from_le_bytes([c[0], c[1], c[2], sign]);
-                                                #[allow(clippy::cast_precision_loss)]
-                                                samples.push(val as f32 / 8_388_608.0);
-                                            }
-                                        }
-                                        32 => {
-                                            samples.reserve(pcm_bytes.len() / 4);
-                                            for c in pcm_bytes.chunks_exact(4) {
-                                                let val =
-                                                    f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                                                if val.is_finite() {
-                                                    samples.push(val.clamp(-1.0, 1.0));
-                                                }
-                                            }
-                                        }
-                                        _ => {}
+                                    if let Some((sr, samples)) = decode_hifi_audio_packet(&plain[1..])
+                                    {
+                                        direct_audio = Some((uid, sr, samples));
                                     }
-                                    if !samples.is_empty() {
-                                        decoded_event = Some(P2pIncomingMedia::AudioPcm {
-                                            user_id: uid,
-                                            sample_rate_hz,
-                                            samples,
-                                        });
+                                }
+                                PKT_AUDIO_ADPCM => {
+                                    if let Some((sr, samples)) =
+                                        decode_adpcm_voice_packet(&plain[1..])
+                                    {
+                                        direct_audio = Some((uid, sr, samples));
                                     }
                                 }
                                 PKT_SCREEN_AUDIO if plain.len() > 8 => {
-                                    decoded_event = Some(P2pIncomingMedia::ScreenAudio {
-                                        user_id: uid,
-                                        packet: plain[1..].to_vec(),
-                                    });
+                                    direct_screen_audio = Some((uid, plain[1..].to_vec()));
                                 }
                                 PKT_SCREEN_WATCH if plain.len() >= 2 => {
                                     let watching = plain[1] != 0;
@@ -1565,8 +2015,33 @@ impl P2pMediaSession {
                 }
             }
 
-            if let Some(uid) = verified_uid {
-                self.update_peer_verified_addr(&uid, src_addr);
+            if let Some(uid) = rx_uid_for_health {
+                self.record_peer_udp_rx(&uid, src_addr);
+            }
+            if let Some((uid, sr, samples)) = direct_audio {
+                self.dispatch_incoming_audio(&uid, sr, samples);
+            }
+            if let Some((uid, packet)) = direct_screen_audio {
+                let is_still_watching = self
+                    .watching_broadcasters
+                    .lock()
+                    .is_ok_and(|wb| wb.contains(&uid));
+                if is_still_watching {
+                    let handled_directly = self.screen_audio_rx_sink.read().ok().is_some_and(|g| {
+                        if let Some(ref sink) = *g {
+                            sink(&uid, &packet);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !handled_directly {
+                        decoded_event = Some(P2pIncomingMedia::ScreenAudio {
+                            user_id: uid,
+                            packet,
+                        });
+                    }
+                }
             }
             if let Some((req_uid, nfid, indices)) = incoming_nack {
                 if self.handle_incoming_nack(&req_uid, nfid, &indices) {
@@ -1625,44 +2100,383 @@ fn discover_local_lan_ip() -> Option<IpAddr> {
     Some(probe.local_addr().ok()?.ip())
 }
 
-/// Pure-Rust RFC 5389 STUN Binding Request to discover the client's public NAT `ip:port`
-/// on the exact UDP socket used for direct P2P hole punching.
-fn discover_stun_public_addr(socket: &UdpSocket) -> Option<SocketAddr> {
-    let stun_servers = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
-    let mut tx_id = [0_u8; 12];
-    OsRng.fill_bytes(&mut tx_id);
+/// Multi-server RFC 5389 STUN probe discovering `(public_addr, symmetric_nat)` on the exact
+/// UDP socket used for direct P2P hole punching.
+///
+/// Queries Cloudflare & Google STUN servers in parallel (~25 ms when online, instant offline fail).
+/// When two distinct STUN servers observe the same public IP on DIFFERENT ports, `symmetric_nat`
+/// is flagged `true` so automatic E2EE relay failover engages in 600 ms instead of 1.8 s!
+fn discover_stun_public_addr_and_nat(socket: &UdpSocket) -> (Option<SocketAddr>, bool) {
+    let stun_hosts = [
+        "stun.cloudflare.com:3478",
+        "stun.l.google.com:19302",
+        "stun1.l.google.com:19302",
+    ];
 
-    let mut req = [0_u8; 20];
-    req[0] = 0x00;
-    req[1] = 0x01;
-    req[4] = 0x21;
-    req[5] = 0x12;
-    req[6] = 0xA4;
-    req[7] = 0x42;
-    req[8..20].copy_from_slice(&tx_id);
+    let mut targets: Vec<(SocketAddr, [u8; 12])> = Vec::with_capacity(stun_hosts.len());
+    for host in stun_hosts {
+        if let Ok(mut addrs) = host.to_socket_addrs() {
+            if let Some(sa) = addrs.find(SocketAddr::is_ipv4) {
+                let mut tx_id = [0_u8; 12];
+                OsRng.fill_bytes(&mut tx_id);
+                targets.push((sa, tx_id));
+            }
+        }
+    }
+    if targets.is_empty() {
+        return (None, false);
+    }
+
+    let send_binding = |sa: SocketAddr, tx_id: &[u8; 12]| {
+        let mut req = [0_u8; 20];
+        req[0] = 0x00;
+        req[1] = 0x01;
+        req[4] = 0x21;
+        req[5] = 0x12;
+        req[6] = 0xA4;
+        req[7] = 0x42;
+        req[8..20].copy_from_slice(tx_id);
+        let _ = socket.send_to(&req, sa);
+    };
+
+    for &(sa, ref tx_id) in &targets {
+        send_binding(sa, tx_id);
+    }
 
     let prev_timeout = socket.read_timeout().ok().flatten();
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(650)));
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(120)));
 
     let mut resp = [0_u8; 256];
-    let mut found = None;
+    let mut answers: Vec<(usize, SocketAddr)> = Vec::new();
+    let started = Instant::now();
+    let mut retried = false;
 
-    for server in stun_servers {
-        if socket.send_to(&req, server).is_err() {
-            continue;
+    while started.elapsed() < Duration::from_millis(550) && answers.len() < 2 {
+        if !retried && started.elapsed() >= Duration::from_millis(240) {
+            retried = true;
+            for (idx, &(sa, ref tx_id)) in targets.iter().enumerate() {
+                if !answers.iter().any(|(i, _)| *i == idx) {
+                    send_binding(sa, tx_id);
+                }
+            }
         }
         if let Ok((n, _)) = socket.recv_from(&mut resp) {
-            if n >= 20 && resp[0] == 0x01 && resp[1] == 0x01 && resp[8..20] == tx_id {
-                if let Some(sa) = parse_stun_xor_mapped_address(&resp[20..n]) {
-                    found = Some(sa);
-                    break;
+            if n >= 20 && resp[0] == 0x01 && resp[1] == 0x01 {
+                if let Some((idx, _)) = targets
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, tid))| resp[8..20] == *tid)
+                {
+                    if !answers.iter().any(|(i, _)| *i == idx) {
+                        if let Some(mapped) = parse_stun_xor_mapped_address(&resp[20..n]) {
+                            answers.push((idx, mapped));
+                        }
+                    }
                 }
             }
         }
     }
 
     let _ = socket.set_read_timeout(prev_timeout);
-    found
+    let primary = answers.first().map(|(_, sa)| *sa);
+    let symmetric_nat = answers.len() >= 2
+        && answers[0].1.ip() == answers[1].1.ip()
+        && answers[0].1.port() != answers[1].1.port();
+    (primary, symmetric_nat)
+}
+
+/// Decodes a `PKT_AUDIO_HIFI` inner body (`[sr: u32 le][bits: u8][pcm...]`).
+fn decode_hifi_audio_packet(body: &[u8]) -> Option<(u32, Vec<f32>)> {
+    if body.len() <= 5 {
+        return None;
+    }
+    let sample_rate_hz =
+        u32::from_le_bytes([body[0], body[1], body[2], body[3]]).clamp(8_000, 192_000);
+    let bits = body[4];
+    let pcm_bytes = &body[5..];
+    let mut samples = Vec::new();
+    match bits {
+        8 => {
+            samples.reserve(pcm_bytes.len());
+            for &b in pcm_bytes {
+                let val = i8::from_le_bytes([b]);
+                samples.push(f32::from(val) / 127.0);
+            }
+        }
+        16 => {
+            samples.reserve(pcm_bytes.len() / 2);
+            for c in pcm_bytes.chunks_exact(2) {
+                let val = i16::from_le_bytes([c[0], c[1]]);
+                samples.push(f32::from(val) / 32_768.0);
+            }
+        }
+        24 => {
+            samples.reserve(pcm_bytes.len() / 3);
+            for c in pcm_bytes.chunks_exact(3) {
+                let sign = if (c[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                let val = i32::from_le_bytes([c[0], c[1], c[2], sign]);
+                #[allow(clippy::cast_precision_loss)]
+                samples.push(val as f32 / 8_388_608.0);
+            }
+        }
+        32 => {
+            samples.reserve(pcm_bytes.len() / 4);
+            for c in pcm_bytes.chunks_exact(4) {
+                let val = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                if val.is_finite() {
+                    samples.push(val.clamp(-1.0, 1.0));
+                }
+            }
+        }
+        _ => return None,
+    }
+    (!samples.is_empty()).then_some((sample_rate_hz, samples))
+}
+
+/// Resamples mono `src` at `src_rate` cleanly into `dst` at `dst_rate` (anti-aliased 2:1 fast path for 48 -> 24 kHz).
+fn resample_mono_into(src: &[f32], src_rate: u32, dst_rate: u32, dst: &mut Vec<f32>) {
+    if src.is_empty() || src_rate == 0 || dst_rate == 0 {
+        return;
+    }
+    if src_rate == dst_rate {
+        dst.extend_from_slice(src);
+        return;
+    }
+    if src_rate == dst_rate * 2 {
+        for pair in src.chunks_exact(2) {
+            dst.push(0.5 * (pair[0] + pair[1]));
+        }
+        return;
+    }
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    let out_len = ((src.len() as f64) / ratio).round().max(1.0) as usize;
+    dst.reserve(out_len);
+    for i in 0..out_len {
+        #[allow(clippy::cast_precision_loss)]
+        let pos = (i as f64) * ratio;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let idx = (pos as usize).min(src.len() - 1);
+        let next = (idx + 1).min(src.len() - 1);
+        #[allow(clippy::cast_possible_truncation)]
+        let frac = (pos - pos.floor()) as f32;
+        dst.push(src[idx] + (src[next] - src[idx]) * frac);
+    }
+}
+
+/// Standard Intel / DVI IMA-ADPCM step-size lookup table (89 entries).
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+/// Standard IMA-ADPCM step-index delta table.
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+/// Encodes mono `-1.0..=1.0` voice PCM into a self-contained packet-loss-resilient IMA-ADPCM block
+/// (4 bits/sample, ~96 kbps @ 24 kHz, zero inter-packet state drift).
+pub fn encode_adpcm_voice_packet(sample_rate_hz: u32, samples: &[f32]) -> Vec<u8> {
+    let Ok(count_u16) = u16::try_from(samples.len()) else {
+        return Vec::new();
+    };
+    if count_u16 == 0 {
+        return Vec::new();
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let first_i16 = (samples[0].clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+    let mut predictor = i32::from(first_i16);
+
+    // Estimate a sensible starting step index from the initial slope so attack transients stay crisp
+    let init_delta = if samples.len() >= 2 {
+        #[allow(clippy::cast_possible_truncation)]
+        let s1 = (samples[1].clamp(-1.0, 1.0) * 32_767.0).round() as i32;
+        (s1 - predictor).abs()
+    } else {
+        0
+    };
+    let mut index: usize = IMA_STEP_TABLE
+        .iter()
+        .position(|&st| st >= init_delta)
+        .unwrap_or(0)
+        .min(88);
+
+    let nibble_count = samples.len().saturating_sub(1);
+    let packed_len = nibble_count.div_ceil(2);
+    let mut out = Vec::with_capacity(9 + packed_len);
+    out.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    out.extend_from_slice(&count_u16.to_le_bytes());
+    out.extend_from_slice(&first_i16.to_le_bytes());
+    #[allow(clippy::cast_possible_truncation)]
+    out.push(index as u8);
+
+    let mut pending_low: Option<u8> = None;
+    for &sample in &samples[1..] {
+        #[allow(clippy::cast_possible_truncation)]
+        let target = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i32;
+        let step = IMA_STEP_TABLE[index];
+        let mut diff = target - predictor;
+        let mut nibble = 0_u8;
+        if diff < 0 {
+            nibble = 8;
+            diff = -diff;
+        }
+        let mut vpdiff = step >> 3;
+        if diff >= step {
+            nibble |= 4;
+            diff -= step;
+            vpdiff += step;
+        }
+        let step2 = step >> 1;
+        if diff >= step2 {
+            nibble |= 2;
+            diff -= step2;
+            vpdiff += step2;
+        }
+        let step4 = step >> 2;
+        if diff >= step4 {
+            nibble |= 1;
+            vpdiff += step4;
+        }
+        if (nibble & 8) != 0 {
+            predictor -= vpdiff;
+        } else {
+            predictor += vpdiff;
+        }
+        predictor = predictor.clamp(-32_768, 32_767);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            index = (index as i32 + IMA_INDEX_TABLE[usize::from(nibble)]).clamp(0, 88) as usize;
+        }
+        if let Some(lo) = pending_low.take() {
+            out.push((lo & 0x0F) | ((nibble & 0x0F) << 4));
+        } else {
+            pending_low = Some(nibble);
+        }
+    }
+    if let Some(lo) = pending_low {
+        out.push(lo & 0x0F);
+    }
+    out
+}
+
+/// Decodes a self-contained `PKT_AUDIO_ADPCM` packet back to mono `-1.0..=1.0` PCM samples.
+#[must_use]
+pub fn decode_adpcm_voice_packet(body: &[u8]) -> Option<(u32, Vec<f32>)> {
+    if body.len() < 9 {
+        return None;
+    }
+    let sample_rate_hz =
+        u32::from_le_bytes([body[0], body[1], body[2], body[3]]).clamp(8_000, 192_000);
+    let count = usize::from(u16::from_le_bytes([body[4], body[5]]));
+    if count == 0 || count > 4_096 {
+        return None;
+    }
+    let first_i16 = i16::from_le_bytes([body[6], body[7]]);
+    let mut index = usize::from(body[8]).min(88);
+    let mut predictor = i32::from(first_i16);
+
+    let packed = &body[9..];
+    let needed_bytes = count.saturating_sub(1).div_ceil(2);
+    if packed.len() < needed_bytes {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(count);
+    #[allow(clippy::cast_precision_loss)]
+    out.push((predictor as f32 / 32_768.0).clamp(-1.0, 1.0));
+
+    let mut emitted = 1usize;
+    for &byte in &packed[..needed_bytes] {
+        for shift in [0_u8, 4_u8] {
+            if emitted >= count {
+                break;
+            }
+            let nibble = (byte >> shift) & 0x0F;
+            let step = IMA_STEP_TABLE[index];
+            let mut vpdiff = step >> 3;
+            if (nibble & 4) != 0 {
+                vpdiff += step;
+            }
+            if (nibble & 2) != 0 {
+                vpdiff += step >> 1;
+            }
+            if (nibble & 1) != 0 {
+                vpdiff += step >> 2;
+            }
+            if (nibble & 8) != 0 {
+                predictor -= vpdiff;
+            } else {
+                predictor += vpdiff;
+            }
+            predictor = predictor.clamp(-32_768, 32_767);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                index = (index as i32 + IMA_INDEX_TABLE[usize::from(nibble)]).clamp(0, 88) as usize;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            out.push((predictor as f32 / 32_768.0).clamp(-1.0, 1.0));
+            emitted += 1;
+        }
+    }
+
+    Some((sample_rate_hz, out))
+}
+
+/// Builds a binary zero-knowledge E2EE relay frame for `/ws`:
+/// `[0xEC, 0x01, peer_len: u8, peer_utf8..., call_len: u8, call_utf8..., e2ee_payload...]`
+#[must_use]
+pub fn build_e2ee_relay_frame(
+    peer_user_id: &str,
+    call_id: &str,
+    e2ee_payload: &[u8],
+) -> Option<Vec<u8>> {
+    let peer_bytes = peer_user_id.as_bytes();
+    let call_bytes = call_id.as_bytes();
+    let peer_len = u8::try_from(peer_bytes.len()).ok()?;
+    let call_len = u8::try_from(call_bytes.len()).ok()?;
+    if peer_len == 0 || peer_len > 64 || call_len == 0 || call_len > 80 || e2ee_payload.len() < 29 {
+        return None;
+    }
+    let total = 4 + peer_bytes.len() + call_bytes.len() + e2ee_payload.len();
+    if total > MAX_RELAY_WIRE_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.push(E2EE_RELAY_MAGIC);
+    out.push(E2EE_RELAY_KIND_MEDIA);
+    out.push(peer_len);
+    out.extend_from_slice(peer_bytes);
+    out.push(call_len);
+    out.extend_from_slice(call_bytes);
+    out.extend_from_slice(e2ee_payload);
+    Some(out)
+}
+
+/// Parses an incoming zero-knowledge E2EE binary relay frame from `/ws`.
+#[must_use]
+pub fn parse_e2ee_relay_frame(data: &[u8]) -> Option<(&str, &str, &[u8])> {
+    if data.len() > MAX_RELAY_WIRE_BYTES || data.len() < 4 + 29 {
+        return None;
+    }
+    if data[0] != E2EE_RELAY_MAGIC || data[1] != E2EE_RELAY_KIND_MEDIA {
+        return None;
+    }
+    let peer_len = usize::from(data[2]);
+    if peer_len == 0 || peer_len > 64 || 3 + peer_len + 1 >= data.len() {
+        return None;
+    }
+    let peer_uid = std::str::from_utf8(&data[3..3 + peer_len]).ok()?;
+    let call_len_idx = 3 + peer_len;
+    let call_len = usize::from(data[call_len_idx]);
+    let payload_off = call_len_idx + 1 + call_len;
+    if call_len == 0 || call_len > 80 || payload_off + 29 > data.len() {
+        return None;
+    }
+    let call_id = std::str::from_utf8(&data[call_len_idx + 1..payload_off]).ok()?;
+    Some((peer_uid, call_id, &data[payload_off..]))
 }
 
 fn parse_stun_xor_mapped_address(attrs: &[u8]) -> Option<SocketAddr> {
@@ -1825,5 +2639,111 @@ mod tests {
         assert_eq!(viewer.local_decoder_caps.load(Ordering::Relaxed), 0x01);
 
         viewer.stop();
+    }
+
+    #[test]
+    fn adpcm_24khz_voice_codec_preserves_speech_sine_and_compact_size() {
+        let sr = RELAY_VOICE_SAMPLE_RATE_HZ;
+        let samples: Vec<f32> = (0..RELAY_VOICE_BLOCK_SAMPLES)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.45 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.25 * (2.0 * std::f32::consts::PI * 880.0 * t).sin()
+            })
+            .collect();
+
+        let encoded = encode_adpcm_voice_packet(sr, &samples);
+        assert!(
+            encoded.len() <= 260,
+            "20 ms @ 24 kHz IMA-ADPCM should stay compact (<= 260 B), got {}",
+            encoded.len()
+        );
+
+        let (dec_sr, decoded) = decode_adpcm_voice_packet(&encoded).expect("decode adpcm");
+        assert_eq!(dec_sr, sr);
+        assert_eq!(decoded.len(), samples.len());
+
+        let sig_pow: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let err_pow: f64 = samples
+            .iter()
+            .zip(decoded.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a - b);
+                d * d
+            })
+            .sum();
+        let snr_db = 10.0 * (sig_pow / err_pow.max(1e-12)).log10();
+        assert!(
+            snr_db >= 24.0,
+            "IMA-ADPCM voice SNR must be >= 24 dB, got {snr_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn e2ee_binary_relay_fallback_delivers_audio_when_udp_is_blocked_by_symmetric_nat() {
+        let a = P2pMediaSession::start().expect("p2p A");
+        let b = P2pMediaSession::start().expect("p2p B");
+
+        // Register each other with unreachable dummy UDP addresses (simulating Symmetric NAT / CGNAT block)
+        assert!(a.register_peer("u_b", Some("192.0.2.1:55555"), None, &b.public_key_hex));
+        assert!(b.register_peer("u_a", Some("192.0.2.2:55556"), None, &a.public_key_hex));
+        // Idempotent re-register with same key returns false
+        assert!(!a.register_peer("u_b", Some("192.0.2.1:55555"), None, &b.public_key_hex));
+
+        // Capture zero-hop decoded audio on peer B
+        let rx_samples = Arc::new(Mutex::new(Vec::<(String, u32, usize)>::new()));
+        let rx_sink_cap = Arc::clone(&rx_samples);
+        b.set_audio_rx_sink(Some(Arc::new(move |uid: &str, sr: u32, pcm: &[f32]| {
+            if let Ok(mut g) = rx_sink_cap.lock() {
+                g.push((uid.to_owned(), sr, pcm.len()));
+            }
+        })));
+
+        // Wire mock zero-knowledge server relay (rewrites to_uid -> verified from_uid, zero decryption!)
+        let b_recv = Arc::clone(&b);
+        a.set_relay_context(
+            "call_cgnat_1".to_owned(),
+            Some(Arc::new(move |wire: Vec<u8>| {
+                let (to_uid, cid, e2ee_payload) =
+                    parse_e2ee_relay_frame(&wire).expect("valid relay wire");
+                assert_eq!(to_uid, "u_b");
+                assert_eq!(cid, "call_cgnat_1");
+                let forwarded =
+                    build_e2ee_relay_frame("u_a", cid, e2ee_payload).expect("rewrite header");
+                b_recv.ingest_relayed_frame(&forwarded);
+            })),
+        );
+        b.set_relay_context("call_cgnat_1".to_owned(), None);
+
+        // Simulate grace period elapsed with zero direct UDP replies (Symmetric NAT)
+        if let Ok(mut g) = a.peers_tx.write() {
+            if let Some(p) = g.get_mut("u_b") {
+                p.registered_at = Instant::now() - Duration::from_secs(3);
+            }
+        }
+        assert_eq!(a.peer_transport_status("u_b"), PeerTransportStatus::RelayedE2ee);
+
+        // Feed 25 ms of 48 kHz mono audio (1200 samples -> 600 @ 24 kHz -> emits a 480-sample ADPCM block)
+        let mic_48k: Vec<f32> = (0..1_200)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 300.0 * (i as f32 / 48_000.0)).sin())
+            .collect();
+        a.send_audio_hifi(48_000, 24, &mic_48k);
+
+        let received = rx_samples.lock().expect("rx lock");
+        assert!(
+            !received.is_empty(),
+            "peer B must receive decoded E2EE relayed audio when UDP is blocked"
+        );
+        assert_eq!(received[0].0, "u_a");
+        assert_eq!(received[0].1, RELAY_VOICE_SAMPLE_RATE_HZ);
+        assert_eq!(received[0].2, RELAY_VOICE_BLOCK_SAMPLES);
+        assert!(
+            b.has_connected_peer("u_a"),
+            "peer B should mark peer A connected via E2EE relay"
+        );
+        assert_eq!(b.peer_transport_status("u_a"), PeerTransportStatus::RelayedE2ee);
+
+        a.stop();
+        b.stop();
     }
 }

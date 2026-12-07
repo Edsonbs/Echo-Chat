@@ -706,6 +706,37 @@ fn render_conversation_cards(
 
         title_row = title_row.push(Space::with_width(Length::Fill));
 
+        if let Some(live_call) = state.active_call_for_conv(&conv.id) {
+            let count = live_call.participants.len();
+            let call_badge = container(
+                row![
+                    Icon::Phone.view(10.0, Color::from_rgb(0.655, 0.953, 0.816)),
+                    Space::with_width(3),
+                    text(format!("{count}"))
+                        .size(10)
+                        .color(Color::from_rgb(0.655, 0.953, 0.816))
+                        .wrapping(text::Wrapping::None),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 6])
+            .clip(true)
+            .style(|_t| container::Style {
+                background: Some(iced::Background::Color(composite_over(
+                    TOP_NAV_SURFACE,
+                    ACCENT_EMERALD_SYNC,
+                    0.26,
+                ))),
+                border: iced::Border {
+                    color: composite_over(TOP_NAV_SURFACE, ACCENT_EMERALD_SYNC, 0.65),
+                    width: 1.0,
+                    radius: 999.0.into(),
+                },
+                ..container::Style::default()
+            });
+            title_row = title_row.push(call_badge).push(Space::with_width(6));
+        }
+
         if !time_label.is_empty() {
             title_row = title_row.push(
                 text(time_label)

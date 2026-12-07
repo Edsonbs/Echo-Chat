@@ -26,9 +26,9 @@ use echo_media::capture::{
 use echo_net::client::EchoApiClient;
 use echo_net::p2p::P2pMediaSession;
 use echo_net::protocol::{
-    AmigoDto, ConversacionDto, EstadoDto, ExpulsionTemporalDto, FechaOcupadaDto,
-    HorarioSemanalDto, MensajeDto, ParticipanteDto, ProveedorCalendarioDto, SolicitudDto,
-    UsuarioDto, WorkspaceSnapshotDto,
+    ActiveCallRoomDto, AmigoDto, ConversacionDto, EstadoDto, ExpulsionTemporalDto,
+    FechaOcupadaDto, HorarioSemanalDto, MensajeDto, ParticipanteDto, ProveedorCalendarioDto,
+    SolicitudDto, UsuarioDto, WorkspaceSnapshotDto,
 };
 use echo_net::ws::WsConnectionHandle;
 use echo_storage::models::{
@@ -2181,6 +2181,14 @@ pub struct EchoUiState {
     pub incoming_ring_last_seen_at: Option<Instant>,
     /// Tracks automatic P2P UDP offer retries (`peer_user_id -> (last_sent_at, attempts)`) for unverified peers.
     pub p2p_offer_retries: HashMap<String, (Instant, u8)>,
+    /// Cooldown per remote peer for echoing back `P2pOffer` replies (prevents offer storms while guaranteeing recovery).
+    pub p2p_offer_last_replied_at: HashMap<String, Instant>,
+    /// Authoritative single active call room per conversation (`conversacion_id -> ActiveCallRoomDto`),
+    /// driving the unified green `"Unirse"` button across groups & 1-to-1 DMs and preventing split calls.
+    pub active_calls_by_conv: HashMap<String, ActiveCallRoomDto>,
+    /// Monotonic instant when the local user became the sole survivor in an `Active` call
+    /// (enables seamless rejoin without booting the survivor, with a safe 3-minute idle auto-hangup).
+    pub solo_active_since: Option<Instant>,
     /// Peer user IDs muted ONLY locally ("Silenciar para mí") on this client.
     pub locally_muted_peers: HashSet<String>,
     /// Selected 10-level discrete timeout slider index (`0..=9`).
@@ -2557,6 +2565,9 @@ impl EchoUiState {
             outgoing_last_invite_at: None,
             incoming_ring_last_seen_at: None,
             p2p_offer_retries: HashMap::new(),
+            p2p_offer_last_replied_at: HashMap::new(),
+            active_calls_by_conv: HashMap::new(),
+            solo_active_since: None,
             locally_muted_peers: HashSet::new(),
             timeout_slider_level: 0,
             active_timeouts: Vec::new(),
@@ -2577,6 +2588,8 @@ impl EchoUiState {
             if let Some(cache) = load_workspace_cache() {
                 if let Some(snap) = cache.snapshot {
                     state.apply_workspace_snapshot(snap);
+                    // Never show stale disk-cached calls before live server sync/WS confirms them!
+                    state.active_calls_by_conv.clear();
                 }
                 if !cache.active_conv_id.is_empty()
                     && state
@@ -2682,6 +2695,13 @@ impl EchoUiState {
         self.now = Local::now();
         self.active_timeouts = snap.expulsiones_activas;
         self.timeouts_synced_at = Instant::now();
+        self.active_calls_by_conv.clear();
+        for room in snap.llamadas_activas {
+            if !room.participants.is_empty() && !room.call_id.is_empty() {
+                self.active_calls_by_conv
+                    .insert(room.conversacion_id.clone(), room);
+            }
+        }
         let local_today = self.now.date_naive();
         if let Ok(parsed) = NaiveDate::parse_from_str(snap.server_date.trim(), "%Y-%m-%d") {
             self.server_today = parsed.max(local_today);
@@ -3039,6 +3059,7 @@ impl EchoUiState {
         self.auth_challenge = None;
         self.auth_verify_code_input.clear();
         self.active_timeouts.clear();
+        self.active_calls_by_conv.clear();
         self.locally_muted_peers.clear();
         self.call_started_at = None;
         self.auth_password_input.clear();
@@ -3088,9 +3109,15 @@ impl EchoUiState {
         self.is_deafened = false;
         self.pre_deafen_muted = false;
         self.remote_video_decoder.set_pli_sink(None);
+        if let Some(ref ws) = self.ws {
+            ws.set_binary_rx_sink(None);
+        }
         if let Some(p2p) = self.p2p.take() {
             p2p.set_screen_frame_rx_sink(None);
             p2p.set_screen_pli_sink(None);
+            p2p.set_audio_rx_sink(None);
+            p2p.set_screen_audio_rx_sink(None);
+            p2p.set_relay_context(String::new(), None);
             p2p.stop();
         }
         if let Some(cam) = self.webcam_capture.take() {
@@ -3125,9 +3152,30 @@ impl EchoUiState {
         self.outgoing_last_invite_at = None;
         self.incoming_ring_last_seen_at = None;
         self.p2p_offer_retries.clear();
+        self.p2p_offer_last_replied_at.clear();
+        self.solo_active_since = None;
         self.locally_muted_peers.clear();
         self.call_phase = CallSessionPhase::Idle;
         self.sync_mosaic_tile_targets();
+    }
+
+    /// Returns the authoritative ongoing call room for `conv_id`, if at least one participant is in it.
+    #[must_use]
+    pub fn active_call_for_conv(&self, conv_id: &str) -> Option<&ActiveCallRoomDto> {
+        self.active_calls_by_conv
+            .get(conv_id)
+            .filter(|r| !r.participants.is_empty())
+    }
+
+    /// Returns `true` when the local user is currently active or ringing inside `conv_id`'s call.
+    #[must_use]
+    pub fn is_local_in_call_for_conv(&self, conv_id: &str) -> bool {
+        matches!(
+            &self.call_phase,
+            CallSessionPhase::Active { conversacion_id, .. }
+            | CallSessionPhase::OutgoingRinging { conversacion_id, .. }
+                if conversacion_id == conv_id
+        )
     }
 
     /// Dynamically switches GPU local-preview readback ON/OFF so playing fullscreen games

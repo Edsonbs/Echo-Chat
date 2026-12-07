@@ -36,7 +36,8 @@ use crate::theme::{
     avatar_circle_style, composite_over, composer_pill_container_style, danger_pill_button_style,
     dark_scrollable_style, floating_input_style, floating_island_style, ghost_text_button_style,
     icon_circle_button_style, incoming_message_bubble_style, indigo_circle_button_style,
-    inline_hashtag_button_style, inline_mention_button_style, list_item_button_style,
+    inline_hashtag_button_style, inline_mention_button_style, join_call_green_pill_button_style,
+    list_item_button_style,
     own_message_card_style, own_quote_block_style, popover_menu_style, reply_quote_animated_style,
     reply_quote_style, resonance_card_style, sending_flight_bubble_style, status_dot_badge_style,
     status_dot_color, subtle_pill_button_style, subtle_rule_style, today_separator_pill_style,
@@ -634,36 +635,110 @@ fn render_conversation_header(
             .into()
     };
 
-    let call_3d_btn = button(
-        container(Icon::Phone.view(icon_sz, TEXT_PRIMARY))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fixed(btn_sz))
-    .height(Length::Fixed(btn_sz))
-    .padding(0)
-    .style(icon_circle_button_style(false))
-    .on_press(EchoUiMessage::StartOutgoingCall { with_video: false });
-
-    let video_av1_btn = button(
-        container(Icon::Video.view(icon_sz, TEXT_PRIMARY))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fixed(btn_sz))
-    .height(Length::Fixed(btn_sz))
-    .padding(0)
-    .style(icon_circle_button_style(false))
-    .on_press(EchoUiMessage::StartOutgoingCall { with_video: true });
-
     right_actions = right_actions.push(chat_search_widget);
-    right_actions = right_actions.push(call_3d_btn);
-    if !metrics.ultra_compact_header {
-        right_actions = right_actions.push(video_av1_btn);
+
+    let active_conv_id = state.active_conversacion_id.clone();
+    let ongoing_room = state.active_call_for_conv(&active_conv_id);
+    let already_in_this_call = state.is_local_in_call_for_conv(&active_conv_id);
+
+    if already_in_this_call || ongoing_room.is_some() {
+        // Unified green "Unirse" / "En llamada" pill button for BOTH groups and 1-to-1 chats:
+        // replaces the two separate Voice & Video call buttons so split/duplicate calls NEVER happen!
+        let peer_count = ongoing_room.map_or(state.spatial_avatars.len(), |r| r.participants.len());
+        let live_dot = container(Space::new(Length::Fixed(7.0), Length::Fixed(7.0)))
+            .clip(true)
+            .style(move |_t| container::Style {
+                background: Some(iced::Background::Color(if already_in_this_call {
+                    Color::from_rgb(0.204, 0.827, 0.600)
+                } else {
+                    Color::from_rgb(0.82, 0.99, 0.90)
+                })),
+                border: iced::Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.40),
+                    width: 1.0,
+                    radius: 999.0.into(),
+                },
+                ..container::Style::default()
+            });
+
+        let label = if already_in_this_call {
+            if metrics.ultra_compact_header {
+                "En llamada".to_owned()
+            } else if peer_count >= 2 {
+                format!("En llamada · {peer_count}")
+            } else {
+                "En llamada".to_owned()
+            }
+        } else if metrics.ultra_compact_header || peer_count <= 1 {
+            "Unirse".to_owned()
+        } else {
+            format!("Unirse · {peer_count}")
+        };
+
+        let icon_color = if already_in_this_call {
+            Color::from_rgb(0.655, 0.953, 0.816)
+        } else {
+            Color::WHITE
+        };
+
+        let join_msg = if already_in_this_call {
+            EchoUiMessage::SwitchWorkspacePane(ActiveWorkspacePane::SpatialRoom3D)
+        } else {
+            EchoUiMessage::JoinExistingCall {
+                conversacion_id: active_conv_id,
+            }
+        };
+
+        let unified_join_btn = button(
+            row![
+                live_dot,
+                Space::with_width(6),
+                Icon::Phone.view(icon_sz - 2.0, icon_color),
+                Space::with_width(6),
+                text(label)
+                    .size(if metrics.ultra_compact_header { 12 } else { 13 })
+                    .color(icon_color)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(btn_sz))
+        .padding([0, if metrics.ultra_compact_header { 11 } else { 14 }])
+        .style(join_call_green_pill_button_style(already_in_this_call))
+        .on_press(join_msg);
+
+        right_actions = right_actions.push(unified_join_btn);
+    } else {
+        let call_3d_btn = button(
+            container(Icon::Phone.view(icon_sz, TEXT_PRIMARY))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(btn_sz))
+        .height(Length::Fixed(btn_sz))
+        .padding(0)
+        .style(icon_circle_button_style(false))
+        .on_press(EchoUiMessage::StartOutgoingCall { with_video: false });
+
+        let video_av1_btn = button(
+            container(Icon::Video.view(icon_sz, TEXT_PRIMARY))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(btn_sz))
+        .height(Length::Fixed(btn_sz))
+        .padding(0)
+        .style(icon_circle_button_style(false))
+        .on_press(EchoUiMessage::StartOutgoingCall { with_video: true });
+
+        right_actions = right_actions.push(call_3d_btn);
+        if !metrics.ultra_compact_header {
+            right_actions = right_actions.push(video_av1_btn);
+        }
     }
 
     let sep_gap = if metrics.ultra_compact_header { 6 } else { 10 };

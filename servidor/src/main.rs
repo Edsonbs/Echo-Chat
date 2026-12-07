@@ -544,7 +544,13 @@ async fn sync_workspace(
     headers: HeaderMap,
 ) -> Result<Json<crate::models::WorkspaceSnapshotDto>, ApiError> {
     let (_token, user) = authenticate_request(&state, &headers, addr).await?;
-    let snapshot = state.db.build_workspace_snapshot(&user.id).await?;
+    let mut snapshot = state.db.build_workspace_snapshot(&user.id).await?;
+    let conv_ids: Vec<String> = snapshot
+        .conversaciones
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    snapshot.llamadas_activas = state.hub.active_calls_for_conversations(&conv_ids).await;
     Ok(Json(snapshot))
 }
 
@@ -1083,6 +1089,9 @@ async fn apply_member_timeout(
             },
         )
         .await;
+    if let Some(outcome) = state.hub.record_call_leave(&conv_id, &req.user_id).await {
+        ws::broadcast_leave_outcome(&state.db, &state.hub, &req.user_id, outcome).await;
+    }
     state
         .hub
         .broadcast_to_users(
@@ -1668,116 +1677,175 @@ mod tests {
             let hub = WsHub::default();
             // Solo invite + hangup -> NO call log
             hub.record_call_join("conv_1", "u_owner").await;
-            assert!(hub.record_call_leave("conv_1", "u_owner").await.is_none());
+            let solo_out = hub
+                .record_call_leave("conv_1", "u_owner")
+                .await
+                .expect("leave outcome");
+            assert!(solo_out.remaining_room.is_none());
+            assert!(solo_out.ended_call_log.is_none());
 
-            // Multi-user call (3 peers): 3->2 emits None, 2->1 emits Some, 1->0 emits None
+            // Multi-user call (3 peers): room stays alive at 2 and at 1 (so peers can rejoin!),
+            // and emits CALL_LOG exactly once when the LAST participant leaves (1 -> 0).
             hub.record_call_join("conv_1", "u_owner").await;
             hub.record_call_join("conv_1", "u_admin").await;
             hub.record_call_join("conv_1", "u_member").await;
-            assert!(hub.record_call_leave("conv_1", "u_member").await.is_none());
-            let (author, dur, peak) = hub
+
+            let out_3_to_2 = hub
+                .record_call_leave("conv_1", "u_member")
+                .await
+                .expect("3->2");
+            assert!(out_3_to_2.ended_call_log.is_none());
+            assert_eq!(
+                out_3_to_2.remaining_room.as_ref().map(|r| r.participants.len()),
+                Some(2)
+            );
+
+            let out_2_to_1 = hub
                 .record_call_leave("conv_1", "u_admin")
                 .await
-                .expect("should emit call log when dropping from 2 to 1");
+                .expect("2->1");
+            assert!(out_2_to_1.ended_call_log.is_none());
+            assert_eq!(
+                out_2_to_1.remaining_room.as_ref().map(|r| r.participants.len()),
+                Some(1)
+            );
+
+            let out_1_to_0 = hub
+                .record_call_leave("conv_1", "u_owner")
+                .await
+                .expect("1->0");
+            assert!(out_1_to_0.remaining_room.is_none());
+            let (author, dur, peak) = out_1_to_0
+                .ended_call_log
+                .expect("should emit call log when last participant leaves established call");
             assert_eq!(author, "u_owner");
             assert!(dur >= 1);
             assert_eq!(peak, 3);
-            assert!(hub.record_call_leave("conv_1", "u_owner").await.is_none());
         });
     }
 
     #[test]
-    fn ws_hub_crash_eviction_pending_invite_delivery_and_glare_resolution() {
+    fn ws_hub_single_call_invariant_rejoin_and_e2ee_relay_auth() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .expect("tokio rt");
         rt.block_on(async {
             let hub = WsHub::default();
-            let (tx_a, _rx_a) = tokio::sync::mpsc::channel::<String>(16);
-            let (tx_b, _rx_b) = tokio::sync::mpsc::channel::<String>(16);
+            let (tx_a, _rx_a) = tokio::sync::mpsc::channel::<ws::WsOutFrame>(16);
+            let (tx_b, _rx_b) = tokio::sync::mpsc::channel::<ws::WsOutFrame>(16);
+            let (tx_c, _rx_c) = tokio::sync::mpsc::channel::<ws::WsOutFrame>(16);
+            let (tx_d, _rx_d) = tokio::sync::mpsc::channel::<ws::WsOutFrame>(16);
             let _conn_a = hub.register("u_a", tx_a).await;
 
-            // 1. User A calls User B while User B is offline / restarting Echo
+            // 1. User A calls conversation while B is offline -> B connects and receives active room + pending ring
             let out_a = hub
-                .upsert_call_invite("conv_dm", "call_1", "u_a", "Eddy", None, false, "2D")
+                .upsert_call_invite("conv_grp", "call_1", "u_a", "Eddy", "eddy", None, false, "2D")
                 .await;
             assert!(matches!(
                 out_a,
                 ws::CallInviteOutcome::CreatedOrRefreshed { .. }
             ));
 
-            // 2. User B connects WS while A is still ringing -> immediately gets pending invite!
             let _conn_b = hub.register("u_b", tx_b).await;
+            let _conn_c = hub.register("u_c", tx_c).await;
+            let _conn_d = hub.register("u_d", tx_d).await;
+
             let pending = hub
-                .pending_ringing_invites_for_user("u_b", &["conv_dm".to_owned()])
+                .pending_ringing_invites_for_user("u_b", &["conv_grp".to_owned()])
                 .await;
             assert_eq!(pending.len(), 1);
-            match &pending[0] {
-                models::WsPacket::CallInvite {
-                    call_id,
-                    caller_id,
-                    conversacion_id,
-                    ..
-                } => {
-                    assert_eq!(call_id, "call_1");
-                    assert_eq!(caller_id, "u_a");
-                    assert_eq!(conversacion_id, "conv_dm");
-                }
-                other => panic!("expected CallInvite, got {other:?}"),
-            }
 
-            // 3. Simultaneous calling glare: User B ALSO tries to call User A on `conv_dm` with `call_2`
-            //    -> server redirects User B into A's authoritative `call_1` instead of split-brain!
+            // 2. Simultaneous calling glare: B tries to start `call_2` in the SAME group ->
+            //    server atomically merges B into `call_1` (ZERO split-brain!)
             let glare = hub
-                .upsert_call_invite("conv_dm", "call_2", "u_b", "Primo", None, false, "2D")
+                .upsert_call_invite("conv_grp", "call_2", "u_b", "Primo", "primo", None, false, "2D")
                 .await;
             match glare {
-                ws::CallInviteOutcome::JoinedExistingRoom {
-                    existing_invite: models::WsPacket::CallInvite { call_id, caller_id, .. },
-                } => {
-                    assert_eq!(call_id, "call_1");
-                    assert_eq!(caller_id, "u_a");
+                ws::CallInviteOutcome::JoinedExistingRoom { room, newly_added } => {
+                    assert_eq!(room.call_id, "call_1");
+                    assert!(newly_added);
+                    assert_eq!(room.participants.len(), 2);
                 }
                 other => panic!("expected JoinedExistingRoom(call_1), got {other:?}"),
             }
 
-            // 4. User B accepts `call_1` -> active multi-user call established
-            hub.record_call_accept("conv_dm", "call_1", "u_b").await;
-
-            // 5. User B crashes & reopens Echo immediately (old socket still registered!) ->
-            //    orphan sweep (`evict_user_from_all_calls("u_b")`) immediately evicts B,
-            //    returns `call_1` for CallHangup broadcast + ended_call_log, AND leaves zero ghost room!
-            let evicted = hub.evict_user_from_all_calls("u_b").await;
-            assert_eq!(evicted.len(), 1);
-            assert_eq!(evicted[0].conversacion_id, "conv_dm");
-            assert_eq!(evicted[0].call_id, "call_1");
-            assert!(evicted[0].ended_call_log.is_some());
-
-            // 6. Because zero ghost survivor remains, User B can now call User A fresh with `call_3`!
-            let fresh_b = hub
-                .upsert_call_invite("conv_dm", "call_3", "u_b", "Primo", None, false, "2D")
-                .await;
-            assert!(matches!(
-                fresh_b,
-                ws::CallInviteOutcome::CreatedOrRefreshed { .. }
-            ));
-
-            // 7. If User A explicitly rejects `call_3`, A is excluded from pending & heartbeat refreshes
-            hub.record_call_reject("conv_dm", "call_3", "u_a").await;
-            assert!(hub
-                .pending_ringing_invites_for_user("u_a", &["conv_dm".to_owned()])
+            // 3. C joins via `join_existing_call`, then original initiator A leaves (`{B, C}` stay in `call_1`)
+            let joined_c = hub
+                .join_existing_call(
+                    "conv_grp",
+                    models::CallParticipantSummaryDto {
+                        user_id: "u_c".to_owned(),
+                        nombre: "Carlos".to_owned(),
+                        id_publico: "carlos".to_owned(),
+                        url_foto_perfil: None,
+                    },
+                )
                 .await
-                .is_empty());
-            let refresh_b = hub
-                .upsert_call_invite("conv_dm", "call_3", "u_b", "Primo", None, false, "2D")
+                .expect("C joins call_1");
+            assert_eq!(joined_c.call_id, "call_1");
+            assert_eq!(joined_c.participants.len(), 3);
+
+            let leave_a = hub
+                .record_call_leave("conv_grp", "u_a")
+                .await
+                .expect("A leaves");
+            let after_a = leave_a.remaining_room.expect("room stays alive with B and C");
+            assert_eq!(after_a.call_id, "call_1");
+            assert_ne!(after_a.initiator_id, "u_a", "initiator must rotate off departed user");
+
+            // 4. Even if A and D (who left / rejected) both try to start a brand-new `call_99`,
+            //    they are STILL merged straight into `call_1` — TWO calls in one group are IMPOSSIBLE!
+            let retry_a = hub
+                .upsert_call_invite("conv_grp", "call_99", "u_a", "Eddy", "eddy", None, false, "2D")
                 .await;
-            match refresh_b {
-                ws::CallInviteOutcome::CreatedOrRefreshed { skip_rejected, .. } => {
-                    assert!(skip_rejected.contains("u_a"));
+            match retry_a {
+                ws::CallInviteOutcome::JoinedExistingRoom { room, .. } => {
+                    assert_eq!(room.call_id, "call_1");
+                    assert_eq!(room.participants.len(), 3);
                 }
-                other => panic!("expected CreatedOrRefreshed with skip_rejected, got {other:?}"),
+                other => panic!("A must converge into call_1, got {other:?}"),
             }
+
+            // 5. E2EE binary relay zero-trust check: A & B (both in `call_1`) authorized; D (not in call) denied!
+            assert!(
+                hub.are_peers_in_same_call(Some("conv_grp"), "call_1", "u_a", "u_b")
+                    .await
+            );
+            assert!(
+                !hub.are_peers_in_same_call(Some("conv_grp"), "call_1", "u_a", "u_d")
+                    .await
+            );
+            let dummy_cipher = vec![0xAB_u8; 48];
+            let wire = ws::build_e2ee_relay_frame("u_b", "call_1", &dummy_cipher).expect("build");
+            let (parsed_to, parsed_call, parsed_payload) =
+                ws::parse_e2ee_relay_frame(&wire).expect("parse");
+            assert_eq!(parsed_to, "u_b");
+            assert_eq!(parsed_call, "call_1");
+            assert_eq!(parsed_payload, dummy_cipher.as_slice());
+
+            // 6. 1-to-1 survivor test: B and C leave, leaving only A -> room STILL alive so B can click "Unirse"!
+            let _ = hub.record_call_leave("conv_grp", "u_b").await;
+            let leave_c = hub.record_call_leave("conv_grp", "u_c").await.expect("C leaves");
+            assert_eq!(
+                leave_c.remaining_room.as_ref().map(|r| r.participants.len()),
+                Some(1)
+            );
+            assert!(leave_c.ended_call_log.is_none());
+
+            // 7. Reject marks rejected_by yet still returns live room snapshot so rejecting user can rejoin
+            let reject_d = hub
+                .record_call_reject("conv_grp", "call_1", "u_d")
+                .await
+                .expect("room still active");
+            assert_eq!(reject_d.call_id, "call_1");
+
+            // 8. Last survivor A crashes/leaves -> room removed cleanly and CALL_LOG emitted!
+            let evicted_a = hub.evict_user_from_all_calls("u_a").await;
+            assert_eq!(evicted_a.len(), 1);
+            assert!(evicted_a[0].remaining_room.is_none());
+            assert!(evicted_a[0].ended_call_log.is_some());
+            assert!(hub.room_snapshot("conv_grp").await.is_none());
         });
     }
 

@@ -211,6 +211,36 @@ pub struct ExpulsionTemporalDto {
     pub segundos_restantes: u64,
 }
 
+/// Summary of a user currently participating in an active voice/video call room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallParticipantSummaryDto {
+    /// Participant user ID.
+    pub user_id: String,
+    /// Display name.
+    pub nombre: String,
+    /// Public `@handle`.
+    pub id_publico: String,
+    /// Avatar URL or color hex.
+    pub url_foto_perfil: Option<String>,
+}
+
+/// Authoritative server snapshot of the single active call room for a conversation (1-on-1 or group).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCallRoomDto {
+    /// Authoritative call ID.
+    pub call_id: String,
+    /// Conversation ID.
+    pub conversacion_id: String,
+    /// Current room initiator/host user ID.
+    pub initiator_id: String,
+    /// Whether the room was initiated with video enabled.
+    pub with_video: bool,
+    /// `"2D"` or `"3D"`.
+    pub audio_mode: String,
+    /// Complete roster of currently connected participants in the call.
+    pub participants: Vec<CallParticipantSummaryDto>,
+}
+
 /// Full synced workspace snapshot from `GET /api/v1/sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshotDto {
@@ -235,6 +265,9 @@ pub struct WorkspaceSnapshotDto {
     /// Active temporary timeouts visible to the user across joined groups.
     #[serde(default)]
     pub expulsiones_activas: Vec<ExpulsionTemporalDto>,
+    /// Active call rooms across the user's conversations (at most one per conversation).
+    #[serde(default)]
+    pub llamadas_activas: Vec<ActiveCallRoomDto>,
     /// Current server local date (`YYYY-MM-DD`) used for past-date calendar validation.
     #[serde(default)]
     pub server_date: String,
@@ -371,6 +404,23 @@ pub enum WsPacket {
         user_handle: String,
         /// Accepting user avatar.
         user_avatar: Option<String>,
+    },
+    /// Explicitly join the single existing active call room in `conversacion_id` without ringing peers.
+    CallJoin {
+        /// Optional known call ID (server always converges onto the authoritative room `call_id`).
+        call_id: String,
+        /// Target conversation ID.
+        conversacion_id: String,
+        /// Whether the joiner wants to enable camera on entry.
+        #[serde(default)]
+        with_video: bool,
+    },
+    /// Authoritative server room state update for a conversation (`room: None` = no active call).
+    CallRoomState {
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Current active call room snapshot, or `None` when the call has ended.
+        room: Option<ActiveCallRoomDto>,
     },
     /// Incoming call rejected.
     CallReject {

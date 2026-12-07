@@ -939,6 +939,7 @@ impl ServerDb {
             fechas_ocupadas,
             proveedores_calendario,
             expulsiones_activas,
+            llamadas_activas: Vec::new(),
             server_date,
         })
     }

@@ -23,7 +23,8 @@ use echo_media::capture::{
 use echo_net::client::EchoApiClient;
 use echo_net::p2p::{P2pIncomingMedia, P2pMediaSession};
 use echo_net::protocol::{
-    AuthChallengeResponse, AuthResponse, AuthStepResponse, ExpulsionTemporalDto, WsPacket,
+    ActiveCallRoomDto, AuthChallengeResponse, AuthResponse, AuthStepResponse,
+    ExpulsionTemporalDto, WsPacket,
 };
 use echo_net::ws::{WsClientEvent, WsConnectionHandle};
 use echo_storage::models::{ConfiguracionDispositivoRecord, MensajeDetail, UsuarioRecord};
@@ -95,11 +96,16 @@ const CALL_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const OUTGOING_CALL_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 /// Automatically end unanswered outgoing calls after 45 s.
 const OUTGOING_CALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// Auto-hangup a solo surviving participant after 3 minutes alone with zero other peers.
+const SOLO_ACTIVE_CALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Auto-dismiss an `IncomingRinging` call if the caller stops refreshing invites for 18 s (e.g. caller crashed).
 const INCOMING_CALL_STALE_TIMEOUT: Duration = Duration::from_secs(18);
-/// Retry `P2pOffer` + UDP hole-punch keepalive every 2 s (up to 4 retries) for peers not yet UDP-verified.
-const P2P_OFFER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-const P2P_OFFER_MAX_RETRIES: u8 = 4;
+/// Fast `P2pOffer` + UDP hole-punch retry cadence during the initial handshake phase (first 5 retries).
+const P2P_OFFER_INITIAL_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Steady-state self-healing `P2pOffer` retry cadence for any peer not yet connected (never gives up!).
+const P2P_OFFER_STEADY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// Minimum cooldown between replying to incoming `P2pOffer` frames from the same peer.
+const P2P_OFFER_REPLY_COOLDOWN: Duration = Duration::from_millis(1_200);
 /// Idle authenticated WebSocket & Windows IME emoji drain interval when focused.
 const IDLE_WS_POLL_INTERVAL: Duration = Duration::from_millis(60);
 /// Ultra-low-power background WebSocket drain interval when the window is unfocused.
@@ -887,6 +893,9 @@ impl EchoApp {
             // ---------------- REAL P2P CALLS, RINGTONE, WEBCAM & SCREEN SHARE ----------------
             EchoUiMessage::StartOutgoingCall { with_video } => {
                 return self.handle_start_outgoing_call(with_video);
+            }
+            EchoUiMessage::JoinExistingCall { conversacion_id } => {
+                return self.handle_join_existing_call(conversacion_id, false);
             }
             EchoUiMessage::AcceptIncomingCall => {
                 return self.handle_accept_incoming_call();
@@ -3122,7 +3131,10 @@ impl EchoApp {
                                 }
                             }
                         }
-                        CallSessionPhase::OutgoingRinging { .. } => {
+                        CallSessionPhase::OutgoingRinging { call_id, .. } => {
+                            if let Some(p2p) = self.state.p2p.clone() {
+                                self.attach_p2p_relay(&p2p, &call_id);
+                            }
                             self.send_outgoing_call_invite();
                         }
                         CallSessionPhase::Active {
@@ -3130,14 +3142,14 @@ impl EchoApp {
                             conversacion_id,
                             ..
                         } => {
+                            if let Some(p2p) = self.state.p2p.clone() {
+                                self.attach_p2p_relay(&p2p, &call_id);
+                            }
                             if let Some(ref ws) = self.state.ws {
-                                ws.send(WsPacket::CallAccept {
+                                ws.send(WsPacket::CallJoin {
                                     call_id: call_id.clone(),
                                     conversacion_id: conversacion_id.clone(),
-                                    user_id: self.state.local_user.id.clone(),
-                                    user_name: self.state.local_user.nombre.clone(),
-                                    user_handle: self.state.local_user.id_publico.clone(),
-                                    user_avatar: self.state.local_user.url_foto_perfil.clone(),
+                                    with_video: self.state.selected_webcam.is_some(),
                                 });
                             }
                             let remote_ids: Vec<String> = self
@@ -3215,44 +3227,75 @@ impl EchoApp {
                 conversacion_id,
                 ..
             } => {
-                if self.state.ws_connected {
-                    if let Some(p2p) = self.state.p2p.clone() {
-                        let remote_ids: Vec<String> = self
-                            .state
-                            .spatial_avatars
-                            .iter()
-                            .filter(|p| p.user_id != self.state.local_user.id)
-                            .map(|p| p.user_id.clone())
-                            .collect();
-                        let now = Instant::now();
-                        let mut punched = false;
-                        for uid in remote_ids {
-                            if p2p.has_verified_peer(&uid) {
-                                self.state.p2p_offer_retries.remove(&uid);
-                            } else {
-                                let should_retry = match self.state.p2p_offer_retries.get(&uid) {
-                                    Some(&(last_at, attempts)) => {
-                                        attempts < P2P_OFFER_MAX_RETRIES
-                                            && last_at.elapsed() >= P2P_OFFER_RETRY_INTERVAL
+                // Solo-survivor safety watchdog: keep survivor in the call so dropped peers can rejoin
+                // with 1 click via the green "Unirse" button, auto-closing only after 3 min completely alone.
+                if self.state.spatial_avatars.len() <= 1 {
+                    let solo_since = *self
+                        .state
+                        .solo_active_since
+                        .get_or_insert_with(Instant::now);
+                    if solo_since.elapsed() >= SOLO_ACTIVE_CALL_TIMEOUT {
+                        if let Some(ref ws) = self.state.ws {
+                            ws.send(WsPacket::CallHangup {
+                                call_id,
+                                conversacion_id,
+                                user_id: self.state.local_user.id.clone(),
+                            });
+                        }
+                        self.state.teardown_call_media();
+                        self.state.status_banner = Some(
+                            "La llamada finalizó tras 3 minutos sin otros participantes."
+                                .to_owned(),
+                        );
+                    }
+                } else {
+                    self.state.solo_active_since = None;
+                    // Infinite self-healing mesh signaling: keep retrying P2pOffer for any peer whose
+                    // direct UDP AND E2EE relay paths are not yet connected (NEVER stops after 4 attempts!).
+                    if self.state.ws_connected {
+                        if let Some(p2p) = self.state.p2p.clone() {
+                            let remote_ids: Vec<String> = self
+                                .state
+                                .spatial_avatars
+                                .iter()
+                                .filter(|p| p.user_id != self.state.local_user.id)
+                                .map(|p| p.user_id.clone())
+                                .collect();
+                            let now = Instant::now();
+                            let mut punched = false;
+                            for uid in remote_ids {
+                                if p2p.has_connected_peer(&uid) {
+                                    self.state.p2p_offer_retries.remove(&uid);
+                                } else {
+                                    let should_retry = match self.state.p2p_offer_retries.get(&uid)
+                                    {
+                                        Some(&(last_at, attempts)) => {
+                                            let cadence = if attempts < 5 {
+                                                P2P_OFFER_INITIAL_RETRY_INTERVAL
+                                            } else {
+                                                P2P_OFFER_STEADY_RETRY_INTERVAL
+                                            };
+                                            last_at.elapsed() >= cadence
+                                        }
+                                        None => true,
+                                    };
+                                    if should_retry {
+                                        let next_attempts = self
+                                            .state
+                                            .p2p_offer_retries
+                                            .get(&uid)
+                                            .map_or(1, |&(_, a)| a.saturating_add(1));
+                                        self.state
+                                            .p2p_offer_retries
+                                            .insert(uid.clone(), (now, next_attempts));
+                                        self.send_p2p_offer_to(&call_id, &conversacion_id, &uid);
+                                        punched = true;
                                     }
-                                    None => true,
-                                };
-                                if should_retry {
-                                    let next_attempts = self
-                                        .state
-                                        .p2p_offer_retries
-                                        .get(&uid)
-                                        .map_or(1, |&(_, a)| a.saturating_add(1));
-                                    self.state
-                                        .p2p_offer_retries
-                                        .insert(uid.clone(), (now, next_attempts));
-                                    self.send_p2p_offer_to(&call_id, &conversacion_id, &uid);
-                                    punched = true;
                                 }
                             }
-                        }
-                        if punched {
-                            p2p.punch_keepalive();
+                            if punched {
+                                p2p.punch_keepalive();
+                            }
                         }
                     }
                 }
@@ -3681,19 +3724,128 @@ impl EchoApp {
                     } if cur_conv == conversacion_id && cur_cid == call_id => {
                         // Re-announce presence & P2P offer if the caller reconnected/refreshed
                         if let Some(ref ws) = self.state.ws {
-                            ws.send(WsPacket::CallAccept {
+                            ws.send(WsPacket::CallJoin {
                                 call_id: call_id.clone(),
                                 conversacion_id: conversacion_id.clone(),
-                                user_id: self.state.local_user.id.clone(),
-                                user_name: self.state.local_user.nombre.clone(),
-                                user_handle: self.state.local_user.id_publico.clone(),
-                                user_avatar: self.state.local_user.url_foto_perfil.clone(),
+                                with_video: self.state.selected_webcam.is_some(),
                             });
                         }
                         self.send_p2p_offer_to(&call_id, &conversacion_id, &caller_id);
                         self.broadcast_local_call_state();
                     }
                     _ => {}
+                }
+            }
+            WsPacket::CallJoin { .. } => {}
+            WsPacket::CallRoomState {
+                conversacion_id,
+                room,
+            } => {
+                // 1. Update authoritative active-call map powering the unified green "Unirse" button!
+                match &room {
+                    Some(r) if !r.participants.is_empty() && !r.call_id.is_empty() => {
+                        for p in &r.participants {
+                            if let Some(ref url) = p.url_foto_perfil {
+                                if url.starts_with("/api/v1/avatars/")
+                                    && !self.state.avatar_handles.contains_key(url)
+                                {
+                                    download_tasks.push(spawn_download_avatar(
+                                        self.state.api.clone(),
+                                        url.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        self.state
+                            .active_calls_by_conv
+                            .insert(conversacion_id.clone(), r.clone());
+                    }
+                    _ => {
+                        self.state.active_calls_by_conv.remove(&conversacion_id);
+                    }
+                }
+
+                // 2. Reconcile our active / ringing call phase against the authoritative server room!
+                match room {
+                    None => match &self.state.call_phase {
+                        CallSessionPhase::IncomingRinging {
+                            conversacion_id: cur_conv,
+                            ..
+                        } if cur_conv == &conversacion_id => {
+                            self.state.teardown_call_media();
+                        }
+                        CallSessionPhase::OutgoingRinging {
+                            conversacion_id: cur_conv,
+                            ..
+                        }
+                        | CallSessionPhase::Active {
+                            conversacion_id: cur_conv,
+                            ..
+                        } if cur_conv == &conversacion_id => {
+                            self.state.teardown_call_media();
+                            self.state.status_banner =
+                                Some("La llamada ha finalizado.".to_owned());
+                        }
+                        _ => {}
+                    },
+                    Some(r) => {
+                        let local_uid = self.state.local_user.id.clone();
+                        let local_in_room = r.participants.iter().any(|p| p.user_id == local_uid);
+                        match self.state.call_phase.clone() {
+                            CallSessionPhase::OutgoingRinging {
+                                call_id: cur_cid,
+                                conversacion_id: cur_conv,
+                                target_title,
+                                ..
+                            } if cur_conv == conversacion_id && local_in_room => {
+                                // Converge onto authoritative `r.call_id` (prevents simultaneous-call split-brain
+                                // even when the original initiator left and tried to start a new call!)
+                                if r.call_id != cur_cid || r.participants.len() >= 2 {
+                                    self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
+                                    self.state.audio_engine.set_in_call(true);
+                                    if r.audio_mode == "2D" || r.audio_mode == "3D" {
+                                        self.state.device_config.modo_audio_llamada =
+                                            r.audio_mode.clone();
+                                    }
+                                    self.state.call_started_at = Some(Instant::now());
+                                    self.state.outgoing_ring_started_at = None;
+                                    self.state.outgoing_last_invite_at = None;
+                                    self.state.call_phase = CallSessionPhase::Active {
+                                        call_id: r.call_id.clone(),
+                                        conversacion_id: conversacion_id.clone(),
+                                        title: target_title,
+                                    };
+                                    if let Some(p2p) = self.state.p2p.clone() {
+                                        self.attach_p2p_relay(&p2p, &r.call_id);
+                                    }
+                                    self.reconcile_active_call_roster(&r);
+                                    self.broadcast_local_call_state();
+                                }
+                            }
+                            CallSessionPhase::Active {
+                                call_id: cur_cid,
+                                conversacion_id: cur_conv,
+                                title,
+                            } if cur_conv == conversacion_id => {
+                                if !local_in_room {
+                                    self.state.teardown_call_media();
+                                } else {
+                                    if cur_cid != r.call_id {
+                                        self.state.call_phase = CallSessionPhase::Active {
+                                            call_id: r.call_id.clone(),
+                                            conversacion_id: conversacion_id.clone(),
+                                            title,
+                                        };
+                                        if let Some(p2p) = self.state.p2p.clone() {
+                                            self.attach_p2p_relay(&p2p, &r.call_id);
+                                        }
+                                    }
+                                    self.reconcile_active_call_roster(&r);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             WsPacket::CallAccept {
@@ -3731,12 +3883,17 @@ impl EchoApp {
                         self.state.call_started_at = Some(Instant::now());
                         self.state.outgoing_ring_started_at = None;
                         self.state.outgoing_last_invite_at = None;
+                        self.state.solo_active_since = None;
                         self.state.call_phase = CallSessionPhase::Active {
                             call_id: call_id.clone(),
                             conversacion_id: conversacion_id.clone(),
                             title: target_title,
                         };
+                        if let Some(p2p) = self.state.p2p.clone() {
+                            self.attach_p2p_relay(&p2p, &call_id);
+                        }
                     }
+                    self.state.solo_active_since = None;
                     self.state.ensure_local_call_participant();
                     self.state.upsert_remote_call_participant(
                         &user_id,
@@ -3761,9 +3918,9 @@ impl EchoApp {
                     call_id: cid,
                     target_title,
                     ..
-                } = &self.state.call_phase
+                } = self.state.call_phase.clone()
                 {
-                    if cid == &call_id && user_id != self.state.local_user.id {
+                    if cid == call_id && user_id != self.state.local_user.id {
                         let is_group = self
                             .state
                             .conversaciones
@@ -3771,9 +3928,22 @@ impl EchoApp {
                             .find(|c| c.id == conversacion_id)
                             .is_some_and(echo_storage::models::ConversacionSummary::es_grupo);
                         if !is_group {
-                            let msg = format!("Llamada rechazada en {target_title}.");
-                            self.state.teardown_call_media();
-                            self.state.status_banner = Some(msg);
+                            // Silence outgoing ringtone yet keep the 1-to-1 room open so the peer can
+                            // still click the unified green "Unirse" button if they dismissed by mistake!
+                            self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
+                            self.state.audio_engine.set_in_call(true);
+                            self.state.outgoing_ring_started_at = None;
+                            self.state.outgoing_last_invite_at = None;
+                            self.state.call_started_at = Some(Instant::now());
+                            self.state.solo_active_since = Some(Instant::now());
+                            self.state.call_phase = CallSessionPhase::Active {
+                                call_id,
+                                conversacion_id,
+                                title: target_title.clone(),
+                            };
+                            self.state.status_banner = Some(format!(
+                                "{target_title} rechazó la llamada. Puedes colgar o esperar a que se una."
+                            ));
                         }
                     }
                 }
@@ -3804,29 +3974,15 @@ impl EchoApp {
                     } if cid == &call_id
                         || (cur_conv == &conversacion_id && call_id.is_empty()) =>
                     {
-                        self.state.spatial_avatars.retain(|p| p.user_id != user_id);
-                        self.state.p2p_offer_retries.remove(&user_id);
-                        self.state.remote_webcam_frames.remove(&user_id);
-                        self.state.remote_screen_frames.remove(&user_id);
-                        self.state.remote_screen_tiles.remove(&user_id);
-                        self.state.audio_engine.clear_remote_screen_audio(&user_id);
-                        if matches!(
-                            &self.state.call_fullscreen_video,
-                            Some(crate::state::CallFullscreenTarget::RemoteScreen(cur)) if cur == &user_id
-                        ) {
-                            self.state.call_fullscreen_video = None;
-                            self.state.call_pip.reset();
-                        }
-                        if let Some(ref p2p) = self.state.p2p {
-                            p2p.remove_peer(&user_id);
-                        }
+                        self.remove_remote_call_peer(&user_id);
+                        // NEVER kick the surviving participant out of the call (works for groups AND 1-to-1!):
+                        // the survivor remains in Active while the departed peer gets the green "Unirse" button.
                         if self.state.spatial_avatars.len() <= 1 {
-                            self.state.teardown_call_media();
-                            self.state.status_banner =
-                                Some("La llamada ha finalizado.".to_owned());
-                        } else {
-                            self.state.sync_mosaic_tile_targets();
+                            self.state
+                                .solo_active_since
+                                .get_or_insert_with(Instant::now);
                         }
+                        self.state.sync_mosaic_tile_targets();
                     }
                     _ => {}
                 }
@@ -3851,13 +4007,16 @@ impl EchoApp {
                         if cid == &call_id
                 );
                 if active_matches {
+                    let mut key_new_or_rotated = false;
+                    let mut peer_connected = false;
                     if let Some(ref p2p) = self.state.p2p {
-                        p2p.register_peer(
+                        key_new_or_rotated = p2p.register_peer(
                             &from_user_id,
                             public_addr.as_deref(),
                             local_addr.as_deref(),
                             &x25519_pubkey_hex,
                         );
+                        peer_connected = p2p.has_connected_peer(&from_user_id);
                     }
                     self.attach_p2p_to_screen_capture();
                     if let Some(ref scr) = self.state.screen_capture {
@@ -3867,12 +4026,13 @@ impl EchoApp {
                     self.state
                         .audio_engine
                         .set_call_tx_sink(self.make_p2p_audio_sink());
-                    if !self
+
+                    let peer_was_missing = !self
                         .state
                         .spatial_avatars
                         .iter()
-                        .any(|p| p.user_id == from_user_id)
-                    {
+                        .any(|p| p.user_id == from_user_id);
+                    if peer_was_missing {
                         let (name, handle, av) = self
                             .state
                             .todos_usuarios
@@ -3894,6 +4054,20 @@ impl EchoApp {
                             &handle,
                             av.as_deref(),
                         );
+                        self.state.solo_active_since = None;
+                    }
+
+                    // Always echo back our P2pOffer when the peer is new, rotated keys (rejoined/restarted),
+                    // or isn't connected yet (throttled at 1.2 s to prevent offer loops!).
+                    let cooldown_ok = self
+                        .state
+                        .p2p_offer_last_replied_at
+                        .get(&from_user_id)
+                        .map_or(true, |t| t.elapsed() >= P2P_OFFER_REPLY_COOLDOWN);
+                    if peer_was_missing || key_new_or_rotated || (!peer_connected && cooldown_ok) {
+                        self.state
+                            .p2p_offer_last_replied_at
+                            .insert(from_user_id.clone(), Instant::now());
                         self.send_p2p_offer_to(&call_id, &conversacion_id, &from_user_id);
                     }
                 }
@@ -4155,7 +4329,7 @@ impl EchoApp {
         if self.state.p2p.is_none() {
             match P2pMediaSession::start() {
                 Ok(session) => {
-                    self.configure_p2p_session(&session);
+                    self.configure_p2p_session(&session, &call_id);
                     self.state.p2p = Some(session);
                     self.state
                         .audio_engine
@@ -4172,6 +4346,8 @@ impl EchoApp {
                     return false;
                 }
             }
+        } else if let Some(p2p) = self.state.p2p.clone() {
+            self.attach_p2p_relay(&p2p, &call_id);
         }
 
         if audio_mode == "2D" || audio_mode == "3D" {
@@ -4182,6 +4358,7 @@ impl EchoApp {
         self.state.outgoing_ring_started_at = None;
         self.state.outgoing_last_invite_at = None;
         self.state.incoming_ring_last_seen_at = None;
+        self.state.solo_active_since = None;
         self.state.call_phase = CallSessionPhase::Active {
             call_id: call_id.clone(),
             conversacion_id: conversacion_id.clone(),
@@ -4201,6 +4378,20 @@ impl EchoApp {
             peer_avatar.as_deref(),
         );
 
+        // Also hydrate every other known participant if we already have the authoritative room roster
+        if let Some(known_room) = self.state.active_call_for_conv(&conversacion_id).cloned() {
+            for p in &known_room.participants {
+                if p.user_id != self.state.local_user.id {
+                    self.state.upsert_remote_call_participant(
+                        &p.user_id,
+                        &p.nombre,
+                        &p.id_publico,
+                        p.url_foto_perfil.as_deref(),
+                    );
+                }
+            }
+        }
+
         if let Some(ref ws) = self.state.ws {
             ws.send(WsPacket::CallAccept {
                 call_id: call_id.clone(),
@@ -4211,12 +4402,260 @@ impl EchoApp {
                 user_avatar: self.state.local_user.url_foto_perfil.clone(),
             });
         }
-        self.state
-            .p2p_offer_retries
-            .insert(peer_id.clone(), (Instant::now(), 0));
-        self.send_p2p_offer_to(&call_id, &conversacion_id, &peer_id);
+        let remote_ids: Vec<String> = self
+            .state
+            .spatial_avatars
+            .iter()
+            .filter(|p| p.user_id != self.state.local_user.id)
+            .map(|p| p.user_id.clone())
+            .collect();
+        let now = Instant::now();
+        for uid in remote_ids {
+            self.state.p2p_offer_retries.insert(uid.clone(), (now, 0));
+            self.send_p2p_offer_to(&call_id, &conversacion_id, &uid);
+        }
         self.broadcast_local_call_state();
         true
+    }
+
+    /// Removes a remote peer from the active call stage, P2P mesh, and screen/webcam state.
+    fn remove_remote_call_peer(&mut self, user_id: &str) {
+        self.state.spatial_avatars.retain(|p| p.user_id != user_id);
+        self.state.p2p_offer_retries.remove(user_id);
+        self.state.p2p_offer_last_replied_at.remove(user_id);
+        self.state.remote_webcam_frames.remove(user_id);
+        self.state.remote_screen_frames.remove(user_id);
+        self.state.remote_screen_tiles.remove(user_id);
+        self.state.audio_engine.clear_remote_screen_audio(user_id);
+        if matches!(
+            &self.state.call_fullscreen_video,
+            Some(crate::state::CallFullscreenTarget::RemoteScreen(cur)) if cur == user_id
+        ) {
+            self.state.call_fullscreen_video = None;
+            self.state.call_pip.reset();
+        }
+        if let Some(ref p2p) = self.state.p2p {
+            p2p.remove_peer(user_id);
+        }
+    }
+
+    /// Reconciles `spatial_avatars` and the P2P mesh against an authoritative server `ActiveCallRoomDto`,
+    /// guaranteeing every peer in the room exchanges `P2pOffer` and departed peers are cleaned up.
+    fn reconcile_active_call_roster(&mut self, room: &ActiveCallRoomDto) {
+        self.state.ensure_local_call_participant();
+        let local_uid = self.state.local_user.id.clone();
+
+        // 1. Remove any ghost remote peer no longer in the authoritative server roster
+        let active_set: std::collections::HashSet<&str> = room
+            .participants
+            .iter()
+            .map(|p| p.user_id.as_str())
+            .collect();
+        let stale_ids: Vec<String> = self
+            .state
+            .spatial_avatars
+            .iter()
+            .filter(|p| p.user_id != local_uid && !active_set.contains(p.user_id.as_str()))
+            .map(|p| p.user_id.clone())
+            .collect();
+        for sid in stale_ids {
+            self.remove_remote_call_peer(&sid);
+        }
+
+        // 2. Upsert every remote participant and send P2pOffer to anyone not yet connected in P2P
+        let mut peers_needing_offer = Vec::new();
+        for p in &room.participants {
+            if p.user_id == local_uid {
+                continue;
+            }
+            let was_present = self
+                .state
+                .spatial_avatars
+                .iter()
+                .any(|av| av.user_id == p.user_id);
+            self.state.upsert_remote_call_participant(
+                &p.user_id,
+                &p.nombre,
+                &p.id_publico,
+                p.url_foto_perfil.as_deref(),
+            );
+            let is_connected = self
+                .state
+                .p2p
+                .as_ref()
+                .is_some_and(|p2p| p2p.has_connected_peer(&p.user_id));
+            if !was_present || !is_connected {
+                peers_needing_offer.push(p.user_id.clone());
+            }
+        }
+
+        if self.state.spatial_avatars.len() >= 2 {
+            self.state.solo_active_since = None;
+        } else {
+            self.state
+                .solo_active_since
+                .get_or_insert_with(Instant::now);
+        }
+
+        let now = Instant::now();
+        for uid in peers_needing_offer {
+            let cooldown_ok = self
+                .state
+                .p2p_offer_retries
+                .get(&uid)
+                .map_or(true, |&(last, _)| last.elapsed() >= P2P_OFFER_REPLY_COOLDOWN);
+            if cooldown_ok {
+                self.state
+                    .p2p_offer_retries
+                    .entry(uid.clone())
+                    .and_modify(|(t, _)| *t = now)
+                    .or_insert((now, 0));
+                self.send_p2p_offer_to(&room.call_id, &room.conversacion_id, &uid);
+            }
+        }
+        self.state.sync_mosaic_tile_targets();
+    }
+
+    /// Joins the single ongoing active call in `conversacion_id` without creating a second call
+    /// or re-ringing existing participants (powers the unified green "Unirse" button in groups & 1-on-1).
+    fn handle_join_existing_call(
+        &mut self,
+        conversacion_id: String,
+        with_video: bool,
+    ) -> Task<EchoUiMessage> {
+        if let Some(rem) = self.state.local_timeout_remaining_secs(&conversacion_id) {
+            self.state.status_banner = Some(format!(
+                "Estás expulsado temporalmente de este grupo. Podrás unirte en {}.",
+                EchoUiState::format_countdown(rem)
+            ));
+            return Task::none();
+        }
+        if self.state.is_local_in_call_for_conv(&conversacion_id) {
+            return self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D);
+        }
+        let Some(room) = self.state.active_call_for_conv(&conversacion_id).cloned() else {
+            self.state.status_banner = Some("La llamada ya ha finalizado.".to_owned());
+            return Task::none();
+        };
+
+        // Never occupy two calls simultaneously: cleanly leave any other active/outgoing call first!
+        match &self.state.call_phase {
+            CallSessionPhase::Active { .. } | CallSessionPhase::OutgoingRinging { .. } => {
+                self.handle_hangup_active_call();
+            }
+            CallSessionPhase::IncomingRinging {
+                conversacion_id: ring_conv,
+                ..
+            } => {
+                if ring_conv != &conversacion_id {
+                    self.handle_reject_incoming_call();
+                } else {
+                    self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
+                    self.state.incoming_ring_last_seen_at = None;
+                }
+            }
+            CallSessionPhase::Idle => {}
+        }
+
+        self.ensure_ws_spawned();
+        self.state.audio_engine.set_ringtone_mode(RINGTONE_SILENT);
+
+        match P2pMediaSession::start() {
+            Ok(session) => {
+                self.configure_p2p_session(&session, &room.call_id);
+                self.state.p2p = Some(session);
+                self.state
+                    .audio_engine
+                    .set_call_tx_sink(self.make_p2p_audio_sink());
+                self.attach_p2p_to_screen_capture();
+                if let Some(ref scr) = self.state.screen_capture {
+                    scr.request_preview_refresh();
+                    scr.request_keyframe();
+                }
+            }
+            Err(err) => {
+                self.state.status_banner = Some(err);
+                self.state.teardown_call_media();
+                return Task::none();
+            }
+        }
+
+        if room.audio_mode == "2D" || room.audio_mode == "3D" {
+            self.state.device_config.modo_audio_llamada = room.audio_mode.clone();
+        }
+        let title = self
+            .state
+            .conversaciones
+            .iter()
+            .find(|c| c.id == conversacion_id)
+            .map_or_else(|| "Llamada".to_owned(), |c| c.titulo.clone());
+
+        self.state.audio_engine.set_in_call(true);
+        self.state.call_started_at = Some(Instant::now());
+        self.state.outgoing_ring_started_at = None;
+        self.state.outgoing_last_invite_at = None;
+        self.state.incoming_ring_last_seen_at = None;
+        self.state.solo_active_since = None;
+        self.state.call_phase = CallSessionPhase::Active {
+            call_id: room.call_id.clone(),
+            conversacion_id: conversacion_id.clone(),
+            title,
+        };
+        self.state.ensure_local_call_participant();
+
+        let mut download_tasks = Vec::new();
+        for p in &room.participants {
+            if p.user_id != self.state.local_user.id {
+                if let Some(ref url) = p.url_foto_perfil {
+                    if url.starts_with("/api/v1/avatars/")
+                        && !self.state.avatar_handles.contains_key(url)
+                    {
+                        download_tasks.push(spawn_download_avatar(
+                            self.state.api.clone(),
+                            url.clone(),
+                        ));
+                    }
+                }
+                self.state.upsert_remote_call_participant(
+                    &p.user_id,
+                    &p.nombre,
+                    &p.id_publico,
+                    p.url_foto_perfil.as_deref(),
+                );
+            }
+        }
+
+        if with_video {
+            if let Some(cam_idx) = self.state.selected_webcam {
+                self.handle_select_webcam(Some(cam_idx));
+            }
+        }
+
+        if let Some(ref ws) = self.state.ws {
+            ws.send(WsPacket::CallJoin {
+                call_id: room.call_id.clone(),
+                conversacion_id: conversacion_id.clone(),
+                with_video: self.state.selected_webcam.is_some(),
+            });
+        }
+        let now = Instant::now();
+        for p in &room.participants {
+            if p.user_id != self.state.local_user.id {
+                self.state
+                    .p2p_offer_retries
+                    .insert(p.user_id.clone(), (now, 0));
+                self.send_p2p_offer_to(&room.call_id, &conversacion_id, &p.user_id);
+            }
+        }
+        self.broadcast_local_call_state();
+
+        let nav_task = self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D);
+        if download_tasks.is_empty() {
+            nav_task
+        } else {
+            download_tasks.push(nav_task);
+            Task::batch(download_tasks)
+        }
     }
 
     fn handle_start_outgoing_call(&mut self, with_video: bool) -> Task<EchoUiMessage> {
@@ -4232,15 +4671,24 @@ impl EchoApp {
             ));
             return Task::none();
         }
-        if !matches!(self.state.call_phase, CallSessionPhase::Idle) {
+        // Single-call invariant: if already in THIS conversation's call, jump right back to it!
+        if self.state.is_local_in_call_for_conv(&conv.id) {
             return self.transition_to_pane(ActiveWorkspacePane::SpatialRoom3D);
+        }
+        // Single-call invariant: if a call is ALREADY active in this conversation, ALWAYS join it instead of splitting!
+        if self.state.active_call_for_conv(&conv.id).is_some() {
+            return self.handle_join_existing_call(conv.id, with_video);
+        }
+        // If currently in another conversation's call, hang up cleanly before starting a new call!
+        if !matches!(self.state.call_phase, CallSessionPhase::Idle) {
+            self.handle_hangup_active_call();
         }
         self.ensure_ws_spawned();
 
         let call_id = format!("call_{}", Uuid::now_v7().simple());
         match P2pMediaSession::start() {
             Ok(session) => {
-                self.configure_p2p_session(&session);
+                self.configure_p2p_session(&session, &call_id);
                 self.state.p2p = Some(session);
                 self.state
                     .audio_engine
@@ -4259,6 +4707,7 @@ impl EchoApp {
 
         self.state.outgoing_ring_started_at = Some(Instant::now());
         self.state.outgoing_last_invite_at = None;
+        self.state.solo_active_since = None;
         self.state.call_phase = CallSessionPhase::OutgoingRinging {
             call_id,
             conversacion_id: conv.id,
@@ -6145,9 +6594,24 @@ impl EchoApp {
         }
     }
 
-    fn configure_p2p_session(&self, session: &Arc<P2pMediaSession>) {
+    fn configure_p2p_session(&self, session: &Arc<P2pMediaSession>, call_id: &str) {
         // Advertise real hardware decoder capabilities (e.g. RTX 2060 -> H264|HEVC, RX 7800/7900 -> H264|HEVC|AV1)
         session.set_local_decoder_caps(local_decoder_capability_mask());
+
+        // Zero-hop RX callback: decrypted voice (both direct P2P UDP & E2EE relay!) goes straight
+        // to `echo-audio-cpal` without waiting for the 33 ms UI poll loop (zero stutter while gaming!).
+        let audio_rx = self.state.audio_engine.clone();
+        session.set_audio_rx_sink(Some(Arc::new(
+            move |uid: &str, sample_rate_hz: u32, samples: &[f32]| {
+                audio_rx.push_remote_pcm(uid, sample_rate_hz, samples);
+            },
+        )));
+
+        // Zero-hop RX callback: spatial screen-share audio goes straight to `echo-audio-cpal`!
+        let screen_audio_rx = self.state.audio_engine.clone();
+        session.set_screen_audio_rx_sink(Some(Arc::new(move |uid: &str, packet: &[u8]| {
+            screen_audio_rx.push_remote_screen_audio(uid, packet);
+        })));
 
         // Zero-hop RX callback: completed, gap-checked screen frames go straight to echo-hw-decode!
         let decoder_rx = self.state.remote_video_decoder.clone();
@@ -6162,6 +6626,27 @@ impl EchoApp {
             .set_pli_sink(Some(Arc::new(move |uid: &str, failed_codec: u8| {
                 p2p_pli.send_screen_pli(uid, failed_codec);
             })));
+
+        // Automatic zero-knowledge E2EE binary relay fallback for Symmetric NAT / CGNAT peers
+        self.attach_p2p_relay(session, call_id);
+    }
+
+    /// Binds bidirectional zero-knowledge E2EE binary relay between `P2pMediaSession` and `/ws`
+    /// for `call_id` (used strictly as automatic fallback when direct UDP hole punching is blocked).
+    fn attach_p2p_relay(&self, session: &Arc<P2pMediaSession>, call_id: &str) {
+        if let Some(ref ws) = self.state.ws {
+            let ws_tx = ws.clone();
+            session.set_relay_context(
+                call_id.to_owned(),
+                Some(Arc::new(move |bytes: Vec<u8>| {
+                    ws_tx.send_binary(bytes);
+                })),
+            );
+            let p2p_rx = Arc::clone(session);
+            ws.set_binary_rx_sink(Some(Arc::new(move |bytes: &[u8]| {
+                p2p_rx.ingest_relayed_frame(bytes);
+            })));
+        }
     }
 
     fn attach_p2p_to_screen_capture(&self) {
