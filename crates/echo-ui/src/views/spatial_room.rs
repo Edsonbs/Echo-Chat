@@ -55,30 +55,35 @@ pub fn render_spatial_room_view(state: &EchoUiState) -> Element<'_, EchoUiMessag
     let hide_dock_handle = row![
         Space::with_width(Length::Fill),
         button(
-            container(Icon::ChevronDown.view(13.0, TEXT_MUTED))
-                .width(Length::Fixed(46.0))
-                .height(Length::Fixed(18.0))
+            container(Icon::ChevronDown.view(13.0, TEXT_PRIMARY))
+                .width(Length::Fixed(48.0))
+                .height(Length::Fixed(20.0))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )
         .padding(0)
         .style(|_theme, status| {
             let hovered = matches!(status, iced::widget::button::Status::Hovered);
+            let pressed = matches!(status, iced::widget::button::Status::Pressed);
+            let bg = if pressed {
+                Color::from_rgb(0.14, 0.16, 0.25)
+            } else if hovered {
+                Color::from_rgb(0.115, 0.132, 0.205)
+            } else {
+                Color::from_rgb(0.088, 0.094, 0.125)
+            };
+            let border_col = if hovered {
+                composite_over(bg, ACCENT_RESONANCE_CYAN, 0.60)
+            } else {
+                composite_over(bg, Color::WHITE, 0.14)
+            };
             iced::widget::button::Style {
-                background: Some(iced::Background::Color(if hovered {
-                    Color::from_rgba(0.14, 0.17, 0.28, 0.85)
-                } else {
-                    Color::from_rgba(0.08, 0.09, 0.14, 0.60)
-                })),
+                background: Some(iced::Background::Color(bg)),
                 text_color: Color::WHITE,
                 border: iced::Border {
-                    radius: 9.0.into(),
+                    radius: 10.0.into(),
                     width: 1.0,
-                    color: if hovered {
-                        Color::from_rgba(0.22, 0.78, 0.98, 0.55)
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
-                    },
+                    color: border_col,
                 },
                 shadow: iced::Shadow::default(),
             }
@@ -108,10 +113,11 @@ pub fn render_spatial_room_view(state: &EchoUiState) -> Element<'_, EchoUiMessag
     .height(Length::Fill);
 
     // Bottom-edge reveal chevron (`⌃`): rises smoothly with mini-bounce when cursor moves to the bottom
-    // while the Call Room controls dock is hidden.
+    // while the Call Room controls dock is hidden. Uses 100% opaque pre-composited colors so
+    // `iced_wgpu`'s SDF border anti-aliasing stays razor-sharp on every rounded corner.
     let reveal_dock_btn = button(
         container(Icon::ChevronUp.view(16.0, Color::WHITE))
-            .width(Length::Fixed(46.0))
+            .width(Length::Fixed(52.0))
             .height(Length::Fixed(28.0))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
@@ -120,29 +126,27 @@ pub fn render_spatial_room_view(state: &EchoUiState) -> Element<'_, EchoUiMessag
     .style(|_theme, status| {
         let hovered = matches!(status, iced::widget::button::Status::Hovered);
         let pressed = matches!(status, iced::widget::button::Status::Pressed);
+        let bg = if pressed {
+            Color::from_rgb(0.15, 0.17, 0.27)
+        } else if hovered {
+            Color::from_rgb(0.115, 0.135, 0.215)
+        } else {
+            Color::from_rgb(0.082, 0.088, 0.122)
+        };
+        let border_col = if hovered {
+            composite_over(bg, ACCENT_RESONANCE_CYAN, 0.72)
+        } else {
+            composite_over(bg, Color::WHITE, 0.18)
+        };
         iced::widget::button::Style {
-            background: Some(iced::Background::Color(if pressed {
-                Color::from_rgba(0.14, 0.17, 0.28, 0.96)
-            } else if hovered {
-                Color::from_rgba(0.11, 0.14, 0.23, 0.95)
-            } else {
-                Color::from_rgba(0.06, 0.07, 0.11, 0.90)
-            })),
+            background: Some(iced::Background::Color(bg)),
             text_color: Color::WHITE,
             border: iced::Border {
                 radius: 14.0.into(),
                 width: 1.0,
-                color: if hovered {
-                    Color::from_rgba(0.22, 0.78, 0.98, 0.72)
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
-                },
+                color: border_col,
             },
-            shadow: iced::Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
-                offset: iced::Vector::new(0.0, -4.0),
-                blur_radius: 14.0,
-            },
+            shadow: iced::Shadow::default(),
         }
     })
     .on_press(EchoUiMessage::SetCallDockVisible(true));
@@ -900,22 +904,15 @@ fn build_participant_tile<'a>(
 
     // 1. CAMERA ACTIVE MODE: Live full-bleed rounded webcam filling the whole tile + bottom name pill
     if let Some(frame) = webcam_frame {
-        let video_canvas = container(
-            Canvas::new(RoundedVideoTileCanvas {
-                frame: Some(frame),
-                blur_levels: None,
-                cover_to_contain_t: 0.0,
-                blur_amount: 0.0,
-                is_screen_share: false,
-                speaking_t,
-                corner_radius: 20.0,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true);
+        let video_canvas = rounded_video_tile_layer(
+            Some(frame),
+            None,
+            0.0,
+            0.0,
+            false,
+            speaking_t,
+            20.0,
+        );
 
         let mut name_items = row![text(display_name.to_owned()).size(12).color(Color::WHITE)]
             .spacing(6)
@@ -1052,22 +1049,15 @@ fn build_screen_share_mosaic_tile<'a>(
     label: &str,
     target: CallFullscreenTarget,
 ) -> Element<'a, EchoUiMessage> {
-    let screen_canvas = container(
-        Canvas::new(RoundedVideoTileCanvas {
-            frame: Some(frame),
-            blur_levels: None,
-            cover_to_contain_t: 1.0,
-            blur_amount: 0.0,
-            is_screen_share: true,
-            speaking_t: 0.0,
-            corner_radius: 20.0,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true);
+    let screen_canvas = rounded_video_tile_layer(
+        Some(frame),
+        None,
+        1.0,
+        0.0,
+        true,
+        0.0,
+        20.0,
+    );
 
     let live_pill = container(
         row![
@@ -1126,22 +1116,15 @@ fn build_remote_screen_share_mosaic_tile<'a>(
     let t = watch_t.clamp(0.0, 1.0);
     let blur_amount = (1.0 - t).clamp(0.0, 1.0);
 
-    let screen_canvas = container(
-        Canvas::new(RoundedVideoTileCanvas {
-            frame,
-            blur_levels,
-            cover_to_contain_t: t,
-            blur_amount,
-            is_screen_share: true,
-            speaking_t: 0.0,
-            corner_radius: 20.0,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true);
+    let screen_canvas = rounded_video_tile_layer(
+        frame,
+        blur_levels,
+        t,
+        blur_amount,
+        true,
+        0.0,
+        20.0,
+    );
 
     let uid = user_id.to_owned();
     let live_pill = container(
@@ -2700,15 +2683,67 @@ impl canvas::Program<EchoUiMessage> for VoiceParticipantTileCanvas {
     }
 }
 
-/// Zero-CPU-copy GPU video tile with crisp rounded-corner masking, smooth blur/zoom transitions
-/// for opt-in remote screen shares, pure black screen-share borders, and speaking glow for webcams.
-struct RoundedVideoTileCanvas<'a> {
+/// Stacks a GPU video canvas underneath a dedicated clipped corner-mask canvas layer so
+/// `iced_wgpu`'s separate image pass NEVER paints square corners on top of the rounded spandrels.
+fn rounded_video_tile_layer<'a>(
     frame: Option<&'a LiveVideoFrame>,
     blur_levels: Option<&'a [iced::widget::image::Handle; 4]>,
     cover_to_contain_t: f32,
     blur_amount: f32,
     is_screen_share: bool,
     speaking_t: f32,
+    corner_radius: f32,
+) -> Element<'a, EchoUiMessage> {
+    let video_layer = container(
+        Canvas::new(RoundedVideoTileCanvas {
+            frame,
+            blur_levels,
+            cover_to_contain_t,
+            blur_amount,
+            is_screen_share,
+            corner_radius,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true);
+
+    // Separate clipped layer guarantees `iced_wgpu` finishes drawing the video/blur image BEFORE
+    // rasterizing the 4× MSAA rounded corner spandrels + crisp outer border strictly on top!
+    let corner_mask_layer = container(
+        Canvas::new(RoundedTileCornerMaskCanvas {
+            is_screen_share,
+            speaking_t,
+            blur_tint_alpha: if blur_amount > 0.01 {
+                0.28 * blur_amount.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            corner_radius,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true);
+
+    stack![video_layer, corner_mask_layer]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Zero-CPU-copy GPU video tile background + image pass (paired with [`RoundedTileCornerMaskCanvas`]
+/// on an upper layer so rounded corners stay pixel-perfect over full-bleed blurred & live streams).
+struct RoundedVideoTileCanvas<'a> {
+    frame: Option<&'a LiveVideoFrame>,
+    blur_levels: Option<&'a [iced::widget::image::Handle; 4]>,
+    cover_to_contain_t: f32,
+    blur_amount: f32,
+    is_screen_share: bool,
     corner_radius: f32,
 }
 
@@ -2784,22 +2819,60 @@ impl canvas::Program<EchoUiMessage> for RoundedVideoTileCanvas<'_> {
                 &vid.handle
             };
             frame.draw_image(img_rect, chosen_handle);
-
-            if blur > 0.01 {
-                frame.fill(
-                    &bg_path,
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.28 * blur),
-                );
-            }
         }
 
-        // Carve crisp anti-aliased rounded corners on GPU by filling the 4 tiny outer spandrels with ISLAND_SURFACE
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Top-layer 4× MSAA rounded-corner spandrel mask + crisp border drawn strictly above video images.
+struct RoundedTileCornerMaskCanvas {
+    is_screen_share: bool,
+    speaking_t: f32,
+    blur_tint_alpha: f32,
+    corner_radius: f32,
+}
+
+impl canvas::Program<EchoUiMessage> for RoundedTileCornerMaskCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let r = self
+            .corner_radius
+            .min(bounds.width * 0.2)
+            .min(bounds.height * 0.2);
+
+        if self.blur_tint_alpha > 0.005 {
+            let tint_path = rounded_rect_path(
+                Rectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width: bounds.width,
+                    height: bounds.height,
+                },
+                r,
+            );
+            frame.fill(
+                &tint_path,
+                Color::from_rgba(0.0, 0.0, 0.0, self.blur_tint_alpha),
+            );
+        }
+
+        // Carve crisp 4× MSAA rounded corners strictly ON TOP of the video frame with ISLAND_SURFACE
         fill_rounded_corner_spandrels(&mut frame, bounds.width, bounds.height, r, ISLAND_SURFACE);
 
         let border_col = if self.is_screen_share {
-            Color::BLACK
+            composite_over(ISLAND_SURFACE, Color::WHITE, 0.12)
         } else {
-            let idle_border = Color::from_rgba(1.0, 1.0, 1.0, 0.14);
+            let idle_border = composite_over(ISLAND_SURFACE, Color::WHITE, 0.14);
             let speak_border = Color::from_rgb(0.133, 0.773, 0.369);
             lerp_color(idle_border, speak_border, self.speaking_t)
         };
@@ -2816,7 +2889,7 @@ impl canvas::Program<EchoUiMessage> for RoundedVideoTileCanvas<'_> {
             &border_path,
             Stroke::default()
                 .with_width(if self.is_screen_share {
-                    1.5
+                    1.25
                 } else {
                     1.2 + 1.0 * self.speaking_t
                 })
@@ -3206,12 +3279,14 @@ pub fn render_stream_stats_overlay<'a>(
             text("Estadísticas técnicas").size(12).color(Color::WHITE),
             Space::with_width(Length::Fill),
             button(
-                container(Icon::Close.view(11.0, TEXT_MUTED))
+                container(Icon::Close.view(12.0, TEXT_PRIMARY))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
             )
-            .width(Length::Fixed(22.0))
-            .height(Length::Fixed(22.0))
+            .width(Length::Fixed(24.0))
+            .height(Length::Fixed(24.0))
             .padding(0)
             .style(icon_circle_button_style(false))
             .on_press(EchoUiMessage::ToggleStreamStatsOverlay),
@@ -3357,24 +3432,23 @@ pub fn render_stream_stats_overlay<'a>(
             ));
     }
 
+    // 100% opaque obsidian surface + pre-composited crisp border (zero alpha-mismatch aliasing
+    // on rounded corners and crystal-clear text readability over any bright stream content).
     let card = container(body)
-        .padding([10, 12])
-        .width(Length::Fixed(305.0))
-        .style(|_theme| iced::widget::container::Style {
-            background: Some(iced::Background::Color(Color::from_rgba(
-                0.04, 0.048, 0.075, 0.88,
-            ))),
-            text_color: Some(TEXT_PRIMARY),
-            border: iced::Border {
-                radius: 12.0.into(),
-                width: 1.0,
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
-            },
-            shadow: iced::Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.50),
-                offset: iced::Vector::new(0.0, 6.0),
-                blur_radius: 18.0,
-            },
+        .padding([12, 14])
+        .width(Length::Fixed(312.0))
+        .style(|_theme| {
+            let bg = Color::from_rgb(0.072, 0.076, 0.098);
+            iced::widget::container::Style {
+                background: Some(iced::Background::Color(bg)),
+                text_color: Some(TEXT_PRIMARY),
+                border: iced::Border {
+                    radius: 14.0.into(),
+                    width: 1.0,
+                    color: composite_over(bg, Color::WHITE, 0.14),
+                },
+                shadow: iced::Shadow::default(),
+            }
         });
 
     let top_pad = if focus_remote_uid.is_some() { 14 } else { 58 };

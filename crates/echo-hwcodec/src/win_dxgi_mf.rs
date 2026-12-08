@@ -1708,43 +1708,58 @@ impl MfEncoderInstance {
                 Some(codec_to_mf_guid(codec)),
             );
             for (activate, friendly) in candidates {
-                match Self::try_init_activate(
-                    &activate,
-                    &friendly,
-                    true,
-                    vendor,
-                    device,
-                    dxgi_mgr,
-                    codec,
-                    width,
-                    height,
-                    fps,
-                    bitrate_mbps,
-                    rc_strategy,
-                ) {
-                    Ok(enc) => {
-                        info!(
-                            backend = %enc.backend_label,
-                            width,
-                            height,
-                            fps,
-                            bitrate_mbps,
-                            d3d_zero_copy = enc.d3d_aware,
-                            async_mft = enc.is_async,
-                            "Initialized Hardware Media Foundation Video Encoder"
-                        );
-                        return Ok(enc);
+                // Try the exact requested even resolution first (e.g. 3440×1440 or 1920×1080),
+                // falling back to 16-px / 64-px superblock alignment ONLY if a driver rejects it.
+                let mut dim_candidates: Vec<(u32, u32)> = vec![(width, height)];
+                let a16 = ((width / 16) * 16, (height / 16) * 16);
+                if a16.0 >= 640 && a16.1 >= 360 && !dim_candidates.contains(&a16) {
+                    dim_candidates.push(a16);
+                }
+                if codec == VideoCodecId::Av1 {
+                    let a64 = ((width / 64) * 64, (height / 64) * 64);
+                    if a64.0 >= 640 && a64.1 >= 360 && !dim_candidates.contains(&a64) {
+                        dim_candidates.push(a64);
                     }
-                    Err(err) => {
-                        warn!(
-                            mft = %friendly,
-                            codec = codec.display_name(),
-                            width,
-                            height,
-                            error = %err,
-                            "HW MFT init skipped"
-                        );
-                        last_err = err;
+                }
+                for (try_w, try_h) in dim_candidates {
+                    match Self::try_init_activate(
+                        &activate,
+                        &friendly,
+                        true,
+                        vendor,
+                        device,
+                        dxgi_mgr,
+                        codec,
+                        try_w,
+                        try_h,
+                        fps,
+                        bitrate_mbps,
+                        rc_strategy,
+                    ) {
+                        Ok(enc) => {
+                            info!(
+                                backend = %enc.backend_label,
+                                width = try_w,
+                                height = try_h,
+                                fps,
+                                bitrate_mbps,
+                                d3d_zero_copy = enc.d3d_aware,
+                                async_mft = enc.is_async,
+                                "Initialized Hardware Media Foundation Video Encoder"
+                            );
+                            return Ok(enc);
+                        }
+                        Err(err) => {
+                            warn!(
+                                mft = %friendly,
+                                codec = codec.display_name(),
+                                width = try_w,
+                                height = try_h,
+                                error = %err,
+                                "HW MFT init skipped"
+                            );
+                            last_err = err;
+                        }
                     }
                 }
             }
@@ -3868,7 +3883,8 @@ mod tests {
 
     #[test]
     fn align_dimensions_enforces_mult16_and_mult64_for_av1() {
-        // User RX 7900 XT (3440x1440)
+        // User RX 7900 XT (3440x1440): AV1 safely aligns to 64-px superblocks (prevents AMD VCN4 crash),
+        // while HEVC & H.264 preserve exact native 3440x1440 verbatim!
         let (w_av1, h_av1) = align_encode_dimensions(3440, 1440, 3440, 1440, VideoCodecId::Av1);
         assert_eq!(w_av1 % 64, 0);
         assert_eq!(h_av1 % 64, 0);
@@ -3876,18 +3892,15 @@ mod tests {
 
         let (w_hevc, h_hevc) = align_encode_dimensions(3440, 1440, 3440, 1440, VideoCodecId::Hevc);
         assert_eq!((w_hevc, h_hevc), (3440, 1440));
-        assert_eq!(w_hevc % 16, 0);
-        assert_eq!(h_hevc % 16, 0);
 
         // Friend RX 7800 XT (2560x1440)
         let (fw_av1, fh_av1) = align_encode_dimensions(2560, 1440, 2560, 1440, VideoCodecId::Av1);
         assert_eq!(fw_av1 % 64, 0);
         assert_eq!(fh_av1 % 64, 0);
 
-        // Cousin RTX 2060 (1920x1080)
+        // Cousin RTX 2060 (1920x1080): exact native 1920x1080 preserved for H.264 & HEVC!
         let (cw_264, ch_264) = align_encode_dimensions(1920, 1080, 1920, 1080, VideoCodecId::H264);
-        assert_eq!(cw_264 % 16, 0);
-        assert_eq!(ch_264 % 16, 0);
+        assert_eq!((cw_264, ch_264), (1920, 1080));
         let (cw_av1, ch_av1) = align_encode_dimensions(1920, 1080, 1920, 1080, VideoCodecId::Av1);
         assert_eq!(cw_av1 % 64, 0);
         assert_eq!(ch_av1 % 64, 0);

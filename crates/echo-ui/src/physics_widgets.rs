@@ -1163,6 +1163,7 @@ where
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EdgeSlideAnchor {
     /// Compact banner anchored in the top-left corner, sliding smoothly from/to the top edge.
+    #[allow(dead_code)]
     TopLeft {
         /// Horizontal margin from left edge.
         pad_x: f32,
@@ -1305,13 +1306,13 @@ where
         let c_sz = child_node.size();
 
         let (x, y) = match self.anchor {
-            EdgeSlideAnchor::TopLeft { pad_x, pad_y } => (pad_x, pad_y),
+            EdgeSlideAnchor::TopLeft { pad_x, pad_y } => (pad_x.round(), pad_y.round()),
             EdgeSlideAnchor::TopCenter { pad_y } => {
-                (((max_sz.width - c_sz.width) * 0.5).max(0.0), pad_y)
+                (((max_sz.width - c_sz.width) * 0.5).max(0.0).round(), pad_y.round())
             }
             EdgeSlideAnchor::BottomCenter { pad_y } => (
-                ((max_sz.width - c_sz.width) * 0.5).max(0.0),
-                (max_sz.height - c_sz.height - pad_y).max(0.0),
+                ((max_sz.width - c_sz.width) * 0.5).max(0.0).round(),
+                (max_sz.height - c_sz.height - pad_y).max(0.0).round(),
             ),
         };
         child_node = child_node.move_to(Point::new(x, y));
@@ -1397,7 +1398,7 @@ where
             return event::Status::Ignored;
         };
         let c_bounds = child_layout.bounds();
-        let offset_y = self.visual_offset_y(c_bounds.height);
+        let offset_y = self.visual_offset_y(c_bounds.height).round();
         let shifted = Self::shifted_cursor(cursor, offset_y);
         let over_child = shifted.is_over(c_bounds);
 
@@ -1447,7 +1448,7 @@ where
             return mouse::Interaction::None;
         };
         let c_bounds = child_layout.bounds();
-        let offset_y = self.visual_offset_y(c_bounds.height);
+        let offset_y = self.visual_offset_y(c_bounds.height).round();
         let shifted = Self::shifted_cursor(cursor, offset_y);
         if !shifted.is_over(c_bounds) {
             return mouse::Interaction::None;
@@ -1475,7 +1476,7 @@ where
         };
         let bounds = layout.bounds();
         let c_bounds = child_layout.bounds();
-        let offset_y = self.visual_offset_y(c_bounds.height);
+        let offset_y = self.visual_offset_y(c_bounds.height).round();
         let shifted = Self::shifted_cursor(cursor, offset_y);
 
         // Render in its own dedicated layer clipped to `bounds` so card backgrounds ALWAYS paint

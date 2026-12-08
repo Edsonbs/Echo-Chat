@@ -285,6 +285,9 @@ pub enum EchoUiMessage {
     /// Callback carrying the exact laid-out screen `Rectangle` of the source widget clicked to launch a modal.
     ModalOriginBoundsReady(Option<iced::Rectangle>),
 
+    /// Live post-resize refresh of the open modal's source widget bounds so closing zooms to the new position.
+    ModalOriginBoundsRefreshed(Option<iced::Rectangle>),
+
     /// Callback carrying the live `wgpu` window screenshot used to build a real progressive Gaussian blur backdrop.
     ModalBackdropCaptured(iced::window::Screenshot),
 
@@ -293,6 +296,9 @@ pub enum EchoUiMessage {
 
     /// Callback carrying the exact laid-out screen `Rectangle` of the member row clicked inside `GroupInfoAndMembers`.
     NestedModalOriginBoundsReady(Option<iced::Rectangle>),
+
+    /// Live post-resize refresh of the nested modal's source row bounds so closing zooms to the new position.
+    NestedModalOriginBoundsRefreshed(Option<iced::Rectangle>),
 
     /// Live window framebuffer screenshot captured with `GroupInfoAndMembers` visible before launching nested morph.
     NestedModalBackdropCaptured(iced::window::Screenshot),
@@ -847,6 +853,28 @@ pub enum EchoUiMessage {
     },
     /// Re-enables desktop notifications for a previously muted conversation.
     UnmuteConversationNotifications(String),
+
+    /// Toggles global mute for all application sound effects (ringtone, notifications, call events).
+    ToggleAppSoundsMuted,
+
+    /// Toggles native Windows desktop notifications on/off globally.
+    ToggleWindowsNotificationsEnabled,
+
+    /// Opens a native file dialog to pick a custom audio file (`.mp3`, `.wav`, `.ogg`, `.flac`, `.m4a`)
+    /// for the specified sound event slot.
+    PickCustomSoundFile(echo_media::audio::AppSoundKind),
+
+    /// Callback carrying the chosen file path (or `None` if canceled) for a custom sound slot.
+    CustomSoundFilePicked(echo_media::audio::AppSoundKind, Option<PathBuf>),
+
+    /// Callback reporting whether the chosen custom sound file decoded & installed cleanly.
+    CustomSoundLoaded(echo_media::audio::AppSoundKind, Result<String, String>),
+
+    /// Resets a sound event slot back to Echo's built-in default sound.
+    ResetCustomSound(echo_media::audio::AppSoundKind),
+
+    /// Plays a one-shot preview of a sound event slot (custom file or built-in default).
+    PreviewAppSound(echo_media::audio::AppSoundKind),
     /// Async result after deleting an unseen message within 5 minutes.
     DeleteMessageFinished(Result<DeleteMessageResponse, String>),
     /// Callback carrying the exact laid-out rectangle of the monthly calendar grid for horizontal month slide.

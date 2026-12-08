@@ -308,15 +308,13 @@ mod tests {
             fecha_sondeo: String::new(),
         };
         let presets = cfg.aspect_ratio_presets();
-        assert_eq!(presets[0].0 % 16, 0);
-        assert_eq!(presets[0].1 % 16, 0);
-        assert!(presets.iter().all(|(w, h, _)| *w <= 1920 && *h <= 1080 && *h >= 720 && *w % 16 == 0 && *h % 16 == 0));
+        assert_eq!(presets[0].0, 1920);
+        assert_eq!(presets[0].1, 1080);
+        assert!(presets.iter().all(|(w, h, _)| *w <= 1920 && *h <= 1080 && *h >= 720 && *w % 2 == 0 && *h % 2 == 0));
 
         let (cw, ch, clamped_hi) = cfg.compute_from_height(2160);
         assert!(clamped_hi);
-        assert_eq!(cw % 16, 0);
-        assert_eq!(ch % 16, 0);
-        assert!(cw <= 1920 && ch <= 1080);
+        assert_eq!((cw, ch), (1920, 1080));
         let (lw, lh, clamped_lo) = cfg.compute_from_height(480);
         assert_eq!((lw, lh, clamped_lo), (1280, 720, true));
 

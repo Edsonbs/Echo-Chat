@@ -144,6 +144,61 @@ fn decode_wav_stereo_f32(bytes: &[u8]) -> Option<StereoPcmClip> {
     })
 }
 
+/// Distinct configurable sound effect slots for Echo Chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppSoundKind {
+    /// Incoming call ringtone (looped while ringing).
+    IncomingCall,
+    /// Message / social notification chime.
+    Notification,
+    /// Participant joined a call (1-to-1 or group).
+    CallJoin,
+    /// Participant left or was kicked from a call (same sound for both cases).
+    CallLeave,
+    /// Local user muted/unmuted themselves or was remotely muted/unmuted.
+    MuteToggle,
+    /// Local user deafened/undeafened themselves or was remotely deafened/undeafened.
+    DeafenToggle,
+}
+
+impl AppSoundKind {
+    /// All 6 configurable sound slots in UI display order.
+    pub const ALL: [Self; 6] = [
+        Self::IncomingCall,
+        Self::Notification,
+        Self::CallJoin,
+        Self::CallLeave,
+        Self::MuteToggle,
+        Self::DeafenToggle,
+    ];
+
+    /// Stable machine key used in `audio_prefs.json` and `%LOCALAPPDATA%\EchoChat\sounds\`.
+    #[must_use]
+    pub const fn storage_key(self) -> &'static str {
+        match self {
+            Self::IncomingCall => "incoming_call",
+            Self::Notification => "notification",
+            Self::CallJoin => "call_join",
+            Self::CallLeave => "call_leave",
+            Self::MuteToggle => "mute_toggle",
+            Self::DeafenToggle => "deafen_toggle",
+        }
+    }
+
+    /// Spanish user-facing label for the profile sound settings panel.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::IncomingCall => "Llamada entrante",
+            Self::Notification => "Notificaciones",
+            Self::CallJoin => "Usuario se une a llamada",
+            Self::CallLeave => "Usuario sale o es expulsado",
+            Self::MuteToggle => "Silenciarse / ser silenciado",
+            Self::DeafenToggle => "Ensordecerse / ser ensordecido",
+        }
+    }
+}
+
 fn incoming_ringtone_clip() -> Option<&'static StereoPcmClip> {
     static CLIP: OnceLock<Option<StereoPcmClip>> = OnceLock::new();
     CLIP.get_or_init(|| decode_wav_stereo_f32(CALL_RINGTONE_WAV))
@@ -154,6 +209,129 @@ fn notification_sound_clip() -> Option<&'static StereoPcmClip> {
     static CLIP: OnceLock<Option<StereoPcmClip>> = OnceLock::new();
     CLIP.get_or_init(|| decode_wav_stereo_f32(NOTIFICATION_WAV))
         .as_ref()
+}
+
+/// Synthesizes a clean studio-grade multi-note chime (`(start_s, dur_s, freq_hz, amp, pan)`).
+fn synthesize_chime_clip(notes: &[(f32, f32, f32, f32, f32)], total_secs: f32) -> StereoPcmClip {
+    let sr = 48_000_u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let total_frames = (total_secs * sr as f32).round() as usize;
+    let mut left = vec![0.0_f32; total_frames];
+    let mut right = vec![0.0_f32; total_frames];
+
+    for &(start_s, dur_s, freq_hz, amp, pan) in notes {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let start_idx = (start_s * sr as f32).round() as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let len_idx = (dur_s * sr as f32).round() as usize;
+        let pan_l = (0.5 - pan * 0.35).clamp(0.15, 0.85);
+        let pan_r = (0.5 + pan * 0.35).clamp(0.15, 0.85);
+
+        for i in 0..len_idx {
+            let idx = start_idx + i;
+            if idx >= total_frames {
+                break;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32 / sr as f32;
+            let attack = (t / 0.008).min(1.0);
+            let decay = (-t * (4.8 / dur_s.max(0.05))).exp();
+            let tail_fade = ((dur_s - t) / 0.015).clamp(0.0, 1.0);
+            let env = attack * decay * tail_fade;
+            let w = 2.0 * std::f32::consts::PI * freq_hz * t;
+            // Warm fundamental + gentle 2nd & 3rd overtone bell shimmer
+            let sample = (w.sin() * 0.78 + (w * 2.0).sin() * 0.16 + (w * 3.0).sin() * 0.06)
+                * env
+                * amp;
+            left[idx] += sample * pan_l * 1.414;
+            right[idx] += sample * pan_r * 1.414;
+        }
+    }
+
+    StereoPcmClip {
+        sample_rate: sr,
+        left,
+        right,
+    }
+}
+
+fn default_call_join_clip() -> Arc<StereoPcmClip> {
+    static CLIP: OnceLock<Arc<StereoPcmClip>> = OnceLock::new();
+    Arc::clone(CLIP.get_or_init(|| {
+        // Warm ascending two-note crystal chime (F5 -> C6)
+        Arc::new(synthesize_chime_clip(
+            &[
+                (0.00, 0.17, 698.46, 0.34, -0.18),
+                (0.075, 0.21, 1046.50, 0.36, 0.18),
+            ],
+            0.30,
+        ))
+    }))
+}
+
+fn default_call_leave_clip() -> Arc<StereoPcmClip> {
+    static CLIP: OnceLock<Arc<StereoPcmClip>> = OnceLock::new();
+    Arc::clone(CLIP.get_or_init(|| {
+        // Gentle descending two-note chime (A5 -> E5), shared by leave & kick
+        Arc::new(synthesize_chime_clip(
+            &[
+                (0.00, 0.16, 880.00, 0.30, 0.16),
+                (0.08, 0.21, 659.25, 0.30, -0.16),
+            ],
+            0.30,
+        ))
+    }))
+}
+
+fn default_mute_toggle_clip() -> Arc<StereoPcmClip> {
+    static CLIP: OnceLock<Arc<StereoPcmClip>> = OnceLock::new();
+    Arc::clone(CLIP.get_or_init(|| {
+        // Crisp modern subtle toggle pip (D5 -> A4)
+        Arc::new(synthesize_chime_clip(
+            &[
+                (0.00, 0.075, 587.33, 0.28, 0.0),
+                (0.055, 0.095, 440.00, 0.26, 0.0),
+            ],
+            0.16,
+        ))
+    }))
+}
+
+fn default_deafen_toggle_clip() -> Arc<StereoPcmClip> {
+    static CLIP: OnceLock<Arc<StereoPcmClip>> = OnceLock::new();
+    Arc::clone(CLIP.get_or_init(|| {
+        // Deeper velvety two-tone cue (G4 -> C4)
+        Arc::new(synthesize_chime_clip(
+            &[
+                (0.00, 0.09, 392.00, 0.32, 0.0),
+                (0.065, 0.125, 261.63, 0.34, 0.0),
+            ],
+            0.20,
+        ))
+    }))
+}
+
+fn default_clip_arc(kind: AppSoundKind) -> Option<Arc<StereoPcmClip>> {
+    match kind {
+        AppSoundKind::IncomingCall => incoming_ringtone_clip().map(|c| {
+            Arc::new(StereoPcmClip {
+                sample_rate: c.sample_rate,
+                left: c.left.clone(),
+                right: c.right.clone(),
+            })
+        }),
+        AppSoundKind::Notification => notification_sound_clip().map(|c| {
+            Arc::new(StereoPcmClip {
+                sample_rate: c.sample_rate,
+                left: c.left.clone(),
+                right: c.right.clone(),
+            })
+        }),
+        AppSoundKind::CallJoin => Some(default_call_join_clip()),
+        AppSoundKind::CallLeave => Some(default_call_leave_clip()),
+        AppSoundKind::MuteToggle => Some(default_mute_toggle_clip()),
+        AppSoundKind::DeafenToggle => Some(default_deafen_toggle_clip()),
+    }
 }
 
 /// Detected hardware microphone / audio input device available on the host OS.
@@ -978,6 +1156,13 @@ struct SharedAudioState {
     ringtone_reset_seq: AtomicU64,
     /// Monotonic counter incremented whenever a one-shot notification WAV chime should play.
     notif_trigger_seq: AtomicU64,
+    /// When `true`, silences all app sound effects (ringtone, notifications, call join/leave, mute/deafen)
+    /// without affecting live call voices or screen-share audio.
+    app_sounds_muted: AtomicBool,
+    /// Optional user-selected custom audio clips per [`AppSoundKind`] slot.
+    custom_sound_clips: Mutex<HashMap<AppSoundKind, Arc<StereoPcmClip>>>,
+    /// Pending one-shot SFX clips queued for playback (`CallJoin`, `CallLeave`, `MuteToggle`, `DeafenToggle`, previews).
+    sfx_queue: Mutex<VecDeque<Arc<StereoPcmClip>>>,
     in_call: AtomicBool,
     mic_muted: AtomicBool,
     deafened: AtomicBool,
@@ -1039,6 +1224,9 @@ impl AudioEngineHandle {
             ringtone_mode: AtomicU8::new(RINGTONE_SILENT),
             ringtone_reset_seq: AtomicU64::new(0),
             notif_trigger_seq: AtomicU64::new(0),
+            app_sounds_muted: AtomicBool::new(false),
+            custom_sound_clips: Mutex::new(HashMap::new()),
+            sfx_queue: Mutex::new(VecDeque::new()),
             in_call: AtomicBool::new(false),
             mic_muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
@@ -1264,12 +1452,113 @@ impl AudioEngineHandle {
         }
     }
 
-    /// Plays the embedded 1.1-second stereo notification WAV chime cleanly on the active OS output
-    /// without blocking the UI thread or overlapping harshly on rapid bursts.
+    /// Plays the notification chime (custom user file if configured, else embedded default WAV)
+    /// unless application sounds are globally muted.
     pub fn play_notification_sound(&self) {
+        if self.shared.app_sounds_muted.load(Ordering::Relaxed) {
+            return;
+        }
         self.shared
             .notif_trigger_seq
             .fetch_add(1, Ordering::Release);
+    }
+
+    /// Globally mutes or unmutes all application UI/call-event sound effects (does NOT affect live call voices).
+    pub fn set_app_sounds_muted(&self, muted: bool) {
+        self.shared.app_sounds_muted.store(muted, Ordering::Release);
+        if muted {
+            if let Ok(mut q) = self.shared.sfx_queue.lock() {
+                q.clear();
+            }
+        }
+    }
+
+    /// Returns whether all application sound effects are currently muted.
+    #[must_use]
+    pub fn app_sounds_muted(&self) -> bool {
+        self.shared.app_sounds_muted.load(Ordering::Acquire)
+    }
+
+    /// Plays a one-shot application sound effect (`CallJoin`, `CallLeave`, `MuteToggle`, `DeafenToggle`,
+    /// or `Notification`) respecting `app_sounds_muted` and any custom sound file configured for `kind`.
+    pub fn play_app_sound(&self, kind: AppSoundKind) {
+        if self.shared.app_sounds_muted.load(Ordering::Acquire) {
+            return;
+        }
+        if kind == AppSoundKind::Notification {
+            self.play_notification_sound();
+            return;
+        }
+        let clip_opt = self
+            .shared
+            .custom_sound_clips
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&kind).cloned())
+            .or_else(|| default_clip_arc(kind));
+        if let Some(clip) = clip_opt {
+            if let Ok(mut q) = self.shared.sfx_queue.lock() {
+                if q.len() >= 6 {
+                    let _ = q.pop_front();
+                }
+                q.push_back(clip);
+            }
+        }
+    }
+
+    /// Plays a short preview of `kind` (custom file if set, else built-in default), capping long
+    /// ringtone previews to ~4 seconds cleanly.
+    pub fn preview_app_sound(&self, kind: AppSoundKind) {
+        let clip_opt = self
+            .shared
+            .custom_sound_clips
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&kind).cloned())
+            .or_else(|| default_clip_arc(kind));
+        if let Some(clip) = clip_opt {
+            let preview_clip = if kind == AppSoundKind::IncomingCall {
+                let max_frames = (clip.sample_rate as usize).saturating_mul(4);
+                if clip.left.len() > max_frames {
+                    Arc::new(StereoPcmClip {
+                        sample_rate: clip.sample_rate,
+                        left: clip.left[..max_frames].to_vec(),
+                        right: clip.right[..max_frames].to_vec(),
+                    })
+                } else {
+                    clip
+                }
+            } else {
+                clip
+            };
+            if let Ok(mut q) = self.shared.sfx_queue.lock() {
+                q.clear();
+                q.push_back(preview_clip);
+            }
+        }
+    }
+
+    /// Loads and installs a custom audio file (`.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.wma`)
+    /// for `kind`, or clears the custom override (`path = None`) to restore the built-in default.
+    ///
+    /// # Errors
+    /// Returns an error message if the file cannot be read or decoded.
+    pub fn set_custom_sound_file(
+        &self,
+        kind: AppSoundKind,
+        path: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let Some(p) = path else {
+            if let Ok(mut g) = self.shared.custom_sound_clips.lock() {
+                g.remove(&kind);
+            }
+            return Ok(());
+        };
+        let clip = decode_custom_audio_file(p)?;
+        if let Ok(mut g) = self.shared.custom_sound_clips.lock() {
+            g.insert(kind, Arc::new(clip));
+        }
+        Ok(())
     }
 
     /// Enables or disables live call microphone capture & remote peer playback.
@@ -2693,6 +2982,7 @@ struct OutputMixClock {
     notif_pos: f64,
     notif_active: bool,
     last_notif_seq: u64,
+    active_sfx: Vec<(Arc<StereoPcmClip>, f64)>,
 }
 
 impl OutputMixClock {
@@ -2704,8 +2994,27 @@ impl OutputMixClock {
             notif_pos: 0.0,
             notif_active: false,
             last_notif_seq: notif_seq,
+            active_sfx: Vec::new(),
         }
     }
+}
+
+fn decode_custom_audio_file(path: &std::path::Path) -> Result<StereoPcmClip, String> {
+    if let Ok((sr, left, right)) = echo_hwcodec::decode_audio_file_stereo_f32(path) {
+        if !left.is_empty() {
+            return Ok(StereoPcmClip {
+                sample_rate: sr,
+                left,
+                right,
+            });
+        }
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("No se pudo leer el archivo de sonido: {e}"))?;
+    decode_wav_stereo_f32(&bytes).ok_or_else(|| {
+        "Formato de audio no compatible. Usa un archivo WAV, MP3, OGG, FLAC o M4A válido."
+            .to_owned()
+    })
 }
 
 fn fill_output_f32(
@@ -2715,7 +3024,12 @@ fn fill_output_f32(
     shared: &SharedAudioState,
     clock: &mut OutputMixClock,
 ) {
-    let ring_mode = shared.ringtone_mode.load(Ordering::Acquire);
+    let app_muted = shared.app_sounds_muted.load(Ordering::Acquire);
+    let ring_mode = if app_muted {
+        RINGTONE_SILENT
+    } else {
+        shared.ringtone_mode.load(Ordering::Acquire)
+    };
     let ring_seq = shared.ringtone_reset_seq.load(Ordering::Acquire);
     if ring_seq != clock.last_ring_seq {
         clock.last_ring_seq = ring_seq;
@@ -2725,8 +3039,23 @@ fn fill_output_f32(
     let notif_seq = shared.notif_trigger_seq.load(Ordering::Acquire);
     if notif_seq != clock.last_notif_seq {
         clock.last_notif_seq = notif_seq;
-        clock.notif_pos = 0.0;
-        clock.notif_active = true;
+        if !app_muted {
+            clock.notif_pos = 0.0;
+            clock.notif_active = true;
+        }
+    }
+    if app_muted {
+        clock.notif_active = false;
+    }
+
+    // Drain any queued one-shot SFX clips (call join/leave, mute/deafen, or sound previews)
+    if let Ok(mut q) = shared.sfx_queue.try_lock() {
+        while let Some(clip) = q.pop_front() {
+            if clock.active_sfx.len() >= 4 {
+                clock.active_sfx.remove(0);
+            }
+            clock.active_sfx.push((clip, 0.0));
+        }
     }
 
     let in_call = shared.in_call.load(Ordering::Relaxed);
@@ -2741,6 +3070,7 @@ fn fill_output_f32(
         && !call_audio_active
         && !has_voice_play
         && !clock.notif_active
+        && clock.active_sfx.is_empty()
     {
         data.fill(0.0);
         return;
@@ -2774,13 +3104,37 @@ fn fill_output_f32(
         None
     };
 
-    let ring_clip = if ring_mode == RINGTONE_INCOMING {
-        incoming_ringtone_clip()
+    let custom_ring_arc = if ring_mode == RINGTONE_INCOMING {
+        shared
+            .custom_sound_clips
+            .try_lock()
+            .ok()
+            .and_then(|g| g.get(&AppSoundKind::IncomingCall).cloned())
     } else {
         None
     };
-    let notif_clip = if clock.notif_active {
-        notification_sound_clip()
+    let custom_notif_arc = if clock.notif_active {
+        shared
+            .custom_sound_clips
+            .try_lock()
+            .ok()
+            .and_then(|g| g.get(&AppSoundKind::Notification).cloned())
+    } else {
+        None
+    };
+    let ring_clip: Option<&StereoPcmClip> = if ring_mode == RINGTONE_INCOMING {
+        match custom_ring_arc.as_deref() {
+            Some(c) => Some(c),
+            None => incoming_ringtone_clip(),
+        }
+    } else {
+        None
+    };
+    let notif_clip: Option<&StereoPcmClip> = if clock.notif_active {
+        match custom_notif_arc.as_deref() {
+            Some(c) => Some(c),
+            None => notification_sound_clip(),
+        }
     } else {
         None
     };
@@ -2870,6 +3224,29 @@ fn fill_output_f32(
                 }
             } else {
                 clock.notif_active = false;
+            }
+        }
+
+        // 6. One-shot UI / call event SFX clips (join, leave/kick, mute, deafen, previews)
+        if !clock.active_sfx.is_empty() {
+            let mut any_finished = false;
+            for (clip, pos) in &mut clock.active_sfx {
+                #[allow(clippy::cast_precision_loss)]
+                let len_f = clip.left.len() as f64;
+                if *pos < len_f && !clip.left.is_empty() {
+                    let (l, r) = clip.sample_at(*pos, false);
+                    bus[0] += l;
+                    bus[1] += r;
+                    *pos += f64::from(clip.sample_rate) / out_rate_f64;
+                } else {
+                    any_finished = true;
+                }
+            }
+            if any_finished {
+                #[allow(clippy::cast_precision_loss)]
+                clock
+                    .active_sfx
+                    .retain(|(c, pos)| !c.left.is_empty() && *pos < c.left.len() as f64);
             }
         }
 
@@ -3237,6 +3614,9 @@ mod tests {
             ringtone_mode: AtomicU8::new(RINGTONE_INCOMING),
             ringtone_reset_seq: AtomicU64::new(1),
             notif_trigger_seq: AtomicU64::new(0),
+            app_sounds_muted: AtomicBool::new(false),
+            custom_sound_clips: Mutex::new(HashMap::new()),
+            sfx_queue: Mutex::new(VecDeque::new()),
             in_call: AtomicBool::new(false),
             mic_muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),

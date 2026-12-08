@@ -1961,6 +1961,186 @@ fn context_menu_item<'a>(
 }
 
 #[allow(clippy::too_many_lines)]
+fn render_profile_sounds_and_notifications_section(
+    state: &EchoUiState,
+) -> Element<'_, EchoUiMessage> {
+    use echo_media::audio::AppSoundKind;
+
+    let app_sound_toggle = row![
+        column![
+            text("Sonidos de la aplicación")
+                .size(12)
+                .color(TEXT_PRIMARY),
+            text("Silencia timbres, avisos y eventos de llamada (no afecta a las voces)")
+                .size(10)
+                .color(TEXT_MUTED),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        Space::with_width(8),
+        button(
+            row![
+                if state.app_sounds_muted {
+                    Icon::VolumeOff.view(12.0, ACCENT_CRIMSON)
+                } else {
+                    Icon::Volume.view(12.0, ACCENT_EMERALD_SYNC)
+                },
+                Space::with_width(5),
+                text(if state.app_sounds_muted {
+                    "Silenciados"
+                } else {
+                    "Activados"
+                })
+                .size(11),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 11])
+        .style(if state.app_sounds_muted {
+            danger_pill_button_style
+        } else {
+            emerald_pill_button_style
+        })
+        .on_press(EchoUiMessage::ToggleAppSoundsMuted),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let win_notif_toggle = row![
+        column![
+            text("Notificaciones de Windows")
+                .size(12)
+                .color(TEXT_PRIMARY),
+            text("Muestra avisos nativos del escritorio con foto y botones de llamada")
+                .size(10)
+                .color(TEXT_MUTED),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        Space::with_width(8),
+        button(
+            row![
+                if state.windows_notifications_enabled {
+                    Icon::Bell.view(12.0, ACCENT_EMERALD_SYNC)
+                } else {
+                    Icon::BellOff.view(12.0, ACCENT_HARMONIC_AMBER)
+                },
+                Space::with_width(5),
+                text(if state.windows_notifications_enabled {
+                    "Activadas"
+                } else {
+                    "Desactivadas"
+                })
+                .size(11),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 11])
+        .style(move |t, s| {
+            if state.windows_notifications_enabled {
+                emerald_pill_button_style(t, s)
+            } else {
+                subtle_pill_button_style(false)(t, s)
+            }
+        })
+        .on_press(EchoUiMessage::ToggleWindowsNotificationsEnabled),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let mut slots_col = column![
+        text("Sonidos personalizados (WAV, MP3, OGG, FLAC, M4A)")
+            .size(11)
+            .color(ACCENT_RESONANCE_CYAN),
+    ]
+    .spacing(6)
+    .width(Length::Fill);
+
+    for kind in AppSoundKind::ALL {
+        let custom_path = state.custom_sound_paths.get(kind.storage_key());
+        let file_label = custom_path
+            .and_then(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "Por defecto".to_owned());
+        let is_custom = custom_path.is_some();
+
+        let mut row_controls = row![
+            column![
+                text(kind.display_label()).size(11).color(TEXT_PRIMARY),
+                text(file_label).size(10).color(if is_custom {
+                    ACCENT_EMERALD_SYNC
+                } else {
+                    TEXT_ZINC_500
+                }),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+            button(
+                container(Icon::Play.view(11.0, ACCENT_RESONANCE_CYAN))
+                    .width(Length::Fixed(24.0))
+                    .height(Length::Fixed(24.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(subtle_pill_button_style(false))
+            .on_press(EchoUiMessage::PreviewAppSound(kind)),
+            button(text("Elegir").size(10))
+                .padding([5, 9])
+                .style(subtle_pill_button_style(is_custom))
+                .on_press(EchoUiMessage::PickCustomSoundFile(kind)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        if is_custom {
+            row_controls = row_controls.push(
+                button(text("Restaurar").size(10))
+                    .padding([5, 8])
+                    .style(danger_pill_button_style)
+                    .on_press(EchoUiMessage::ResetCustomSound(kind)),
+            );
+        }
+
+        slots_col = slots_col.push(row_controls);
+    }
+
+    let mut card_col = column![
+        text("SONIDOS Y NOTIFICACIONES")
+            .size(11)
+            .color(INDIGO_400),
+        app_sound_toggle,
+        win_notif_toggle,
+        horizontal_rule(1).style(subtle_rule_style),
+        slots_col,
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+
+    if let Some((is_err, ref msg)) = state.sound_feedback {
+        card_col = card_col.push(
+            text(msg).size(11).color(if is_err {
+                ACCENT_CRIMSON
+            } else {
+                ACCENT_EMERALD_SYNC
+            }),
+        );
+    }
+
+    container(card_col)
+        .padding([10, 12])
+        .width(Length::Fill)
+        .clip(true)
+        .style(resonance_card_style)
+        .into()
+}
+
+#[allow(clippy::too_many_lines)]
 fn render_my_profile_modal(
     state: &EchoUiState,
     cur_w: f32,
@@ -2112,6 +2292,8 @@ fn render_my_profile_modal(
             .padding([9, 12])
             .size(13)
             .style(floating_input_style),
+        Space::with_height(4),
+        render_profile_sounds_and_notifications_section(state),
     ]
     .spacing(8);
 
@@ -2148,36 +2330,37 @@ fn render_my_profile_modal(
     .align_y(Alignment::Center);
 
     let pad = (20.0 * (0.50 + 0.50 * anim_t)).max(8.0);
-    container(
-        column![
-            header,
-            horizontal_rule(1).style(subtle_rule_style),
-            scrollable(
-                container(form)
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 16.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    })
-                    .width(Length::Fill),
-            )
-            .height(Length::Fill)
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(6)
-                    .margin(2)
-                    .scroller_width(4),
-            ))
-            .style(dark_scrollable_style),
-            horizontal_rule(1).style(subtle_rule_style),
-            footer,
-        ]
-        .spacing(12)
-        .padding(pad)
-        .height(Length::Fill),
-    )
-    .width(Length::Fixed(cur_w))
+    let mut body = column![
+        header,
+        horizontal_rule(1).style(subtle_rule_style),
+        scrollable(
+            container(form)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 16.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(6)
+                .margin(2)
+                .scroller_width(4),
+        ))
+        .style(dark_scrollable_style),
+        horizontal_rule(1).style(subtle_rule_style),
+        footer,
+    ]
+    .spacing(12)
+    .padding(pad)
+    .height(Length::Fill);
+    let _ = &mut body;
+
+    container(body)
+        .width(Length::Fixed(cur_w))
     .height(Length::Fixed(cur_h))
     .clip(true)
     .style(modal_card_morph_style(anim_t, cur_radius))

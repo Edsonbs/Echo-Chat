@@ -1360,11 +1360,12 @@ pub fn call_quick_action_button_style(
 /// Dark translucent name capsule overlaid at the bottom of an active webcam / screen-share mosaic tile.
 #[must_use]
 pub fn call_tile_name_pill_style(_theme: &Theme) -> container::Style {
+    let bg = Color::from_rgb(0.065, 0.070, 0.095);
     container::Style {
-        background: Some(Background::Color(Color::from_rgba(0.05, 0.055, 0.08, 0.78))),
+        background: Some(Background::Color(bg)),
         text_color: Some(Color::WHITE),
         border: Border {
-            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            color: composite_over(bg, Color::WHITE, 0.14),
             width: 1.0,
             radius: 999.0.into(),
         },

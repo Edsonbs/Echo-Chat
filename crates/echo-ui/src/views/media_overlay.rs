@@ -21,8 +21,8 @@ use crate::state::{
     LiveVideoFrame,
 };
 use crate::theme::{
-    danger_pill_button_style, modal_backdrop_animated_style, modal_card_animated_style,
-    modal_card_style, subtle_pill_button_style, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC,
+    composite_over, danger_pill_button_style, modal_backdrop_animated_style,
+    modal_card_animated_style, subtle_pill_button_style, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC,
     ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400, TEXT_MUTED, TEXT_PRIMARY,
 };
 
@@ -376,20 +376,20 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
     let target = state.call_fullscreen_video.as_ref()?;
 
     // Resolve primary stream + optional paired stream (camera + screen of the same participant)
-    let (base_title, base_sub, base_frame, pair_title, pair_sub, pair_frame): (
+    let (base_title, base_meta, base_frame, pair_title, pair_meta, pair_frame): (
         String,
-        String,
+        Option<String>,
         Option<&LiveVideoFrame>,
         String,
-        String,
+        Option<String>,
         Option<&LiveVideoFrame>,
     ) = match target {
         CallFullscreenTarget::LocalWebcam => (
             "Tu Cámara HD".to_owned(),
-            "Rueda: zoom | Arrastrar: mover".to_owned(),
+            None,
             state.local_webcam_frame.as_ref(),
             "Tu Pantalla".to_owned(),
-            "Retransmisión en directo".to_owned(),
+            None,
             state.local_screen_frame.as_ref(),
         ),
         CallFullscreenTarget::LocalScreen => {
@@ -397,25 +397,19 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 .screen_capture
                 .as_ref()
                 .map_or(state.device_config.fps, |s| s.measured_fps());
-            let (ew, eh) = state
-                .screen_capture
-                .as_ref()
-                .map_or(
-                    (
-                        state.device_config.res_captura_ancho,
-                        state.device_config.res_captura_alto,
-                    ),
-                    |s| s.encoded_dimensions(),
-                );
+            let (ew, eh) = (
+                state.device_config.res_captura_ancho,
+                state.device_config.res_captura_alto,
+            );
             (
-                format!(
-                    "Tu Pantalla ({ew}×{eh} · {live_fps} FPS · {} Mbps)",
+                "Tu Pantalla".to_owned(),
+                Some(format!(
+                    "{ew}×{eh} · {live_fps} FPS · {} Mbps",
                     state.device_config.bitrate_mbps,
-                ),
-                "Rueda: zoom | Arrastrar: mover".to_owned(),
+                )),
                 state.local_screen_frame.as_ref(),
                 "Tu Cámara HD".to_owned(),
-                "Cámara en directo".to_owned(),
+                None,
                 state.local_webcam_frame.as_ref(),
             )
         }
@@ -427,10 +421,10 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 .map_or("Participante", |p| p.nombre.as_str());
             (
                 format!("Cámara de {name}"),
-                "Rueda: zoom | Arrastrar: mover".to_owned(),
+                None,
                 state.remote_webcam_frames.get(uid),
                 format!("Pantalla de {name}"),
-                "Retransmisión en directo".to_owned(),
+                None,
                 state.remote_screen_frames.get(uid),
             )
         }
@@ -445,19 +439,27 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 .remote_screen_tiles
                 .get(uid)
                 .and_then(|t| t.preview_frame.as_ref());
-            let dims = live_frame
-                .map_or_else(String::new, |f| format!(" ({}×{})", f.width, f.height));
-            let subtitle = if live_frame.is_some() {
-                "Rueda: zoom | Arrastrar: mover".to_owned()
+            let meta = if let Some(f) = live_frame {
+                let dec_fps = state
+                    .remote_video_decoder
+                    .all_stream_telemetry()
+                    .get(uid)
+                    .map(|d| d.decoded_fps)
+                    .unwrap_or(0);
+                if dec_fps > 0 {
+                    Some(format!("{}×{} · {dec_fps} FPS", f.width, f.height))
+                } else {
+                    Some(format!("{}×{}", f.width, f.height))
+                }
             } else {
-                "Sincronizando vídeo en directo...".to_owned()
+                Some("Sincronizando vídeo...".to_owned())
             };
             (
-                format!("Pantalla de {name}{dims}"),
-                subtitle,
+                format!("Pantalla de {name}"),
+                meta,
                 live_frame.or(fallback_preview),
                 format!("Cámara de {name}"),
-                "Cámara en directo".to_owned(),
+                None,
                 state.remote_webcam_frames.get(uid),
             )
         }
@@ -480,10 +482,11 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
     };
 
     let has_paired_stream = base_frame.is_some() && pair_frame.is_some();
-    let (title, subtitle, main_frame, pip_frame) = if has_paired_stream && state.call_pip.swapped {
-        (pair_title, pair_sub, pair_frame, base_frame)
+    let (title, meta_badge, main_frame, pip_frame) = if has_paired_stream && state.call_pip.swapped
+    {
+        (pair_title, pair_meta, pair_frame, base_frame)
     } else {
-        (base_title, base_sub, base_frame, pair_frame)
+        (base_title, base_meta, base_frame, pair_frame)
     };
 
     let is_muted = state
@@ -493,136 +496,162 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         .is_some_and(|p| p.is_muted);
     let zoom_pct = (state.call_fullscreen_zoom.max(1.0) * 100.0).round();
 
-    // Compact top-left banner header: stream title + minimalist hide-up chevron (`⌃`)
-    let hide_banner_btn = button(
-        container(Icon::ChevronUp.view(14.0, TEXT_PRIMARY))
+    let hud_surface = Color::from_rgb(0.072, 0.076, 0.098);
+    let hud_divider = move || -> Element<'_, EchoUiMessage> {
+        container(Space::with_width(Length::Fixed(1.0)))
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(20.0))
+            .style(move |_theme| iced::widget::container::Style {
+                background: Some(iced::Background::Color(composite_over(
+                    hud_surface,
+                    Color::WHITE,
+                    0.12,
+                ))),
+                ..iced::widget::container::Style::default()
+            })
+            .into()
+    };
+
+    // Row 1: Stream identity pill + live telemetry badge + optional PiP cluster + clean hide chevron
+    let mut header_line = row![
+        container(Icon::ScreenShare.view(13.0, ACCENT_RESONANCE_CYAN))
             .width(Length::Fixed(26.0))
             .height(Length::Fixed(26.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_theme| {
+                let bg = composite_over(hud_surface, ACCENT_RESONANCE_CYAN, 0.14);
+                iced::widget::container::Style {
+                    background: Some(iced::Background::Color(bg)),
+                    border: iced::Border {
+                        radius: 13.0.into(),
+                        width: 1.0,
+                        color: composite_over(bg, ACCENT_RESONANCE_CYAN, 0.34),
+                    },
+                    ..iced::widget::container::Style::default()
+                }
+            }),
+        Space::with_width(8),
+        text(title).size(13).color(Color::WHITE),
+    ]
+    .align_y(Alignment::Center);
+
+    if let Some(meta) = meta_badge {
+        header_line = header_line.push(Space::with_width(8)).push(
+            container(text(meta).size(10).color(TEXT_MUTED))
+                .padding([3, 9])
+                .style(move |_theme| {
+                    let bg = Color::from_rgb(0.102, 0.108, 0.142);
+                    iced::widget::container::Style {
+                        background: Some(iced::Background::Color(bg)),
+                        border: iced::Border {
+                            radius: 999.0.into(),
+                            width: 1.0,
+                            color: composite_over(bg, Color::WHITE, 0.10),
+                        },
+                        ..iced::widget::container::Style::default()
+                    }
+                }),
+        );
+    }
+
+    if has_paired_stream {
+        header_line = header_line
+            .push(Space::with_width(10))
+            .push(hud_divider())
+            .push(Space::with_width(8))
+            .push(
+                row![
+                    button(
+                        row![
+                            Icon::Swap.view(11.0, ACCENT_RESONANCE_CYAN),
+                            Space::with_width(4),
+                            text("Intercambiar").size(10),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 9])
+                    .style(subtle_pill_button_style(state.call_pip.swapped))
+                    .on_press(EchoUiMessage::SwapFullscreenAndPip),
+                    button(
+                        row![
+                            if state.call_pip.hidden {
+                                Icon::Eye.view(11.0, INDIGO_400)
+                            } else {
+                                Icon::EyeOff.view(11.0, TEXT_MUTED)
+                            },
+                            Space::with_width(4),
+                            text(if state.call_pip.hidden {
+                                "Mostrar PiP"
+                            } else {
+                                "Ocultar PiP"
+                            })
+                            .size(10),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([4, 9])
+                    .style(subtle_pill_button_style(!state.call_pip.hidden))
+                    .on_press(EchoUiMessage::TogglePipHidden),
+                    button(text("PiP −").size(10))
+                        .padding([4, 7])
+                        .style(subtle_pill_button_style(false))
+                        .on_press(EchoUiMessage::PipResizeTo(state.call_pip.width_px - 44.0)),
+                    button(text("PiP +").size(10))
+                        .padding([4, 7])
+                        .style(subtle_pill_button_style(false))
+                        .on_press(EchoUiMessage::PipResizeTo(state.call_pip.width_px + 44.0)),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+    }
+
+    let hide_banner_btn = button(
+        container(Icon::ChevronUp.view(14.0, TEXT_PRIMARY))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(24.0))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )
     .padding(0)
-    .style(subtle_pill_button_style(false))
+    .style(move |_theme, status| {
+        let hovered = matches!(status, iced::widget::button::Status::Hovered);
+        let pressed = matches!(status, iced::widget::button::Status::Pressed);
+        let bg = if pressed {
+            Color::from_rgb(0.15, 0.17, 0.27)
+        } else if hovered {
+            Color::from_rgb(0.125, 0.145, 0.225)
+        } else {
+            Color::from_rgb(0.102, 0.108, 0.142)
+        };
+        iced::widget::button::Style {
+            background: Some(iced::Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: iced::Border {
+                radius: 12.0.into(),
+                width: 1.0,
+                color: if hovered {
+                    composite_over(bg, ACCENT_RESONANCE_CYAN, 0.65)
+                } else {
+                    composite_over(bg, Color::WHITE, 0.12)
+                },
+            },
+            shadow: iced::Shadow::default(),
+        }
+    })
     .on_press(EchoUiMessage::SetCallFullscreenBannerVisible(false));
 
-    let header_line = row![
-        Icon::ScreenShare.view(15.0, ACCENT_RESONANCE_CYAN),
-        Space::with_width(6),
-        column![
-            text(title).size(12).color(TEXT_PRIMARY),
-            text(if has_paired_stream {
-                format!("{subtitle} | Arrastra o redimensiona la ventana PiP")
-            } else {
-                subtitle
-            })
-            .size(10)
-            .color(TEXT_MUTED),
-        ]
-        .spacing(1),
-        Space::with_width(12),
-        hide_banner_btn,
-    ]
-    .align_y(Alignment::Center);
+    header_line = header_line
+        .push(Space::with_width(14))
+        .push(hide_banner_btn);
 
-    let mut controls_row = row![].spacing(5).align_y(Alignment::Center);
-
-    if has_paired_stream {
-        controls_row = controls_row
-            .push(
-                button(
-                    row![
-                        Icon::Swap.view(12.0, ACCENT_RESONANCE_CYAN),
-                        Space::with_width(4),
-                        text("Intercambiar").size(11),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(subtle_pill_button_style(state.call_pip.swapped))
-                .on_press(EchoUiMessage::SwapFullscreenAndPip),
-            )
-            .push(
-                button(
-                    row![
-                        if state.call_pip.hidden {
-                            Icon::Eye.view(12.0, INDIGO_400)
-                        } else {
-                            Icon::EyeOff.view(12.0, TEXT_MUTED)
-                        },
-                        Space::with_width(4),
-                        text(if state.call_pip.hidden {
-                            "Mostrar PiP"
-                        } else {
-                            "Ocultar PiP"
-                        })
-                        .size(11),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(subtle_pill_button_style(!state.call_pip.hidden))
-                .on_press(EchoUiMessage::TogglePipHidden),
-            )
-            .push(
-                button(text("PiP −").size(11))
-                    .padding([5, 8])
-                    .style(subtle_pill_button_style(false))
-                    .on_press(EchoUiMessage::PipResizeTo(state.call_pip.width_px - 44.0)),
-            )
-            .push(
-                button(text("PiP +").size(11))
-                    .padding([5, 8])
-                    .style(subtle_pill_button_style(false))
-                    .on_press(EchoUiMessage::PipResizeTo(state.call_pip.width_px + 44.0)),
-            );
-    }
-
-    if let CallFullscreenTarget::RemoteScreen(uid) = target {
-        let tile_st = state.remote_screen_tiles.get(uid);
-        let stream_muted = tile_st.is_some_and(|t| t.audio_muted);
-        let stream_vol = tile_st.map_or(100.0, |t| t.audio_volume_pct);
-        controls_row = controls_row
-            .push(
-                button(
-                    row![
-                        if stream_muted {
-                            Icon::VolumeOff.view(12.0, ACCENT_CRIMSON)
-                        } else {
-                            Icon::Volume.view(12.0, ACCENT_EMERALD_SYNC)
-                        },
-                        Space::with_width(4),
-                        text(if stream_muted {
-                            "Stream silenciado".to_owned()
-                        } else {
-                            format!("Audio {stream_vol:.0}%")
-                        })
-                        .size(11),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(subtle_pill_button_style(!stream_muted))
-                .on_press(EchoUiMessage::ToggleRemoteScreenAudioMute(uid.clone())),
-            )
-            .push(
-                button(
-                    row![
-                        Icon::EyeOff.view(12.0, ACCENT_HARMONIC_AMBER),
-                        Space::with_width(4),
-                        text("Dejar de ver").size(11),
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(danger_pill_button_style)
-                .on_press(EchoUiMessage::UnwatchRemoteScreen(uid.clone())),
-            );
-    }
-
+    // Row 2: Cleanly grouped floating dock controls
+    // Group A: Zoom capsule (− | 100% | +)
     let can_zoom_out = state.call_fullscreen_zoom > 1.001;
     let zoom_out_btn = {
         let b = button(text("−").size(13))
-            .padding([4, 10])
+            .padding([4, 9])
             .style(subtle_pill_button_style(false));
         if can_zoom_out {
             b.on_press(EchoUiMessage::ZoomCallFullscreen(-0.25))
@@ -630,21 +659,69 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             b
         }
     };
-
-    controls_row = controls_row
-        .push(zoom_out_btn)
-        .push(
+    let zoom_group = container(
+        row![
+            zoom_out_btn,
             button(text(format!("{zoom_pct:.0}%")).size(11))
-                .padding([5, 9])
-                .style(subtle_pill_button_style(true))
+                .padding([4, 9])
+                .style(subtle_pill_button_style(can_zoom_out))
                 .on_press(EchoUiMessage::ResetCallFullscreenZoom),
-        )
-        .push(
             button(text("+").size(13))
-                .padding([4, 10])
+                .padding([4, 9])
                 .style(subtle_pill_button_style(false))
                 .on_press(EchoUiMessage::ZoomCallFullscreen(0.25)),
-        )
+        ]
+        .spacing(3)
+        .align_y(Alignment::Center),
+    )
+    .padding([3, 4])
+    .style(move |_theme| {
+        let bg = Color::from_rgb(0.095, 0.100, 0.132);
+        iced::widget::container::Style {
+            background: Some(iced::Background::Color(bg)),
+            border: iced::Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: composite_over(bg, Color::WHITE, 0.09),
+            },
+            ..iced::widget::container::Style::default()
+        }
+    });
+
+    // Group B: Audio & Call Mic controls
+    let mut audio_group = row![].spacing(5).align_y(Alignment::Center);
+    if let CallFullscreenTarget::RemoteScreen(uid) = target {
+        let tile_st = state.remote_screen_tiles.get(uid);
+        let stream_muted = tile_st.is_some_and(|t| t.audio_muted);
+        let stream_vol = tile_st.map_or(100.0, |t| t.audio_volume_pct);
+        audio_group = audio_group.push(
+            button(
+                row![
+                    if stream_muted {
+                        Icon::VolumeOff.view(12.0, ACCENT_CRIMSON)
+                    } else {
+                        Icon::Volume.view(12.0, ACCENT_EMERALD_SYNC)
+                    },
+                    Space::with_width(4),
+                    text(if stream_muted {
+                        "Silenciado".to_owned()
+                    } else {
+                        format!("Directo {stream_vol:.0}%")
+                    })
+                    .size(11),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 10])
+            .style(if stream_muted {
+                danger_pill_button_style
+            } else {
+                subtle_pill_button_style_inactive
+            })
+            .on_press(EchoUiMessage::ToggleRemoteScreenAudioMute(uid.clone())),
+        );
+    }
+    audio_group = audio_group
         .push(
             button(
                 row![
@@ -654,11 +731,11 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                         Icon::Mic.view(12.0, ACCENT_EMERALD_SYNC)
                     },
                     Space::with_width(4),
-                    text(if is_muted { "Silenciado" } else { "Mic" }).size(11),
+                    text(if is_muted { "Mute" } else { "Mic" }).size(11),
                 ]
                 .align_y(Alignment::Center),
             )
-            .padding([5, 10])
+            .padding([6, 10])
             .style(subtle_pill_button_style(!is_muted))
             .on_press(EchoUiMessage::ToggleLocalMute),
         )
@@ -680,114 +757,151 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 ]
                 .align_y(Alignment::Center),
             )
-            .padding([5, 10])
+            .padding([6, 10])
             .style(if state.is_deafened {
                 danger_pill_button_style
             } else {
                 subtle_pill_button_style_inactive
             })
             .on_press(EchoUiMessage::ToggleLocalDeafen),
-        )
-        .push(
-            button(
-                row![
-                    Icon::Sliders.view(
-                        12.0,
-                        if state.show_stream_stats_overlay {
-                            ACCENT_EMERALD_SYNC
-                        } else {
-                            TEXT_MUTED
-                        },
-                    ),
-                    Space::with_width(4),
-                    text("Stats").size(11),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 9])
-            .style(subtle_pill_button_style(state.show_stream_stats_overlay))
-            .on_press(EchoUiMessage::ToggleStreamStatsOverlay),
-        )
-        .push(
-            button(
-                row![
-                    if state.call_os_fullscreen {
-                        Icon::Minimize.view(12.0, ACCENT_EMERALD_SYNC)
-                    } else {
-                        Icon::Maximize.view(12.0, ACCENT_RESONANCE_CYAN)
-                    },
-                    Space::with_width(4),
-                    text(if state.call_os_fullscreen {
-                        "Salir total"
-                    } else {
-                        "Pantalla total"
-                    })
-                    .size(11),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 10])
-            .style(subtle_pill_button_style(state.call_os_fullscreen))
-            .on_press(EchoUiMessage::ToggleCallOsFullscreen),
-        )
-        .push(
-            button(
-                row![
-                    Icon::Close.view(12.0, ACCENT_RESONANCE_CYAN),
-                    Space::with_width(4),
-                    text("Salir (Esc)").size(11),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 11])
-            .style(subtle_pill_button_style(true))
-            .on_press(EchoUiMessage::CloseCallVideoFullscreen),
-        )
-        .push(
-            button(
-                row![
-                    Icon::PhoneOff.view(12.0, ACCENT_CRIMSON),
-                    Space::with_width(4),
-                    text("Colgar").size(11),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 10])
-            .style(danger_pill_button_style)
-            .on_press(EchoUiMessage::HangupActiveCall),
         );
+
+    // Group C: View, Stats & Stream lifecycle
+    let mut view_group = row![
+        button(
+            row![
+                Icon::Sliders.view(
+                    12.0,
+                    if state.show_stream_stats_overlay {
+                        ACCENT_EMERALD_SYNC
+                    } else {
+                        TEXT_MUTED
+                    },
+                ),
+                Space::with_width(4),
+                text("Stats").size(11),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 10])
+        .style(subtle_pill_button_style(state.show_stream_stats_overlay))
+        .on_press(EchoUiMessage::ToggleStreamStatsOverlay),
+        button(
+            row![
+                if state.call_os_fullscreen {
+                    Icon::Minimize.view(12.0, ACCENT_EMERALD_SYNC)
+                } else {
+                    Icon::Maximize.view(12.0, ACCENT_RESONANCE_CYAN)
+                },
+                Space::with_width(4),
+                text(if state.call_os_fullscreen {
+                    "Ventana"
+                } else {
+                    "Pantalla total"
+                })
+                .size(11),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 10])
+        .style(subtle_pill_button_style(state.call_os_fullscreen))
+        .on_press(EchoUiMessage::ToggleCallOsFullscreen),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    if let CallFullscreenTarget::RemoteScreen(uid) = target {
+        view_group = view_group.push(
+            button(
+                row![
+                    Icon::EyeOff.view(12.0, ACCENT_HARMONIC_AMBER),
+                    Space::with_width(4),
+                    text("Dejar de ver").size(11),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 10])
+            .style(subtle_pill_button_style(false))
+            .on_press(EchoUiMessage::UnwatchRemoteScreen(uid.clone())),
+        );
+    }
+
+    // Group D: Exit Fullscreen & Hangup Call
+    let exit_group = row![
+        button(
+            row![
+                Icon::Close.view(12.0, ACCENT_RESONANCE_CYAN),
+                Space::with_width(5),
+                text("Salir").size(11),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .style(subtle_pill_button_style(true))
+        .on_press(EchoUiMessage::CloseCallVideoFullscreen),
+        button(
+            row![
+                Icon::PhoneOff.view(12.0, ACCENT_CRIMSON),
+                Space::with_width(5),
+                text("Colgar").size(11),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .style(danger_pill_button_style)
+        .on_press(EchoUiMessage::HangupActiveCall),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    let controls_row = row![
+        zoom_group,
+        hud_divider(),
+        audio_group,
+        hud_divider(),
+        view_group,
+        hud_divider(),
+        exit_group,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
 
     let open_t = state.call_fs_zoom_spring.value().clamp(0.0, 1.0);
     if state.call_fs_closing && open_t <= 0.003 {
         return None;
     }
 
-    // Compact top-left floating banner (only occupies the width needed by its buttons, NEVER full width!)
-    let compact_banner = container(column![header_line, controls_row].spacing(7))
-        .padding([9, 13])
-        .width(Length::Shrink)
-        .style(|theme| {
-            let mut s = modal_card_style(theme);
-            s.background = Some(iced::Background::Color(Color::from_rgba(
-                0.055, 0.062, 0.095, 0.96,
-            )));
-            s
-        });
+    // 100% opaque centered top HUD capsule with crisp pre-composited border (zero corner aliasing)
+    let compact_banner = container(
+        column![header_line, controls_row]
+            .spacing(8)
+            .align_x(Alignment::Center),
+    )
+    .padding([10, 14])
+    .width(Length::Shrink)
+    .style(move |_theme| iced::widget::container::Style {
+        background: Some(iced::Background::Color(hud_surface)),
+        text_color: Some(TEXT_PRIMARY),
+        border: iced::Border {
+            radius: 18.0.into(),
+            width: 1.0,
+            color: composite_over(hud_surface, Color::WHITE, 0.14),
+        },
+        shadow: iced::Shadow::default(),
+    });
 
     let banner_fade = ((open_t - 0.12) / 0.88).clamp(0.0, 1.0);
     let banner_overlay = EdgeSlideOverlay::new(
         compact_banner,
-        EdgeSlideAnchor::TopLeft {
-            pad_x: 12.0,
-            pad_y: 12.0,
-        },
+        EdgeSlideAnchor::TopCenter { pad_y: 12.0 },
         state.call_fs_banner_spring.value() * banner_fade,
     );
 
-    // Top-edge reveal chevron (`⌄`): drops down with bounce when cursor approaches top edge while banner is hidden
+    // Top-edge reveal chevron (`⌄`): drops down with bounce when cursor approaches top edge while banner is hidden.
+    // 100% opaque pre-composited fill & border for razor-sharp anti-aliased pill edges.
     let reveal_chevron_btn = button(
         container(Icon::ChevronDown.view(16.0, Color::WHITE))
-            .width(Length::Fixed(46.0))
+            .width(Length::Fixed(52.0))
             .height(Length::Fixed(28.0))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
@@ -796,29 +910,27 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
     .style(|_theme, status| {
         let hovered = matches!(status, iced::widget::button::Status::Hovered);
         let pressed = matches!(status, iced::widget::button::Status::Pressed);
+        let bg = if pressed {
+            Color::from_rgb(0.15, 0.17, 0.27)
+        } else if hovered {
+            Color::from_rgb(0.115, 0.135, 0.215)
+        } else {
+            Color::from_rgb(0.082, 0.088, 0.122)
+        };
+        let border_col = if hovered {
+            composite_over(bg, ACCENT_RESONANCE_CYAN, 0.72)
+        } else {
+            composite_over(bg, Color::WHITE, 0.18)
+        };
         iced::widget::button::Style {
-            background: Some(iced::Background::Color(if pressed {
-                Color::from_rgba(0.14, 0.17, 0.28, 0.96)
-            } else if hovered {
-                Color::from_rgba(0.11, 0.14, 0.23, 0.95)
-            } else {
-                Color::from_rgba(0.06, 0.07, 0.11, 0.90)
-            })),
+            background: Some(iced::Background::Color(bg)),
             text_color: Color::WHITE,
             border: iced::Border {
                 radius: 14.0.into(),
                 width: 1.0,
-                color: if hovered {
-                    Color::from_rgba(0.22, 0.78, 0.98, 0.72)
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
-                },
+                color: border_col,
             },
-            shadow: iced::Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.55),
-                offset: iced::Vector::new(0.0, 4.0),
-                blur_radius: 14.0,
-            },
+            shadow: iced::Shadow::default(),
         }
     })
     .on_press(EchoUiMessage::SetCallFullscreenBannerVisible(true));

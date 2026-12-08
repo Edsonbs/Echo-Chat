@@ -1,6 +1,7 @@
 //! Hardened HTTPS/HTTP REST client communicating with `echo-server` over pure-Rust `rustls`.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::multipart::{Form, Part};
@@ -12,6 +13,43 @@ use crate::protocol::{
     DeleteMessageResponse, MensajeDto, ParticipanteDto, UploadAttachmentResponse,
     UploadAvatarResponse, UsuarioDto, WorkspaceSnapshotDto,
 };
+
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> reqwest::Client {
+    SHARED_HTTP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .connect_timeout(Duration::from_secs(8))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+/// Pre-warms the shared `rustls` / Windows Root CA HTTP client pool on a background thread
+/// during early startup so `EchoApiClient::new` returns in `<1 µs`.
+pub fn prewarm_http_client() {
+    let _ = shared_http_client();
+}
+
+/// Pure string helper computing the WebSocket endpoint (`wss://.../ws` or `ws://.../ws`)
+/// without constructing an HTTP client or loading TLS root certificates.
+#[must_use]
+pub fn http_to_ws_url(base_url: &str) -> String {
+    let clean = normalize_server_url(base_url);
+    let ws_base = clean
+        .strip_prefix("https://")
+        .map(|rest| format!("wss://{rest}"))
+        .or_else(|| {
+            clean
+                .strip_prefix("http://")
+                .map(|rest| format!("ws://{rest}"))
+        })
+        .unwrap_or_else(|| format!("ws://{clean}"));
+    format!("{ws_base}/ws")
+}
 
 #[derive(Deserialize)]
 struct ServerErrorBody {
@@ -31,15 +69,10 @@ impl EchoApiClient {
     #[must_use]
     pub fn new(base_url: &str, token: Option<String>) -> Self {
         let clean_url = normalize_server_url(base_url);
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(8))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_url: clean_url,
             token,
-            http,
+            http: shared_http_client(),
         }
     }
 
@@ -58,17 +91,7 @@ impl EchoApiClient {
     /// Computes the WebSocket endpoint (`wss://.../ws` or `ws://.../ws`).
     #[must_use]
     pub fn ws_url(&self) -> String {
-        let ws_base = self
-            .base_url
-            .strip_prefix("https://")
-            .map(|rest| format!("wss://{rest}"))
-            .or_else(|| {
-                self.base_url
-                    .strip_prefix("http://")
-                    .map(|rest| format!("ws://{rest}"))
-            })
-            .unwrap_or_else(|| format!("ws://{}", self.base_url));
-        format!("{ws_base}/ws")
+        http_to_ws_url(&self.base_url)
     }
 
     fn auth_header(&self) -> Result<String, String> {

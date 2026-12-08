@@ -13,11 +13,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use echo_hwcodec::{
-    align_encode_dimensions, detect_gpu_hardware_info, drain_windows_ime_commits,
-    enable_windows_emoji_ime, enumerate_monitors, local_decoder_capability_mask,
-    negotiate_common_codec, pack_wire_video_frame, pack_wire_video_frame_ex,
-    parse_wire_video_frame, quality_vs_speed_for_fps, show_desktop_notification, sleep_precise,
-    supported_codec_options, update_windows_ime_caret_position, GpuHardwareInfo, GpuVendor,
+    align_encode_dimensions, detect_gpu_hardware_info, dismiss_incoming_call_notification,
+    drain_desktop_notification_actions, drain_windows_ime_commits, enable_windows_emoji_ime,
+    enumerate_monitors, local_decoder_capability_mask, negotiate_common_codec,
+    pack_wire_video_frame, pack_wire_video_frame_ex, parse_wire_video_frame,
+    quality_vs_speed_for_fps, show_desktop_notification, show_desktop_notification_rich,
+    show_incoming_call_notification, sleep_precise, supported_codec_options,
+    update_windows_ime_caret_position, DesktopNotificationAction, GpuHardwareInfo, GpuVendor,
     MonitorDisplayInfo, PreviewRequest, VideoCodecId, CODEC_CAP_AV1, CODEC_CAP_H264,
     CODEC_CAP_HEVC, MAX_STREAM_BITRATE_MBPS,
 };

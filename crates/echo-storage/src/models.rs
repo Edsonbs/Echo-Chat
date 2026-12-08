@@ -505,24 +505,17 @@ impl ConfiguracionDispositivoRecord {
             heights.push(720);
         }
 
-        let align = self.codec_alignment();
         let ratio = self.aspect_ratio();
         let mut presets: Vec<(u32, u32, String)> = Vec::new();
         for h in heights {
-            let (w, ah) = Self::align_resolution_with_aspect(
-                if h == native_h {
-                    native_w
-                } else {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    {
-                        ((f64::from(h) * ratio).round() as u32).min(native_w)
-                    }
-                },
-                h,
-                native_w,
-                native_h,
-                align,
-            );
+            let (w, ah) = if h == native_h {
+                // Exact native monitor resolution (NV12 even-aligned only if an odd value occurred).
+                ((native_w & !1).max(640), (native_h & !1).max(360))
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let raw_w = ((f64::from(h) * ratio).round() as u32).min(native_w);
+                Self::align_resolution_with_aspect(raw_w, h, native_w, native_h, 2)
+            };
             if presets.iter().any(|(pw, ph, _)| *pw == w && *ph == ah) {
                 continue;
             }
@@ -536,15 +529,12 @@ impl ConfiguracionDispositivoRecord {
         presets
     }
 
-    /// Returns the required hardware macroblock/superblock alignment for the currently selected codec:
-    /// `64` for AV1 (AMD VCN4 superblocks) and `16` for H.264 / H.265 (HEVC).
+    /// Returns the NV12 chroma-safe resolution alignment (`2` px) used for UI presets so standard
+    /// monitor resolutions (`3440×1440`, `2560×1440`, `1920×1080`) are preserved verbatim without
+    /// cropping into awkward non-standard dimensions.
     #[must_use]
-    pub fn codec_alignment(&self) -> u32 {
-        if self.codec_preferido.to_ascii_uppercase().contains("AV1") {
-            64
-        } else {
-            16
-        }
+    pub const fn codec_alignment(&self) -> u32 {
+        2
     }
 
     /// Rounds `(req_w, req_h)` to exact multiples of `align` (16 or 64) while preserving

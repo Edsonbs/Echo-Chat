@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use echo_net::protocol::{MensajeDto, ParticipanteDto, UsuarioDto, WorkspaceSnapshotDto};
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,14 @@ pub fn unfurl_cache_dir() -> PathBuf {
     dir
 }
 
+/// Returns the local custom sound files directory (`%LOCALAPPDATA%\EchoChat\sounds`).
+#[must_use]
+pub fn custom_sounds_dir() -> PathBuf {
+    let dir = app_data_dir().join("sounds");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 /// Per-remote-user call audio preferences persisted across calls and app restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PeerAudioPref {
@@ -121,6 +130,16 @@ pub struct AudioPrefs {
     /// Saved per-user call voice & screen-share audio settings (`user_id -> PeerAudioPref`).
     #[serde(default)]
     pub peer_prefs: HashMap<String, PeerAudioPref>,
+    /// When `true`, silences all application UI/call-event sounds (ringtone, notifications,
+    /// call join/leave, mute/deafen) without affecting live call voices.
+    #[serde(default)]
+    pub app_sounds_muted: bool,
+    /// Whether native Windows desktop notifications are enabled (`true` by default).
+    #[serde(default = "default_windows_notifications_enabled")]
+    pub windows_notifications_enabled: bool,
+    /// User-selected custom sound file paths keyed by `AppSoundKind::storage_key()`.
+    #[serde(default)]
+    pub custom_sound_paths: HashMap<String, String>,
 }
 
 const fn default_mic_volume_pct() -> f32 {
@@ -131,12 +150,19 @@ const fn default_noise_suppression_enabled() -> bool {
     true
 }
 
+const fn default_windows_notifications_enabled() -> bool {
+    true
+}
+
 impl Default for AudioPrefs {
     fn default() -> Self {
         Self {
             mic_volume_pct: default_mic_volume_pct(),
             noise_suppression_enabled: default_noise_suppression_enabled(),
             peer_prefs: HashMap::new(),
+            app_sounds_muted: false,
+            windows_notifications_enabled: default_windows_notifications_enabled(),
+            custom_sound_paths: HashMap::new(),
         }
     }
 }
@@ -259,6 +285,119 @@ pub fn save_workspace_cache_active_conv_async(
                 let _ = std::fs::write(workspace_cache_file_path(), json);
             }
         });
+}
+
+/// Cached hardware enumeration persisted on disk (`hardware_cache.json`) so subsequent app
+/// launches populate GPU, monitors, codecs, webcams, microphones, and outputs on Frame 0 in `<1 ms`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CachedHardwareProbe {
+    /// Detected GPU adapter name.
+    #[serde(default)]
+    pub gpu_adapter_name: Option<String>,
+    /// Supported hardware video encoder options (`AV1`, `H.265 (HEVC)`, `H.264`).
+    #[serde(default)]
+    pub available_codecs: Vec<String>,
+    /// Connected OS monitors `(index, name, width, height, refresh_rate_hz, is_primary)`.
+    #[serde(default)]
+    pub monitors: Vec<(usize, String, u32, u32, u32, bool)>,
+    /// Connected webcams `(index, name)`.
+    #[serde(default)]
+    pub webcams: Vec<(u32, String)>,
+    /// Available capture microphones `(name, is_default)`.
+    #[serde(default)]
+    pub microphones: Vec<(String, bool)>,
+    /// Available audio outputs `(name, is_default)`.
+    #[serde(default)]
+    pub audio_outputs: Vec<(String, bool)>,
+}
+
+/// Startup files pre-read in parallel while `wgpu` / `winit` initializes the GPU device and window.
+#[derive(Debug, Clone)]
+pub struct PrewarmedStartupData {
+    /// Loaded saved session (`session.json`), if present.
+    pub saved_session: Option<SavedSession>,
+    /// Loaded workspace snapshot cache (`workspace_cache.json`), if present.
+    pub workspace_cache: Option<WorkspaceCacheSnapshot>,
+    /// Loaded audio & notification preferences (`audio_prefs.json`).
+    pub audio_prefs: AudioPrefs,
+    /// Loaded hardware probe cache (`hardware_cache.json`), if present.
+    pub hardware_cache: Option<CachedHardwareProbe>,
+}
+
+static PREWARM_HANDLE: OnceLock<Mutex<Option<JoinHandle<PrewarmedStartupData>>>> = OnceLock::new();
+
+fn hardware_cache_file_path() -> PathBuf {
+    app_data_dir().join("hardware_cache.json")
+}
+
+/// Loads the persisted hardware probe cache from disk, if present.
+#[must_use]
+pub fn load_hardware_cache() -> Option<CachedHardwareProbe> {
+    let raw = std::fs::read_to_string(hardware_cache_file_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Persists the hardware probe cache atomically on a background thread (zero UI stall).
+pub fn save_hardware_cache_async(cache: CachedHardwareProbe) {
+    let _ = std::thread::Builder::new()
+        .name("echo-hw-cache".to_owned())
+        .spawn(move || {
+            if let Ok(json) = serde_json::to_string(&cache) {
+                let target = hardware_cache_file_path();
+                let tmp = target.with_extension("json.tmp");
+                if std::fs::write(&tmp, &json).is_ok() {
+                    if std::fs::rename(&tmp, &target).is_err() {
+                        let _ = std::fs::write(&target, json);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
+        });
+}
+
+/// Kicks off parallel background pre-warming of the TLS/HTTP client pool and all local startup
+/// JSON caches at the very beginning of `main()`, overlapping completely with GPU/window init.
+pub fn prewarm_startup_caches() {
+    let _ = std::thread::Builder::new()
+        .name("echo-tls-prewarm".to_owned())
+        .spawn(echo_net::client::prewarm_http_client);
+
+    let cell = PREWARM_HANDLE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        if guard.is_none() {
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("echo-boot-prewarm".to_owned())
+                .spawn(|| PrewarmedStartupData {
+                    saved_session: load_saved_session(),
+                    workspace_cache: load_workspace_cache(),
+                    audio_prefs: load_audio_prefs(),
+                    hardware_cache: load_hardware_cache(),
+                })
+            {
+                *guard = Some(handle);
+            }
+        }
+    }
+}
+
+/// Consumes the pre-warmed startup cache bundle (or loads synchronously if not pre-warmed, e.g. in tests).
+#[must_use]
+pub fn take_prewarmed_startup_data() -> PrewarmedStartupData {
+    if let Some(cell) = PREWARM_HANDLE.get() {
+        if let Ok(mut guard) = cell.lock() {
+            if let Some(handle) = guard.take() {
+                if let Ok(data) = handle.join() {
+                    return data;
+                }
+            }
+        }
+    }
+    PrewarmedStartupData {
+        saved_session: load_saved_session(),
+        workspace_cache: load_workspace_cache(),
+        audio_prefs: load_audio_prefs(),
+        hardware_cache: load_hardware_cache(),
+    }
 }
 
 /// Deletes the local workspace snapshot cache on disk (called on Logout or revoked session).

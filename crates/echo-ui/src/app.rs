@@ -11,14 +11,15 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Local, NaiveDate, Utc};
 use echo_domain::spatial::Position3D;
 use echo_media::audio::{
-    list_available_microphones, list_available_output_devices, CallAudioTxSink, PeerMixParams,
-    ScreenAudioTxSink, RINGTONE_INCOMING, RINGTONE_OUTGOING, RINGTONE_SILENT,
+    list_available_microphones, list_available_output_devices, AppSoundKind, CallAudioTxSink,
+    PeerMixParams, ScreenAudioTxSink, RINGTONE_INCOMING, RINGTONE_OUTGOING, RINGTONE_SILENT,
 };
 use echo_media::capture::{
-    decode_jpeg_to_rgba, drain_windows_ime_commits, enable_windows_emoji_ime,
-    list_available_monitors, list_available_webcams, local_decoder_capability_mask,
-    show_desktop_notification, update_windows_ime_caret_position, EncodedPacketSink,
-    ScreenCaptureHandle, WatcherCapsFn, WatchersCheckFn, WebcamCaptureHandle,
+    decode_jpeg_to_rgba, dismiss_incoming_call_notification, drain_desktop_notification_actions,
+    drain_windows_ime_commits, enable_windows_emoji_ime, list_available_monitors,
+    list_available_webcams, local_decoder_capability_mask, show_desktop_notification_rich,
+    show_incoming_call_notification, update_windows_ime_caret_position, DesktopNotificationAction,
+    EncodedPacketSink, ScreenCaptureHandle, WatcherCapsFn, WatchersCheckFn, WebcamCaptureHandle,
 };
 use echo_net::client::EchoApiClient;
 use echo_net::p2p::{P2pIncomingMedia, P2pMediaSession};
@@ -46,8 +47,8 @@ use crate::message::{
 };
 use crate::session::{
     attachment_cache_dir, avatar_cache_dir, clear_saved_session, clear_workspace_cache,
-    save_session, save_workspace_cache_active_conv_async, save_workspace_cache_snapshot_async,
-    unfurl_cache_dir, SavedSession, DEFAULT_SERVER_URL,
+    custom_sounds_dir, save_session, save_workspace_cache_active_conv_async,
+    save_workspace_cache_snapshot_async, unfurl_cache_dir, SavedSession, DEFAULT_SERVER_URL,
 };
 use crate::slide_transition::{slide_transition, SlideAxis};
 use crate::spring::{DampedSpring, SpringConfig};
@@ -131,10 +132,15 @@ impl EchoApp {
         let mut state = EchoUiState::new_boot();
         let mut tasks = Vec::new();
 
-        // Probe GPU codecs, monitors, webcams, microphones, and outputs asynchronously
-        // so cold window launch is instant instead of blocking on OS device enumeration.
+        // Probe GPU codecs, monitors, webcams, microphones, and outputs asynchronously.
+        // If `hardware_cache.json` already hydrated Frame 0, defer the live OS probe by 800 ms
+        // so launch rendering & network sync get 100% of CPU/GPU bandwidth with zero hitching!
+        let hw_already_cached = !state.available_monitors.is_empty();
         tasks.push(Task::perform(
             async move {
+                if hw_already_cached {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
                 tokio::task::spawn_blocking(probe_hardware_devices)
                     .await
                     .ok()
@@ -177,7 +183,13 @@ impl EchoApp {
             }
         }
 
-        tasks.push(Task::done(EchoUiMessage::CheckForUpdates { manual: false }));
+        // Defer automatic GitHub update check by 3 s so launch TLS/HTTP stays 100% dedicated to Echo sync.
+        tasks.push(Task::perform(
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            },
+            |()| EchoUiMessage::CheckForUpdates { manual: false },
+        ));
         (Self { state }, Task::batch(tasks))
     }
 
@@ -589,6 +601,22 @@ impl EchoApp {
                         .insert(path_key, Some(handle));
                 }
             }
+            EchoUiMessage::ModalOriginBoundsRefreshed(rect_opt) => {
+                if let Some(r) = rect_opt {
+                    self.state.modal_origin.x = r.x;
+                    self.state.modal_origin.y = r.y;
+                    self.state.modal_origin.width = r.width.max(32.0);
+                    self.state.modal_origin.height = r.height.max(28.0);
+                }
+            }
+            EchoUiMessage::NestedModalOriginBoundsRefreshed(rect_opt) => {
+                if let Some(r) = rect_opt {
+                    self.state.nested_modal_origin.x = r.x;
+                    self.state.nested_modal_origin.y = r.y;
+                    self.state.nested_modal_origin.width = r.width.max(32.0);
+                    self.state.nested_modal_origin.height = r.height.max(28.0);
+                }
+            }
             EchoUiMessage::ModalOriginBoundsReady(rect_opt) => {
                 if let Some((_, ref mut origin)) = self.state.pending_modal_open {
                     if let Some(r) = rect_opt {
@@ -910,9 +938,11 @@ impl EchoApp {
                 return self.handle_join_existing_call(conversacion_id, false);
             }
             EchoUiMessage::AcceptIncomingCall => {
+                dismiss_incoming_call_notification();
                 return self.handle_accept_incoming_call();
             }
             EchoUiMessage::RejectIncomingCall => {
+                dismiss_incoming_call_notification();
                 self.handle_reject_incoming_call();
             }
             EchoUiMessage::HangupActiveCall => {
@@ -1131,30 +1161,45 @@ impl EchoApp {
                 if let Some(r) = rect_opt {
                     self.state.last_mosaic_stage_rect = Some(r);
                 }
-                if seq == self.state.call_fs_open_seq && !self.state.call_fs_closing {
+                if seq == self.state.call_fs_open_seq {
                     if let (Some(stage), Some(ref target)) =
                         (rect_opt, &self.state.call_fullscreen_video)
                     {
                         self.state.call_fs_origin_rect =
                             self.call_fullscreen_tile_rect(target, stage);
                     }
-                    self.state.call_fs_zoom_spring.set_target(1.0);
-                    self.state.last_animation_instant = None;
+                    if !self.state.call_fs_closing {
+                        self.state.call_fs_zoom_spring.set_target(1.0);
+                    }
                 }
             }
             EchoUiMessage::CloseCallVideoFullscreen => {
-                if self.state.call_fullscreen_video.is_some() && !self.state.call_fs_closing {
-                    self.state.call_fs_closing = true;
-                    self.state.call_fs_zoom_spring.set_target(0.0);
-                    self.state
-                        .call_fs_banner_spring
-                        .set_config(SpringConfig::SIDEBAR_GLIDE);
-                    self.state.call_fs_banner_spring.set_target(0.0);
-                    self.state.call_fs_top_hover = false;
-                    self.state.call_fs_top_chevron_spring.set_target(0.0);
-                    self.state.last_animation_instant = None;
+                let mut tasks = Vec::new();
+                if let Some(ref target) = self.state.call_fullscreen_video {
+                    if !self.state.call_fs_closing {
+                        if let Some(stage) = self.state.last_mosaic_stage_rect {
+                            self.state.call_fs_origin_rect =
+                                self.call_fullscreen_tile_rect(target, stage);
+                        }
+                        self.state.call_fs_closing = true;
+                        self.state.call_fs_zoom_spring.set_target(0.0);
+                        self.state
+                            .call_fs_banner_spring
+                            .set_config(SpringConfig::SIDEBAR_GLIDE);
+                        self.state.call_fs_banner_spring.set_target(0.0);
+                        self.state.call_fs_top_hover = false;
+                        self.state.call_fs_top_chevron_spring.set_target(0.0);
+                        let fs_seq = self.state.call_fs_open_seq;
+                        tasks.push(
+                            container::visible_bounds(self.state.call_mosaic_stage_id.clone())
+                                .map(move |r| {
+                                    EchoUiMessage::CallFullscreenStageBoundsReady(fs_seq, r)
+                                }),
+                        );
+                    }
                 }
-                return self.exit_call_os_fullscreen_task();
+                tasks.push(self.exit_call_os_fullscreen_task());
+                return Task::batch(tasks);
             }
             EchoUiMessage::ZoomCallFullscreen(delta) => {
                 self.state.call_fullscreen_zoom =
@@ -1535,23 +1580,84 @@ impl EchoApp {
                 let was_overlay = self.state.responsive().overlay_sidebar;
                 self.state.window_width = width;
                 self.state.window_height = height;
-                self.state.smooth_window_w.set_target(width);
-                self.state.smooth_window_h.set_target(height);
-                self.state.last_animation_instant = None;
+                // Snap responsive dimensions immediately during live drag-resize so layout & mosaic
+                // slots stay locked to the actual window frame without trailing lag.
+                self.state.smooth_window_w.set_immediate(width);
+                self.state.smooth_window_h.set_immediate(height);
+                // Do NOT reset `last_animation_instant` while springs are actively stepping;
+                // resetting it on every resize event collapses `dt` to 2.7 ms and stalls animations!
+                if self.state.last_animation_instant.is_none() {
+                    self.state.last_animation_instant = Some(Instant::now());
+                }
                 self.state.viewport.viewport_height_px = (height - 220.0).max(240.0);
                 self.state.last_composer_rect = None;
                 self.state.last_mosaic_stage_rect = None;
                 self.state.sending_flight = None;
                 self.sync_windows_ime_caret();
-                let is_now_overlay =
-                    crate::responsive::ResponsiveMetrics::compute(width, height, self.state.sidebar_spring.value())
-                        .overlay_sidebar;
+                let is_now_overlay = crate::responsive::ResponsiveMetrics::compute(
+                    width,
+                    height,
+                    self.state.sidebar_spring.value(),
+                )
+                .overlay_sidebar;
                 if !was_overlay && is_now_overlay && self.state.left_sidebar_open {
                     self.state.left_sidebar_open = false;
                     self.state.sidebar_spring.set_target(0.0);
-                    self.state.last_animation_instant = None;
                 }
                 self.state.sync_mosaic_tile_targets();
+
+                let mut tasks = Vec::new();
+                // Keep fullscreen stream zoom-out target & PiP corner synced to the NEW window size!
+                if self.state.call_fullscreen_video.is_some() {
+                    if !self.state.call_pip.dragging {
+                        self.state.call_pip.initialized = false;
+                    }
+                    let fs_seq = self.state.call_fs_open_seq;
+                    tasks.push(
+                        container::visible_bounds(self.state.call_mosaic_stage_id.clone())
+                            .map(move |r| EchoUiMessage::CallFullscreenStageBoundsReady(fs_seq, r)),
+                    );
+                }
+                // Keep any open hero-morph modal's return destination synced to the NEW window size!
+                if !matches!(self.state.active_modal, ActiveModal::None) {
+                    let source_id_opt = match self.state.modal_origin.source {
+                        ModalSourceKind::MyProfileAvatar => {
+                            Some(self.state.my_profile_btn_id.clone())
+                        }
+                        ModalSourceKind::NewChatButton => Some(self.state.new_chat_btn_id.clone()),
+                        ModalSourceKind::ChatHeaderTitle => {
+                            Some(self.state.chat_header_title_id.clone())
+                        }
+                        ModalSourceKind::CallHeaderTitle => {
+                            Some(self.state.call_header_title_id.clone())
+                        }
+                        ModalSourceKind::FriendListUser => self
+                            .state
+                            .active_friend_morph
+                            .as_ref()
+                            .map(FriendMorphSource::container_id),
+                        ModalSourceKind::GroupMemberRow
+                        | ModalSourceKind::ExternalContact
+                        | ModalSourceKind::None => None,
+                    };
+                    if let Some(cid) = source_id_opt {
+                        tasks.push(
+                            container::visible_bounds(cid)
+                                .map(EchoUiMessage::ModalOriginBoundsRefreshed),
+                        );
+                    }
+                }
+                if self.state.nested_user_modal.is_some() {
+                    if let Some(ref m) = self.state.nested_member_morph {
+                        tasks.push(
+                            container::visible_bounds(m.container_id())
+                                .map(EchoUiMessage::NestedModalOriginBoundsRefreshed),
+                        );
+                    }
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
+                }
             }
             EchoUiMessage::AnimationFrame(now_inst) => {
                 let dt = self
@@ -3328,7 +3434,44 @@ impl EchoApp {
         let mut need_scroll = false;
         let mut download_tasks = Vec::new();
 
-        // 0. Drain any emojis / Unicode text committed from the native Windows `Win + .` panel!
+        // 0. Drain any interactive Windows toast notification actions (Accept / Reject call, open chat)
+        for act in drain_desktop_notification_actions() {
+            match act {
+                DesktopNotificationAction::AcceptCall { call_id, .. } => {
+                    if matches!(
+                        &self.state.call_phase,
+                        CallSessionPhase::IncomingRinging { call_id: cur, .. } if cur == &call_id
+                    ) {
+                        dismiss_incoming_call_notification();
+                        download_tasks.push(Task::done(EchoUiMessage::AcceptIncomingCall));
+                        download_tasks.push(self.bring_main_window_to_front_task());
+                    }
+                }
+                DesktopNotificationAction::RejectCall { call_id, .. } => {
+                    if matches!(
+                        &self.state.call_phase,
+                        CallSessionPhase::IncomingRinging { call_id: cur, .. } if cur == &call_id
+                    ) {
+                        dismiss_incoming_call_notification();
+                        download_tasks.push(Task::done(EchoUiMessage::RejectIncomingCall));
+                    }
+                }
+                DesktopNotificationAction::OpenConversation { conv_id } => {
+                    if !conv_id.is_empty()
+                        && self
+                            .state
+                            .conversaciones
+                            .iter()
+                            .any(|c| c.id == conv_id)
+                    {
+                        download_tasks.push(Task::done(EchoUiMessage::SelectConversacion(conv_id)));
+                    }
+                    download_tasks.push(self.bring_main_window_to_front_task());
+                }
+            }
+        }
+
+        // 0b. Drain any emojis / Unicode text committed from the native Windows `Win + .` panel!
         let ime_commits = drain_windows_ime_commits();
         if !ime_commits.is_empty() && self.can_accept_composer_text() {
             for committed in ime_commits {
@@ -3804,17 +3947,44 @@ impl EchoApp {
                     if !is_dnd && !self.state.is_deafened {
                         self.state.audio_engine.play_notification_sound();
                     }
-                    let conv_opt = self
-                        .state
-                        .conversaciones
-                        .iter()
-                        .find(|c| c.id == detail.id_conversacion);
-                    let notif_title = match conv_opt {
-                        Some(c) if c.es_grupo() => format!("{} · {}", detail.autor_nombre, c.titulo),
-                        _ => detail.autor_nombre.clone(),
-                    };
-                    let notif_body = detail.plain_text_display();
-                    show_desktop_notification(&notif_title, &notif_body);
+                    if self.state.windows_notifications_enabled {
+                        let conv_opt = self
+                            .state
+                            .conversaciones
+                            .iter()
+                            .find(|c| c.id == detail.id_conversacion);
+                        let notif_title = match conv_opt {
+                            Some(c) if c.es_grupo() => {
+                                format!("{} · {}", detail.autor_nombre, c.titulo)
+                            }
+                            _ => detail.autor_nombre.clone(),
+                        };
+                        let notif_body = detail.plain_text_display();
+                        let avatar_ref = match conv_opt {
+                            Some(c)
+                                if c.es_grupo()
+                                    && c.url_foto
+                                        .as_deref()
+                                        .is_some_and(|u| u.starts_with("/api/v1/avatars/")) =>
+                            {
+                                c.url_foto.as_deref()
+                            }
+                            _ => self
+                                .state
+                                .todos_usuarios
+                                .iter()
+                                .find(|u| u.id == detail.id_autor)
+                                .and_then(|u| u.url_foto_perfil.as_deref())
+                                .or_else(|| conv_opt.and_then(|c| c.url_foto.as_deref())),
+                        };
+                        let avatar_path = self.resolve_notification_avatar_png(avatar_ref);
+                        show_desktop_notification_rich(
+                            &notif_title,
+                            &notif_body,
+                            avatar_path.as_deref(),
+                            Some(&detail.id_conversacion),
+                        );
+                    }
                 }
 
                 if let Some(cached) = self
@@ -3922,12 +4092,38 @@ impl EchoApp {
                 }
                 match self.state.call_phase.clone() {
                     CallSessionPhase::Idle => {
-                        if !self.state.window_is_focused
+                        if self.state.windows_notifications_enabled
+                            && !self.state.window_is_focused
                             && !self.state.is_conversation_muted_now(&conversacion_id)
                         {
-                            show_desktop_notification(
-                                &format!("Llamada entrante · {caller_name}"),
-                                "Abre Echo para contestar la llamada.",
+                            let conv_opt = self
+                                .state
+                                .conversaciones
+                                .iter()
+                                .find(|c| c.id == conversacion_id);
+                            let (toast_title, toast_body, avatar_ref) = match conv_opt {
+                                Some(c) if c.es_grupo() => (
+                                    format!("Llamada en {}", c.titulo),
+                                    format!("{caller_name} inició una llamada"),
+                                    c.url_foto
+                                        .as_deref()
+                                        .filter(|u| u.starts_with("/api/v1/avatars/"))
+                                        .or(caller_avatar.as_deref())
+                                        .or(c.url_foto.as_deref()),
+                                ),
+                                _ => (
+                                    format!("Llamada entrante · {caller_name}"),
+                                    "Pulsa Aceptar o Rechazar para responder.".to_owned(),
+                                    caller_avatar.as_deref(),
+                                ),
+                            };
+                            let avatar_path = self.resolve_notification_avatar_png(avatar_ref);
+                            show_incoming_call_notification(
+                                &toast_title,
+                                &toast_body,
+                                avatar_path.as_deref(),
+                                &call_id,
+                                &conversacion_id,
                             );
                         }
                         self.state.incoming_ring_last_seen_at = Some(Instant::now());
@@ -4143,12 +4339,22 @@ impl EchoApp {
                     }
                     self.state.solo_active_since = None;
                     self.state.ensure_local_call_participant();
+                    let was_present = self
+                        .state
+                        .spatial_avatars
+                        .iter()
+                        .any(|p| p.user_id == user_id);
                     self.state.upsert_remote_call_participant(
                         &user_id,
                         &user_name,
                         &user_handle,
                         user_avatar.as_deref(),
                     );
+                    if !was_present {
+                        self.state
+                            .audio_engine
+                            .play_app_sound(AppSoundKind::CallJoin);
+                    }
                     // Send our direct P2P STUN/LAN + X25519 offer to the accepting peer
                     self.state
                         .p2p_offer_retries
@@ -4213,6 +4419,7 @@ impl EchoApp {
                     } if cid == &call_id
                         || (cur_conv == &conversacion_id && caller_id == &user_id) =>
                     {
+                        dismiss_incoming_call_notification();
                         self.state.teardown_call_media();
                     }
                     CallSessionPhase::Active {
@@ -4302,6 +4509,9 @@ impl EchoApp {
                             &handle,
                             av.as_deref(),
                         );
+                        self.state
+                            .audio_engine
+                            .play_app_sound(AppSoundKind::CallJoin);
                         self.state.solo_active_since = None;
                     }
 
@@ -4420,6 +4630,9 @@ impl EchoApp {
                             if self.state.call_context_conv_id() == conversacion_id
                                 && !matches!(self.state.call_phase, CallSessionPhase::Idle)
                             {
+                                self.state
+                                    .audio_engine
+                                    .play_app_sound(AppSoundKind::CallLeave);
                                 self.handle_hangup_active_call();
                                 self.state.status_banner = Some(
                                     "Te han echado de la llamada. Puedes volver a unirte cuando quieras."
@@ -4431,6 +4644,9 @@ impl EchoApp {
                             if self.state.call_context_conv_id() == conversacion_id
                                 && !matches!(self.state.call_phase, CallSessionPhase::Idle)
                             {
+                                self.state
+                                    .audio_engine
+                                    .play_app_sound(AppSoundKind::CallLeave);
                                 self.handle_hangup_active_call();
                             }
                             let secs = duration_secs.unwrap_or(30);
@@ -4469,6 +4685,9 @@ impl EchoApp {
                                 local.is_muted = true;
                             }
                             self.state.audio_engine.set_mic_muted(true);
+                            self.state
+                                .audio_engine
+                                .play_app_sound(AppSoundKind::MuteToggle);
                             self.broadcast_local_call_state();
                             self.state.status_banner = Some(
                                 "Un administrador silenció tu micrófono. Puedes desilenciarte desde Controles."
@@ -4486,6 +4705,9 @@ impl EchoApp {
                                     local.is_muted = false;
                                 }
                                 self.state.audio_engine.set_mic_muted(false);
+                                self.state
+                                    .audio_engine
+                                    .play_app_sound(AppSoundKind::MuteToggle);
                                 self.broadcast_local_call_state();
                             }
                         }
@@ -4503,6 +4725,9 @@ impl EchoApp {
                             }
                             self.state.audio_engine.set_deafened(true);
                             self.state.audio_engine.set_mic_muted(true);
+                            self.state
+                                .audio_engine
+                                .play_app_sound(AppSoundKind::DeafenToggle);
                             self.broadcast_local_call_state();
                             self.state.status_banner = Some(
                                 "Un administrador te ha ensordecido. Puedes desensordecerte desde Controles."
@@ -4523,6 +4748,9 @@ impl EchoApp {
                             }
                             self.state.audio_engine.set_deafened(false);
                             self.state.audio_engine.set_mic_muted(restored_muted);
+                            self.state
+                                .audio_engine
+                                .play_app_sound(AppSoundKind::DeafenToggle);
                             self.broadcast_local_call_state();
                         }
                         _ => {}
@@ -4683,7 +4911,17 @@ impl EchoApp {
 
     /// Removes a remote peer from the active call stage, P2P mesh, and screen/webcam state.
     fn remove_remote_call_peer(&mut self, user_id: &str) {
+        let was_present = self
+            .state
+            .spatial_avatars
+            .iter()
+            .any(|p| p.user_id == user_id);
         self.state.spatial_avatars.retain(|p| p.user_id != user_id);
+        if was_present && matches!(self.state.call_phase, CallSessionPhase::Active { .. }) {
+            self.state
+                .audio_engine
+                .play_app_sound(AppSoundKind::CallLeave);
+        }
         self.state.p2p_offer_retries.remove(user_id);
         self.state.p2p_offer_last_replied_at.remove(user_id);
         self.state.remote_webcam_frames.remove(user_id);
@@ -4727,6 +4965,7 @@ impl EchoApp {
 
         // 2. Upsert every remote participant and send P2pOffer to anyone not yet connected in P2P
         let mut peers_needing_offer = Vec::new();
+        let mut any_new_peer = false;
         for p in &room.participants {
             if p.user_id == local_uid {
                 continue;
@@ -4736,6 +4975,9 @@ impl EchoApp {
                 .spatial_avatars
                 .iter()
                 .any(|av| av.user_id == p.user_id);
+            if !was_present {
+                any_new_peer = true;
+            }
             self.state.upsert_remote_call_participant(
                 &p.user_id,
                 &p.nombre,
@@ -4750,6 +4992,11 @@ impl EchoApp {
             if !was_present || !is_connected {
                 peers_needing_offer.push(p.user_id.clone());
             }
+        }
+        if any_new_peer {
+            self.state
+                .audio_engine
+                .play_app_sound(AppSoundKind::CallJoin);
         }
 
         if self.state.spatial_avatars.len() >= 2 {
@@ -6168,6 +6415,104 @@ impl EchoApp {
                 let _ = self.state.db.clear_conversation_mute(&conv_id);
                 self.state.status_banner = Some("Notificaciones reactivadas para este chat.".to_owned());
             }
+            EchoUiMessage::ToggleAppSoundsMuted => {
+                self.state.app_sounds_muted = !self.state.app_sounds_muted;
+                self.state
+                    .audio_engine
+                    .set_app_sounds_muted(self.state.app_sounds_muted);
+                self.state.persist_audio_prefs();
+            }
+            EchoUiMessage::ToggleWindowsNotificationsEnabled => {
+                self.state.windows_notifications_enabled =
+                    !self.state.windows_notifications_enabled;
+                self.state.persist_audio_prefs();
+            }
+            EchoUiMessage::PickCustomSoundFile(kind) => {
+                self.state.sound_feedback = None;
+                return Task::perform(pick_audio_file_with_rfd(kind.display_label()), move |p| {
+                    EchoUiMessage::CustomSoundFilePicked(kind, p)
+                });
+            }
+            EchoUiMessage::CustomSoundFilePicked(kind, Some(src_path)) => {
+                let engine = self.state.audio_engine.clone();
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let ext = src_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_lowercase)
+                                .filter(|e| {
+                                    matches!(
+                                        e.as_str(),
+                                        "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" | "wma"
+                                    )
+                                })
+                                .unwrap_or_else(|| "wav".to_owned());
+                            let orig_stem = src_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("custom")
+                                .chars()
+                                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                                .take(32)
+                                .collect::<String>();
+                            let clean_stem = if orig_stem.is_empty() {
+                                "custom".to_owned()
+                            } else {
+                                orig_stem
+                            };
+                            let dst = custom_sounds_dir()
+                                .join(format!("{}_{}.{}", kind.storage_key(), clean_stem, ext));
+                            engine.set_custom_sound_file(kind, Some(&src_path))?;
+                            std::fs::copy(&src_path, &dst).map_err(|e| {
+                                format!("No se pudo copiar el sonido a Echo: {e}")
+                            })?;
+                            Ok(dst.to_string_lossy().into_owned())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Error interno decodificando audio: {e}")))
+                    },
+                    move |res| EchoUiMessage::CustomSoundLoaded(kind, res),
+                );
+            }
+            EchoUiMessage::CustomSoundFilePicked(_, None) => {}
+            EchoUiMessage::CustomSoundLoaded(kind, res) => match res {
+                Ok(saved_path) => {
+                    self.state
+                        .custom_sound_paths
+                        .insert(kind.storage_key().to_owned(), saved_path);
+                    self.state.persist_audio_prefs();
+                    self.state.sound_feedback = Some((
+                        false,
+                        format!(
+                            "Sonido personalizado guardado para '{}'.",
+                            kind.display_label()
+                        ),
+                    ));
+                    self.state.audio_engine.preview_app_sound(kind);
+                }
+                Err(err) => {
+                    self.state.sound_feedback = Some((true, err));
+                }
+            },
+            EchoUiMessage::ResetCustomSound(kind) => {
+                if let Some(old_path) = self.state.custom_sound_paths.remove(kind.storage_key()) {
+                    let _ = std::fs::remove_file(old_path);
+                }
+                let _ = self.state.audio_engine.set_custom_sound_file(kind, None);
+                self.state.persist_audio_prefs();
+                self.state.sound_feedback = Some((
+                    false,
+                    format!(
+                        "Sonido restaurado por defecto para '{}'.",
+                        kind.display_label()
+                    ),
+                ));
+            }
+            EchoUiMessage::PreviewAppSound(kind) => {
+                self.state.audio_engine.preview_app_sound(kind);
+            }
             EchoUiMessage::SetReplyTarget(target) => {
                 self.close_context_menu_animated();
                 if let Some(ref rid) = target {
@@ -6384,6 +6729,9 @@ impl EchoApp {
                     new_muted = p.is_muted;
                 }
                 self.state.audio_engine.set_mic_muted(new_muted);
+                self.state
+                    .audio_engine
+                    .play_app_sound(AppSoundKind::MuteToggle);
                 self.broadcast_local_call_state();
             }
             EchoUiMessage::ToggleLocalDeafen => {
@@ -6408,6 +6756,9 @@ impl EchoApp {
                 }
                 self.state.audio_engine.set_deafened(new_deafened);
                 self.state.audio_engine.set_mic_muted(new_muted);
+                self.state
+                    .audio_engine
+                    .play_app_sound(AppSoundKind::DeafenToggle);
                 self.broadcast_local_call_state();
             }
             EchoUiMessage::ToggleLocalMutePeer(uid) => {
@@ -8044,7 +8395,13 @@ impl EchoApp {
             }
             crate::state::CallFullscreenTarget::RemoteWebcam(uid) => Cow::Borrowed(uid.as_str()),
         };
-        let norm = self.state.call_tile_anims.get(key.as_ref())?.current_rect();
+        let anim = self.state.call_tile_anims.get(key.as_ref())?;
+        let norm = iced::Rectangle {
+            x: anim.x.target(),
+            y: anim.y.target(),
+            width: anim.w.target(),
+            height: anim.h.target(),
+        };
         let gap = 10.0_f32;
         Some(iced::Rectangle {
             x: stage.x + norm.x * stage.width + gap * 0.5,
@@ -8052,6 +8409,67 @@ impl EchoApp {
             width: (norm.width * stage.width - gap).max(48.0),
             height: (norm.height * stage.height - gap).max(48.0),
         })
+    }
+
+    fn bring_main_window_to_front_task(&self) -> Task<EchoUiMessage> {
+        if let Some(wid) = self.state.main_window_id {
+            Task::batch([window::minimize(wid, false), window::gain_focus(wid)])
+        } else {
+            window::get_latest().then(|id_opt| match id_opt {
+                Some(id) => Task::batch([window::minimize(id, false), window::gain_focus(id)]),
+                None => Task::none(),
+            })
+        }
+    }
+
+    /// Resolves a local filesystem image path for a Windows toast `appLogoOverride` avatar.
+    /// Returns the downloaded profile/group photo when cached, or generates a crisp cached 128×128
+    /// solid-color PNG matching the user/group's signature accent color so Windows toasts ALWAYS
+    /// display a clean identity badge instead of a generic system icon.
+    fn resolve_notification_avatar_png(&self, avatar_ref: Option<&str>) -> Option<PathBuf> {
+        if let Some(raw) = avatar_ref {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("/api/v1/avatars/") {
+                let fname = trimmed.rsplit('/').next().unwrap_or("");
+                if !fname.is_empty() {
+                    let candidate = avatar_cache_dir().join(fname);
+                    if candidate.exists() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            if trimmed.starts_with('#') && trimmed.len() == 7 {
+                let hex_key = &trimmed[1..];
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    u8::from_str_radix(&hex_key[0..2], 16),
+                    u8::from_str_radix(&hex_key[2..4], 16),
+                    u8::from_str_radix(&hex_key[4..6], 16),
+                ) {
+                    let dir = crate::session::app_data_dir()
+                        .join("cache")
+                        .join("notif_avatars");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join(format!("color_{}.png", hex_key.to_ascii_lowercase()));
+                    if !path.exists() {
+                        let img = image::RgbaImage::from_pixel(128, 128, image::Rgba([r, g, b, 255]));
+                        let _ = img.save(&path);
+                    }
+                    if path.exists() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        // Fallback: save Echo's embedded brand PNG once so notifications never show a blank icon
+        let dir = crate::session::app_data_dir()
+            .join("cache")
+            .join("notif_avatars");
+        let _ = std::fs::create_dir_all(&dir);
+        let fallback = dir.join("echo_default.png");
+        if !fallback.exists() {
+            let _ = std::fs::write(&fallback, crate::APP_ICON_PNG);
+        }
+        fallback.exists().then_some(fallback)
     }
 
     fn exit_call_os_fullscreen_task(&mut self) -> Task<EchoUiMessage> {
@@ -8716,6 +9134,18 @@ async fn pick_image_with_rfd() -> Option<PathBuf> {
     let file = rfd::AsyncFileDialog::new()
         .set_title("Seleccionar foto de perfil (PNG, JPG, WEBP, GIF)")
         .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp", "gif"])
+        .pick_file()
+        .await?;
+    Some(file.path().to_path_buf())
+}
+
+async fn pick_audio_file_with_rfd(slot_label: &'static str) -> Option<PathBuf> {
+    let file = rfd::AsyncFileDialog::new()
+        .set_title(format!("Elegir sonido para: {slot_label}"))
+        .add_filter(
+            "Audio (WAV, MP3, OGG, FLAC, M4A)",
+            &["wav", "mp3", "ogg", "flac", "m4a", "aac", "wma"],
+        )
         .pick_file()
         .await?;
     Some(file.path().to_path_buf())

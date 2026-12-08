@@ -235,6 +235,41 @@ impl Icon {
             .width(Length::Fixed(size_px))
             .height(Length::Fixed(size_px))
             .into(),
+            Self::ChevronUp => Canvas::new(VectorIconCanvas {
+                kind: VectorIconKind::ChevronUp,
+                color,
+            })
+            .width(Length::Fixed(size_px))
+            .height(Length::Fixed(size_px))
+            .into(),
+            Self::ChevronDown => Canvas::new(VectorIconCanvas {
+                kind: VectorIconKind::ChevronDown,
+                color,
+            })
+            .width(Length::Fixed(size_px))
+            .height(Length::Fixed(size_px))
+            .into(),
+            Self::Close => Canvas::new(VectorIconCanvas {
+                kind: VectorIconKind::Close,
+                color,
+            })
+            .width(Length::Fixed(size_px))
+            .height(Length::Fixed(size_px))
+            .into(),
+            Self::Maximize => Canvas::new(VectorIconCanvas {
+                kind: VectorIconKind::Maximize,
+                color,
+            })
+            .width(Length::Fixed(size_px))
+            .height(Length::Fixed(size_px))
+            .into(),
+            Self::Minimize => Canvas::new(VectorIconCanvas {
+                kind: VectorIconKind::Minimize,
+                color,
+            })
+            .width(Length::Fixed(size_px))
+            .height(Length::Fixed(size_px))
+            .into(),
             _ => {
                 let handle = svg::Handle::from_memory(self.svg_bytes());
                 svg(handle)
@@ -252,6 +287,11 @@ enum VectorIconKind {
     Smile,
     Video,
     Paperclip,
+    ChevronUp,
+    ChevronDown,
+    Close,
+    Maximize,
+    Minimize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -380,6 +420,107 @@ impl<Message> canvas::Program<Message> for VectorIconCanvas {
                     b.line_to(rot(-0.12, 0.06));
                 });
                 frame.stroke(&clip, stroke);
+            }
+            VectorIconKind::ChevronUp => {
+                let chevron_stroke = Stroke::default()
+                    .with_color(self.color)
+                    .with_width((s * 0.125).clamp(1.5, 2.4))
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                let path = Path::new(|b| {
+                    b.move_to(pt(0.22, 0.64));
+                    b.line_to(pt(0.50, 0.36));
+                    b.line_to(pt(0.78, 0.64));
+                });
+                frame.stroke(&path, chevron_stroke);
+            }
+            VectorIconKind::ChevronDown => {
+                let chevron_stroke = Stroke::default()
+                    .with_color(self.color)
+                    .with_width((s * 0.125).clamp(1.5, 2.4))
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                let path = Path::new(|b| {
+                    b.move_to(pt(0.22, 0.36));
+                    b.line_to(pt(0.50, 0.64));
+                    b.line_to(pt(0.78, 0.36));
+                });
+                frame.stroke(&path, chevron_stroke);
+            }
+            VectorIconKind::Close => {
+                let x_stroke = Stroke::default()
+                    .with_color(self.color)
+                    .with_width((s * 0.13).clamp(1.4, 2.4))
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                let line1 = Path::new(|b| {
+                    b.move_to(pt(0.25, 0.25));
+                    b.line_to(pt(0.75, 0.75));
+                });
+                let line2 = Path::new(|b| {
+                    b.move_to(pt(0.75, 0.25));
+                    b.line_to(pt(0.25, 0.75));
+                });
+                frame.stroke(&line1, x_stroke);
+                frame.stroke(&line2, x_stroke);
+            }
+            VectorIconKind::Maximize => {
+                let m_stroke = Stroke::default()
+                    .with_color(self.color)
+                    .with_width((s * 0.115).clamp(1.35, 2.2))
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                let tr = Path::new(|b| {
+                    b.move_to(pt(0.58, 0.18));
+                    b.line_to(pt(0.82, 0.18));
+                    b.line_to(pt(0.82, 0.42));
+                });
+                let d1 = Path::new(|b| {
+                    b.move_to(pt(0.55, 0.45));
+                    b.line_to(pt(0.82, 0.18));
+                });
+                let bl = Path::new(|b| {
+                    b.move_to(pt(0.42, 0.82));
+                    b.line_to(pt(0.18, 0.82));
+                    b.line_to(pt(0.18, 0.58));
+                });
+                let d2 = Path::new(|b| {
+                    b.move_to(pt(0.45, 0.55));
+                    b.line_to(pt(0.18, 0.82));
+                });
+                frame.stroke(&tr, m_stroke);
+                frame.stroke(&d1, m_stroke);
+                frame.stroke(&bl, m_stroke);
+                frame.stroke(&d2, m_stroke);
+            }
+            VectorIconKind::Minimize => {
+                let m_stroke = Stroke::default()
+                    .with_color(self.color)
+                    .with_width((s * 0.115).clamp(1.35, 2.2))
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                let tr = Path::new(|b| {
+                    b.move_to(pt(0.56, 0.20));
+                    b.line_to(pt(0.56, 0.44));
+                    b.line_to(pt(0.80, 0.44));
+                });
+                let d1 = Path::new(|b| {
+                    b.move_to(pt(0.84, 0.16));
+                    b.line_to(pt(0.56, 0.44));
+                });
+                let bl = Path::new(|b| {
+                    b.move_to(pt(0.20, 0.56));
+                    b.line_to(pt(0.44, 0.56));
+                    b.line_to(pt(0.44, 0.80));
+                });
+                let d2 = Path::new(|b| {
+                    b.move_to(pt(0.16, 0.84));
+                    b.line_to(pt(0.44, 0.56));
+                });
+                frame.stroke(&tr, m_stroke);
+                frame.stroke(&d1, m_stroke);
+                frame.stroke(&bl, m_stroke);
+                frame.stroke(&d2, m_stroke);
             }
         }
 

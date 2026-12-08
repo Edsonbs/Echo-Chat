@@ -13,6 +13,8 @@
 //! All Win32 COM calls are strictly encapsulated inside `win_dxgi_mf` so callers use a 100% safe Rust API.
 
 #[cfg(target_os = "windows")]
+mod win_audio_decode;
+#[cfg(target_os = "windows")]
 mod win_audio_loopback;
 #[cfg(target_os = "windows")]
 mod win_dxgi_mf;
@@ -60,10 +62,12 @@ pub const CODEC_CAP_HEVC: u8 = 1 << 1;
 /// Capability bitmask flag: peer supports hardware AV1 decoding (RX 7000+, RTX 30+, Intel Arc).
 pub const CODEC_CAP_AV1: u8 = 1 << 2;
 
-/// Aligns requested `(target_w, target_h)` to exact hardware macroblock/superblock boundaries
-/// while preserving the monitor's aspect ratio (`native_w / native_h`) and never upscaling past native:
-/// - **AV1**: exact multiples of **64** on both width and height (AMD VCN4 / RDNA3 superblocks).
-/// - **H.264 / H.265 (HEVC)**: exact multiples of **16** on both width and height (prevents AMD AMF stride/chroma artifacts).
+/// Aligns requested `(target_w, target_h)` to exact GPU hardware macroblock/superblock boundaries
+/// while preserving aspect ratio and never upscaling past native:
+/// - **AV1**: exact multiples of **64** (required by AMD VCN4 / RDNA3 AV1 ASIC superblocks to prevent
+///   driver access violations inside `amfrt64.dll`).
+/// - **H.264 / H.265 (HEVC)**: exact multiples of **8** (preserves exact `3440×1440`, `2560×1440`,
+///   `1920×1080`, `1280×720` verbatim!).
 /// - **JPEG**: exact multiples of **2**.
 #[must_use]
 pub fn align_encode_dimensions(
@@ -75,7 +79,7 @@ pub fn align_encode_dimensions(
 ) -> (u32, u32) {
     let align: u32 = match codec {
         VideoCodecId::Av1 => 64,
-        VideoCodecId::H264 | VideoCodecId::Hevc => 16,
+        VideoCodecId::H264 | VideoCodecId::Hevc => 8,
         VideoCodecId::Jpeg => 2,
     };
     let max_w = native_w.max(640);
@@ -482,7 +486,31 @@ pub fn drain_windows_ime_commits() -> Vec<String> {
     }
 }
 
-/// Shows a native Windows desktop notification via `Shell_NotifyIconW`. No-op on non-Windows.
+/// Interactive action triggered by a user clicking a native Windows toast notification or button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopNotificationAction {
+    /// User clicked **Aceptar** on an incoming-call notification.
+    AcceptCall {
+        /// Call session ID to accept.
+        call_id: String,
+        /// Conversation ID of the call.
+        conv_id: String,
+    },
+    /// User clicked **Rechazar** on an incoming-call notification.
+    RejectCall {
+        /// Call session ID to reject.
+        call_id: String,
+        /// Conversation ID of the call.
+        conv_id: String,
+    },
+    /// User clicked a message/call notification body to jump to the conversation.
+    OpenConversation {
+        /// Conversation ID to focus.
+        conv_id: String,
+    },
+}
+
+/// Shows a native Windows desktop notification. No-op on non-Windows.
 pub fn show_desktop_notification(title: &str, body: &str) {
     #[cfg(target_os = "windows")]
     {
@@ -491,6 +519,82 @@ pub fn show_desktop_notification(title: &str, body: &str) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (title, body);
+    }
+}
+
+/// Shows a rich native Windows 10/11 toast notification with circular user/group avatar image.
+pub fn show_desktop_notification_rich(
+    title: &str,
+    body: &str,
+    avatar_path: Option<&std::path::Path>,
+    conv_id: Option<&str>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        win_notify::show_desktop_notification_rich(title, body, avatar_path, conv_id);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, body, avatar_path, conv_id);
+    }
+}
+
+/// Shows an interactive Windows 10/11 incoming-call toast notification with circular caller/group
+/// avatar and **Aceptar** / **Rechazar** action buttons.
+pub fn show_incoming_call_notification(
+    title: &str,
+    body: &str,
+    avatar_path: Option<&std::path::Path>,
+    call_id: &str,
+    conv_id: &str,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        win_notify::show_incoming_call_notification(title, body, avatar_path, call_id, conv_id);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, body, avatar_path, call_id, conv_id);
+    }
+}
+
+/// Dismisses any currently displayed Windows incoming-call toast notification.
+pub fn dismiss_incoming_call_notification() {
+    #[cfg(target_os = "windows")]
+    {
+        win_notify::dismiss_incoming_call_notification();
+    }
+}
+
+/// Drains pending interactive desktop notification actions (`AcceptCall`, `RejectCall`, `OpenConversation`).
+#[must_use]
+pub fn drain_desktop_notification_actions() -> Vec<DesktopNotificationAction> {
+    #[cfg(target_os = "windows")]
+    {
+        win_notify::drain_desktop_notification_actions()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Decodes a user-selected custom audio file (`.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.wma`)
+/// into stereo `f32` PCM (`(sample_rate_hz, left, right)`) via Windows Media Foundation.
+///
+/// # Errors
+/// Returns an error if the file does not exist or its audio format cannot be decoded.
+pub fn decode_audio_file_stereo_f32(
+    path: &std::path::Path,
+) -> Result<(u32, Vec<f32>, Vec<f32>), String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_audio_decode::decode_audio_file_stereo_f32(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("Decodificador de audio nativo disponible solo en Windows.".to_owned())
     }
 }
 

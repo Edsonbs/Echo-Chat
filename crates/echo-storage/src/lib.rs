@@ -89,9 +89,8 @@ mod tests {
         assert_eq!(hw_cfg.codec_preferido, "AV1");
         let (clamped_w, clamped_h, was_clamped) = hw_cfg.compute_from_height(480);
         assert!(was_clamped);
-        assert_eq!(clamped_w % 64, 0);
-        assert_eq!(clamped_h % 64, 0);
-        assert!(clamped_h >= 720);
+        assert_eq!(clamped_w % 2, 0);
+        assert_eq!(clamped_h, 720);
 
         // 4. Verify Multi-Admin Hierarchy & Strict Group Permission Matrix
         let selected_members = vec![

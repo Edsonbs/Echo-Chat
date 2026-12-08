@@ -15,17 +15,20 @@ use std::sync::Mutex;
 
 use tracing::info;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::Ime::{
     ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
     ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM, GCS_RESULTSTR, HIMC, IACE_DEFAULT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateCaret, SetCaretPos, UNICODE_NOCHAR, WM_CHAR, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_NCDESTROY, WM_SETFOCUS, WM_UNICHAR,
+    CreateCaret, KillTimer, SetCaretPos, SetTimer, UNICODE_NOCHAR, WM_CHAR, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_NCDESTROY, WM_SETFOCUS,
+    WM_TIMER, WM_UNICHAR,
 };
 
 const ECHO_IME_SUBCLASS_ID: usize = 0xEC40_1337;
+const ECHO_RESIZE_TIMER_ID: usize = 0xEC40_7143;
 
 static SUBCLASSED_HWND: AtomicU64 = AtomicU64::new(0);
 static CARET_X: AtomicI32 = AtomicI32::new(420);
@@ -227,7 +230,23 @@ unsafe extern "system" fn echo_ime_subclass_proc(
 
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
+        WM_ENTERSIZEMOVE => {
+            // Keep winit/iced redrawing at ~60 Hz throughout Windows' blocking modal drag-resize
+            // loop so live video streams & mosaic spring animations NEVER freeze when pausing the mouse!
+            let _ = SetTimer(hwnd, ECHO_RESIZE_TIMER_ID, 16, None);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_EXITSIZEMOVE => {
+            let _ = KillTimer(hwnd, ECHO_RESIZE_TIMER_ID);
+            let _ = InvalidateRect(hwnd, None, false);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER if wparam.0 == ECHO_RESIZE_TIMER_ID => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_NCDESTROY => {
+            let _ = KillTimer(hwnd, ECHO_RESIZE_TIMER_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(echo_ime_subclass_proc), uid_subclass);
             SUBCLASSED_HWND.store(0, Ordering::SeqCst);
             DefSubclassProc(hwnd, msg, wparam, lparam)
