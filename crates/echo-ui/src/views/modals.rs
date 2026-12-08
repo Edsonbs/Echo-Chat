@@ -993,26 +993,32 @@ pub fn render_context_menu_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
     .height(Length::Fill)
     .align_y(Alignment::Center);
 
-    let bg = composite_over(crate::theme::TOP_NAV_SURFACE, crate::theme::AURA_INDIGO, 0.04);
+    // 100% opaque obsidian surface + pre-composited crisp hairline border (zero bleed-through
+    // from colorful call tiles behind the popover and zero alpha-mismatch corner aliasing).
+    let bg = Color::from_rgb(0.072, 0.076, 0.098);
     let border = composite_over(bg, Color::WHITE, 0.14);
     let max_h = (win_h - 36.0).clamp(200.0, 560.0);
 
     Some(
         crate::physics_widgets::MorphPopover::new(
             replica_pill,
-            scrollable(menu_inner)
-                .height(Length::Shrink)
-                .style(dark_scrollable_style),
+            scrollable(
+                container(menu_inner)
+                    .padding([10, 12])
+                    .width(Length::Fill),
+            )
+            .height(Length::Shrink)
+            .style(dark_scrollable_style),
             origin_rect,
             target_w,
             max_h,
             10.0,
             raw_t,
-            Color { a: 0.98, ..bg },
+            bg,
             border,
             12.0,
             16.0,
-            0.68,
+            0.0,
             align,
             EchoUiMessage::CloseContextMenu,
         )
@@ -1559,12 +1565,18 @@ fn render_call_participant_context_menu<'a>(
         let uid_vol = user_id.to_owned();
         return column![
             row![
-                text(display_name).size(14).color(TEXT_PRIMARY),
+                text(display_name).size(13).color(TEXT_PRIMARY),
                 Space::with_width(Length::Fill),
-                button(Icon::Close.view(13.0, TEXT_MUTED))
-                    .padding([2, 6])
-                    .style(ghost_text_button_style)
-                    .on_press(EchoUiMessage::CloseContextMenu),
+                button(
+                    container(Icon::Close.view(12.0, TEXT_MUTED))
+                        .width(Length::Fixed(22.0))
+                        .height(Length::Fixed(22.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .style(ghost_text_button_style)
+                .on_press(EchoUiMessage::CloseContextMenu),
             ]
             .align_y(Alignment::Center),
             horizontal_rule(1).style(subtle_rule_style),
@@ -1572,12 +1584,12 @@ fn render_call_participant_context_menu<'a>(
             container(
                 column![
                     row![
-                        Icon::Mic.view(13.0, ACCENT_EMERALD_SYNC),
+                        Icon::Mic.view(12.0, ACCENT_EMERALD_SYNC),
                         Space::with_width(6),
-                        text("Volumen de mi micrófono").size(12).color(TEXT_PRIMARY),
+                        text("Volumen de mi micrófono").size(11).color(TEXT_PRIMARY),
                         Space::with_width(Length::Fill),
                         text(format!("{volume_pct:.0}%"))
-                            .size(12)
+                            .size(11)
                             .color(ACCENT_RESONANCE_CYAN),
                     ]
                     .align_y(Alignment::Center),
@@ -1599,7 +1611,7 @@ fn render_call_participant_context_menu<'a>(
                         .size(10)
                         .color(TEXT_MUTED),
                 ]
-                .spacing(5),
+                .spacing(4),
             )
             .padding([8, 10])
             .width(Length::Fill)
@@ -1656,7 +1668,7 @@ fn render_call_participant_context_menu<'a>(
                 EchoUiMessage::ToggleLocalDeafen,
             ),
         ]
-        .spacing(6)
+        .spacing(4)
         .into();
     }
 
@@ -1680,12 +1692,18 @@ fn render_call_participant_context_menu<'a>(
     let uid_vol = user_id.to_owned();
     let mut col = column![
         row![
-            text(display_name).size(14).color(TEXT_PRIMARY),
+            text(display_name).size(13).color(TEXT_PRIMARY),
             Space::with_width(Length::Fill),
-            button(Icon::Close.view(13.0, TEXT_MUTED))
-                .padding([2, 6])
-                .style(ghost_text_button_style)
-                .on_press(EchoUiMessage::CloseContextMenu),
+            button(
+                container(Icon::Close.view(12.0, TEXT_MUTED))
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
+                    .center_x(Length::Fixed(22.0))
+                    .center_y(Length::Fixed(22.0)),
+            )
+            .padding(0)
+            .style(ghost_text_button_style)
+            .on_press(EchoUiMessage::CloseContextMenu),
         ]
         .align_y(Alignment::Center),
         horizontal_rule(1).style(subtle_rule_style),
@@ -1717,9 +1735,9 @@ fn render_call_participant_context_menu<'a>(
                     text("200%").size(9).color(TEXT_ZINC_500),
                 ],
             ]
-            .spacing(5),
+            .spacing(4),
         )
-        .padding([8, 10])
+        .padding([7, 9])
         .width(Length::Fill)
         .clip(true)
         .style(resonance_card_style),
@@ -1743,7 +1761,7 @@ fn render_call_participant_context_menu<'a>(
             EchoUiMessage::ToggleLocalMutePeer(user_id.to_owned()),
         ),
     ]
-    .spacing(6);
+    .spacing(4);
 
     // 3. Kick from call (ANY group member can kick target; 10-second per-target cooldown prevents instant re-kick)
     if is_group {
@@ -1947,13 +1965,13 @@ fn context_menu_item<'a>(
 ) -> Element<'a, EchoUiMessage> {
     button(
         row![
-            icon.view(15.0, color),
-            Space::with_width(10),
-            text(label.to_owned()).size(13).color(color),
+            icon.view(14.0, color),
+            Space::with_width(9),
+            text(label.to_owned()).size(12).color(color),
         ]
         .align_y(Alignment::Center),
     )
-    .padding([8, 10])
+    .padding([6, 9])
     .width(Length::Fill)
     .style(list_item_button_style(false))
     .on_press(msg)

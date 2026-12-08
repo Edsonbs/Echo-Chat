@@ -647,12 +647,66 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         .push(hide_banner_btn);
 
     // Row 2: Cleanly grouped floating dock controls
-    // Group A: Zoom capsule (− | 100% | +)
+    // Group A: Zoom capsule (− | 100% | +) with true concentric full-pill inner buttons (`r = 999`)
+    // matching the outer capsule curvature cleanly at every corner!
+    let zoom_capsule_bg = Color::from_rgb(0.095, 0.100, 0.132);
+    let zoom_pill_btn_style = move |is_active: bool| {
+        move |_theme: &Theme, status: iced::widget::button::Status| {
+            let hovered = matches!(status, iced::widget::button::Status::Hovered);
+            let pressed = matches!(status, iced::widget::button::Status::Pressed);
+            let disabled = matches!(status, iced::widget::button::Status::Disabled);
+            let bg = if disabled {
+                Color::from_rgb(0.088, 0.092, 0.120)
+            } else if pressed {
+                composite_over(zoom_capsule_bg, INDIGO_400, 0.28)
+            } else if is_active {
+                composite_over(
+                    zoom_capsule_bg,
+                    INDIGO_400,
+                    if hovered { 0.30 } else { 0.20 },
+                )
+            } else if hovered {
+                Color::from_rgb(0.145, 0.152, 0.205)
+            } else {
+                Color::from_rgb(0.118, 0.124, 0.162)
+            };
+            let border_col = if disabled {
+                composite_over(bg, Color::WHITE, 0.05)
+            } else if is_active {
+                composite_over(bg, INDIGO_400, 0.45)
+            } else if hovered {
+                composite_over(bg, Color::WHITE, 0.18)
+            } else {
+                composite_over(bg, Color::WHITE, 0.10)
+            };
+            iced::widget::button::Style {
+                background: Some(iced::Background::Color(bg)),
+                text_color: if disabled {
+                    TEXT_MUTED
+                } else {
+                    Color::WHITE
+                },
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: border_col,
+                },
+                shadow: iced::Shadow::default(),
+            }
+        }
+    };
+
     let can_zoom_out = state.call_fullscreen_zoom > 1.001;
     let zoom_out_btn = {
-        let b = button(text("−").size(13))
-            .padding([4, 9])
-            .style(subtle_pill_button_style(false));
+        let b = button(
+            container(text("−").size(13))
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(26.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(zoom_pill_btn_style(false));
         if can_zoom_out {
             b.on_press(EchoUiMessage::ZoomCallFullscreen(-0.25))
         } else {
@@ -662,30 +716,39 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
     let zoom_group = container(
         row![
             zoom_out_btn,
-            button(text(format!("{zoom_pct:.0}%")).size(11))
-                .padding([4, 9])
-                .style(subtle_pill_button_style(can_zoom_out))
-                .on_press(EchoUiMessage::ResetCallFullscreenZoom),
-            button(text("+").size(13))
-                .padding([4, 9])
-                .style(subtle_pill_button_style(false))
-                .on_press(EchoUiMessage::ZoomCallFullscreen(0.25)),
+            button(
+                container(text(format!("{zoom_pct:.0}%")).size(11))
+                    .height(Length::Fixed(26.0))
+                    .padding([0, 10])
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(zoom_pill_btn_style(can_zoom_out))
+            .on_press(EchoUiMessage::ResetCallFullscreenZoom),
+            button(
+                container(text("+").size(13))
+                    .width(Length::Fixed(28.0))
+                    .height(Length::Fixed(26.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(zoom_pill_btn_style(false))
+            .on_press(EchoUiMessage::ZoomCallFullscreen(0.25)),
         ]
-        .spacing(3)
+        .spacing(4)
         .align_y(Alignment::Center),
     )
-    .padding([3, 4])
-    .style(move |_theme| {
-        let bg = Color::from_rgb(0.095, 0.100, 0.132);
-        iced::widget::container::Style {
-            background: Some(iced::Background::Color(bg)),
-            border: iced::Border {
-                radius: 999.0.into(),
-                width: 1.0,
-                color: composite_over(bg, Color::WHITE, 0.09),
-            },
-            ..iced::widget::container::Style::default()
-        }
+    .padding(3)
+    .style(move |_theme| iced::widget::container::Style {
+        background: Some(iced::Background::Color(zoom_capsule_bg)),
+        border: iced::Border {
+            radius: 999.0.into(),
+            width: 1.0,
+            color: composite_over(zoom_capsule_bg, Color::WHITE, 0.11),
+        },
+        ..iced::widget::container::Style::default()
     });
 
     // Group B: Audio & Call Mic controls

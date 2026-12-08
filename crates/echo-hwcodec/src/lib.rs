@@ -62,19 +62,35 @@ pub const CODEC_CAP_HEVC: u8 = 1 << 1;
 /// Capability bitmask flag: peer supports hardware AV1 decoding (RX 7000+, RTX 30+, Intel Arc).
 pub const CODEC_CAP_AV1: u8 = 1 << 2;
 
-/// Aligns requested `(target_w, target_h)` to exact GPU hardware macroblock/superblock boundaries
-/// while preserving aspect ratio and never upscaling past native:
-/// - **AV1**: exact multiples of **64** (required by AMD VCN4 / RDNA3 AV1 ASIC superblocks to prevent
-///   driver access violations inside `amfrt64.dll`).
-/// - **H.264 / H.265 (HEVC)**: exact multiples of **8** (preserves exact `3440×1440`, `2560×1440`,
-///   `1920×1080`, `1280×720` verbatim!).
-/// - **JPEG**: exact multiples of **2**.
+/// Returns the exact visible capture/output dimensions `(visible_w, visible_h)` clamped to the
+/// monitor's native resolution and rounded only to NV12-safe even pixels (`multiple of 2`), so
+/// every standard resolution (`3440×1440`, `2560×1440`, `1920×1080`, `1280×720`) is preserved 1:1.
 #[must_use]
 pub fn align_encode_dimensions(
     target_w: u32,
     target_h: u32,
     native_w: u32,
     native_h: u32,
+    _codec: VideoCodecId,
+) -> (u32, u32) {
+    let max_w = (native_w.max(640)) & !1;
+    let max_h = (native_h.max(360)) & !1;
+    let vis_w = (target_w.clamp(640, max_w)) & !1;
+    let vis_h = (target_h.clamp(360, max_h)) & !1;
+    (vis_w.max(640), vis_h.max(360))
+}
+
+/// Computes the padded GPU encoder surface dimensions `(surface_w, surface_h) >= (visible_w, visible_h)`
+/// rounded **up** to the hardware ASIC's superblock/macroblock boundary:
+/// - **AV1**: rounded up to **64×64** superblocks (`3440×1440 -> 3456×1472`, `1920×1080 -> 1920×1088`),
+///   preventing AMD VCN4 (`amfrt64.dll`) access violations while keeping **100% 1:1 native pixels**
+///   inside `(0, 0, visible_w, visible_h)` with zero downscaling and zero cropping!
+/// - **H.264 / H.265 (HEVC)**: rounded up to **8×8** (`3440×1440 -> 3440×1440`, `1920×1080 -> 1920×1080`).
+/// - **JPEG**: exact even dimensions (`multiple of 2`).
+#[must_use]
+pub const fn padded_surface_dimensions(
+    visible_w: u32,
+    visible_h: u32,
     codec: VideoCodecId,
 ) -> (u32, u32) {
     let align: u32 = match codec {
@@ -82,30 +98,9 @@ pub fn align_encode_dimensions(
         VideoCodecId::H264 | VideoCodecId::Hevc => 8,
         VideoCodecId::Jpeg => 2,
     };
-    let max_w = native_w.max(640);
-    let max_h = native_h.max(360);
-    let req_w = target_w.clamp(640, max_w);
-    let req_h = target_h.clamp(360, max_h);
-
-    let align_dim = |val: u32, cap: u32, min_val: u32| -> u32 {
-        let cap_aligned = (cap / align) * align;
-        let min_aligned = min_val.div_ceil(align) * align;
-        let rounded = ((val + (align / 2)) / align) * align;
-        let upper = cap_aligned.max(min_aligned);
-        rounded.clamp(min_aligned, upper)
-    };
-
-    let enc_h = align_dim(req_h, max_h, 360);
-    let aspect = f64::from(max_w) / f64::from(max_h.max(1));
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let aspect_w = (f64::from(enc_h) * aspect).round() as u32;
-    let base_w = if req_w.abs_diff(aspect_w) <= align {
-        aspect_w
-    } else {
-        req_w
-    };
-    let enc_w = align_dim(base_w, max_w, 640);
-    (enc_w, enc_h)
+    let sw = visible_w.div_ceil(align) * align;
+    let sh = visible_h.div_ceil(align) * align;
+    (sw, sh)
 }
 
 /// Sleeps with sub-millisecond precision without CPU busy-spinning or changing the global OS timer tick.

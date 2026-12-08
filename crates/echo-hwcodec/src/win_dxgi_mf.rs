@@ -88,9 +88,9 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::{
-    align_encode_dimensions, quality_vs_speed_for_fps, CaptureStepOutput, GpuHardwareInfo,
-    GpuVendor, HwEncodedPacket, MonitorDisplayInfo, PreviewRequest, PreviewRgbaFrame, VideoCodecId,
-    MAX_STREAM_BITRATE_MBPS,
+    align_encode_dimensions, padded_surface_dimensions, quality_vs_speed_for_fps,
+    CaptureStepOutput, GpuHardwareInfo, GpuVendor, HwEncodedPacket, MonitorDisplayInfo,
+    PreviewRequest, PreviewRgbaFrame, VideoCodecId, MAX_STREAM_BITRATE_MBPS,
 };
 
 /// Large NV12 VRAM surface ring (16 textures) so AMD AMF/VCN async hardware queues NEVER
@@ -742,6 +742,7 @@ impl GpuVideoConverter {
         fps: u32,
         mode: ColorConversionMode,
         src_crop: Option<RECT>,
+        dst_rect_override: Option<RECT>,
     ) -> Result<Self, String> {
         let video_device: ID3D11VideoDevice = device
             .cast()
@@ -805,14 +806,15 @@ impl GpuVideoConverter {
             if let Some(src_rect) = src_crop {
                 video_ctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src_rect));
             }
-            let dst_rect = RECT {
+            let target_rect = RECT {
                 left: 0,
                 top: 0,
                 right: i32::try_from(out_w).unwrap_or(1920),
                 bottom: i32::try_from(out_h).unwrap_or(1080),
             };
-            video_ctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst_rect));
-            video_ctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&dst_rect));
+            let stream_dst = dst_rect_override.unwrap_or(target_rect);
+            video_ctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&stream_dst));
+            video_ctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&target_rect));
         }
 
         Ok(Self {
@@ -1344,6 +1346,7 @@ impl PreviewScaler {
             out_h,
             fps,
             ColorConversionMode::BgraToBgra,
+            None,
             None,
         )?;
         let in_view = converter.create_input_view(desktop_copy)?;
@@ -2424,8 +2427,12 @@ pub struct WinHwScreenPipeline {
     vendor: GpuVendor,
     native_w: u32,
     native_h: u32,
+    /// Exact user-selected visible resolution (e.g. `3440×1440`, `1920×1080`).
     target_w: u32,
     target_h: u32,
+    /// Padded hardware encoder surface resolution (e.g. `3456×1472` for 64-px AV1 superblocks).
+    surface_w: u32,
+    surface_h: u32,
     fps: u32,
     bitrate_mbps: u32,
     cursor_raw_scratch: Vec<u8>,
@@ -2471,10 +2478,12 @@ impl WinHwScreenPipeline {
         let fps = fps.clamp(24, 120);
         let bitrate_mbps = bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS);
 
-        // Strictly align BOTH width AND height to multiples of 16 (and multiples of 64 for AV1!)
-        // while preserving monitor aspect ratio — prevents AMD AMF/VCN corruption & black frames!
-        let (enc_w, enc_h) =
+        // Preserve the EXACT user-selected visible resolution (e.g. 3440×1440 or 1920×1080) and
+        // pad the internal GPU NV12 surface UP to superblock boundaries (e.g. 3456×1472 for AV1)
+        // so AMD VCN4 encodes 1:1 native pixels with zero downscaling and zero crashes!
+        let (vis_w, vis_h) =
             align_encode_dimensions(target_w, target_h, native_w, native_h, preferred_codec);
+        let (surf_w, surf_h) = padded_surface_dimensions(vis_w, vis_h, preferred_codec);
 
         let duplication = unsafe { output1.DuplicateOutput(&device) }
             .map_err(|e| format!("DXGI DuplicateOutput falló: {e}"))?;
@@ -2512,15 +2521,16 @@ impl WinHwScreenPipeline {
             &dxgi_mgr,
             vendor,
             preferred_codec,
-            enc_w,
-            enc_h,
+            surf_w,
+            surf_h,
             fps,
             bitrate_mbps,
         )?;
 
-        // Use exact encoder dimensions (matches enc_w x enc_h, already 16px/64px aligned!)
-        let actual_w = encoder.width;
-        let actual_h = encoder.height;
+        let actual_surf_w = encoder.width;
+        let actual_surf_h = encoder.height;
+        let actual_vis_w = vis_w.min(actual_surf_w);
+        let actual_vis_h = vis_h.min(actual_surf_h);
 
         let (nv12_converter, nv12_in_view, nv12_ring) = Self::build_nv12_stage(
             &device,
@@ -2528,15 +2538,18 @@ impl WinHwScreenPipeline {
             &desktop_with_cursor,
             native_w,
             native_h,
-            actual_w,
-            actual_h,
+            actual_vis_w,
+            actual_vis_h,
+            actual_surf_w,
+            actual_surf_h,
             fps,
         )?;
 
         info!(
             gpu = %adapter_name,
             native = format!("{native_w}x{native_h}"),
-            encoded = format!("{actual_w}x{actual_h}"),
+            visible = format!("{actual_vis_w}x{actual_vis_h}"),
+            surface = format!("{actual_surf_w}x{actual_surf_h}"),
             fps,
             bitrate_mbps,
             gpu_cursor = cursor_gpu.is_some(),
@@ -2562,8 +2575,10 @@ impl WinHwScreenPipeline {
             vendor,
             native_w,
             native_h,
-            target_w: actual_w,
-            target_h: actual_h,
+            target_w: actual_vis_w,
+            target_h: actual_vis_h,
+            surface_w: actual_surf_w,
+            surface_h: actual_surf_h,
             fps,
             bitrate_mbps,
             cursor_raw_scratch: Vec::new(),
@@ -2582,8 +2597,10 @@ impl WinHwScreenPipeline {
         desktop_with_cursor: &ID3D11Texture2D,
         native_w: u32,
         native_h: u32,
-        actual_w: u32,
-        actual_h: u32,
+        visible_w: u32,
+        visible_h: u32,
+        surface_w: u32,
+        surface_h: u32,
         fps: u32,
     ) -> Result<
         (
@@ -2593,16 +2610,25 @@ impl WinHwScreenPipeline {
         ),
         String,
     > {
+        // When `surface_* > visible_*` (e.g. 3440×1440 inside a 3456×1472 AV1 superblock surface),
+        // blit the desktop 1:1 into `(0, 0, visible_w, visible_h)` with zero scaling!
+        let dst_rect = (visible_w < surface_w || visible_h < surface_h).then(|| RECT {
+            left: 0,
+            top: 0,
+            right: i32::try_from(visible_w).unwrap_or(1920),
+            bottom: i32::try_from(visible_h).unwrap_or(1080),
+        });
         let nv12_converter = GpuVideoConverter::new(
             device,
             ctx,
             native_w,
             native_h,
-            actual_w,
-            actual_h,
+            surface_w,
+            surface_h,
             fps,
             ColorConversionMode::BgraToNv12Bt709,
             None,
+            dst_rect,
         )?;
         let nv12_in_view = nv12_converter.create_input_view(desktop_with_cursor)?;
 
@@ -2610,8 +2636,8 @@ impl WinHwScreenPipeline {
         for _ in 0..NV12_RING_SIZE {
             let tex = create_texture_2d(
                 device,
-                actual_w,
-                actual_h,
+                surface_w,
+                surface_h,
                 DXGI_FORMAT_NV12,
                 D3D11_USAGE_DEFAULT,
                 D3D11_BIND_RENDER_TARGET.0 as u32,
@@ -2649,13 +2675,14 @@ impl WinHwScreenPipeline {
     ) -> Result<(), String> {
         let fps = fps.clamp(24, 120);
         let bitrate_mbps = bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS);
-        let (enc_w, enc_h) = align_encode_dimensions(
+        let (vis_w, vis_h) = align_encode_dimensions(
             target_w,
             target_h,
             self.native_w,
             self.native_h,
             preferred_codec,
         );
+        let (surf_w, surf_h) = padded_surface_dimensions(vis_w, vis_h, preferred_codec);
 
         // 1. Hardware GPU fence BEFORE tearing down the active MFT so all queued VideoProcessor
         //    blts targeting `nv12_ring` have retired on the GPU.
@@ -2668,8 +2695,29 @@ impl WinHwScreenPipeline {
         // Give async vendor worker pools (mfnvenc / amfrt) time to exit cleanly before reallocating.
         sleep_precise(Duration::from_millis(35));
 
-        // 3. Rebuild NV12 ring & VideoProcessor only if dimensions or FPS changed
-        if enc_w != self.target_w || enc_h != self.target_h || fps != self.fps {
+        // 3. Activate fresh hardware encoder on the SAME D3D11Device & IMFDXGIDeviceManager
+        let new_enc = MfEncoderInstance::create_best(
+            &self.device,
+            &self.dxgi_mgr,
+            self.vendor,
+            preferred_codec,
+            surf_w,
+            surf_h,
+            fps,
+            bitrate_mbps,
+        )?;
+        let actual_surf_w = new_enc.width;
+        let actual_surf_h = new_enc.height;
+        let actual_vis_w = vis_w.min(actual_surf_w);
+        let actual_vis_h = vis_h.min(actual_surf_h);
+
+        // 4. Rebuild NV12 ring & VideoProcessor if visible rect, surface size, or FPS changed
+        if actual_surf_w != self.surface_w
+            || actual_surf_h != self.surface_h
+            || actual_vis_w != self.target_w
+            || actual_vis_h != self.target_h
+            || fps != self.fps
+        {
             self.nv12_ring.clear();
             let (conv, in_view, ring) = Self::build_nv12_stage(
                 &self.device,
@@ -2677,8 +2725,10 @@ impl WinHwScreenPipeline {
                 &self.desktop_with_cursor,
                 self.native_w,
                 self.native_h,
-                enc_w,
-                enc_h,
+                actual_vis_w,
+                actual_vis_h,
+                actual_surf_w,
+                actual_surf_h,
                 fps,
             )?;
             self.nv12_converter = conv;
@@ -2686,26 +2736,18 @@ impl WinHwScreenPipeline {
             self.nv12_ring = ring;
             self.ring_cursor = 0;
         }
-
-        // 4. Activate fresh hardware encoder on the SAME D3D11Device & IMFDXGIDeviceManager
-        let new_enc = MfEncoderInstance::create_best(
-            &self.device,
-            &self.dxgi_mgr,
-            self.vendor,
-            preferred_codec,
-            enc_w,
-            enc_h,
-            fps,
-            bitrate_mbps,
-        )?;
-        self.target_w = new_enc.width;
-        self.target_h = new_enc.height;
+        self.target_w = actual_vis_w;
+        self.target_h = actual_vis_h;
+        self.surface_w = actual_surf_w;
+        self.surface_h = actual_surf_h;
         self.fps = fps;
         self.bitrate_mbps = bitrate_mbps;
         info!(
             backend = %new_enc.backend_label,
-            width = self.target_w,
-            height = self.target_h,
+            visible_w = self.target_w,
+            visible_h = self.target_h,
+            surface_w = self.surface_w,
+            surface_h = self.surface_h,
             fps,
             bitrate_mbps,
             qvs = quality_vs_speed_for_fps(fps),
@@ -2895,6 +2937,13 @@ impl WinHwScreenPipeline {
             enc.drain_ready_events(&mut out.encoded_packets);
         }
 
+        // Stamp every emitted packet with the exact visible resolution (e.g. 3440×1440 instead of
+        // the padded 3456×1472 AV1 superblock surface) so remote decoders crop 1:1 pixel-perfectly!
+        for pkt in &mut out.encoded_packets {
+            pkt.width = self.target_w;
+            pkt.height = self.target_h;
+        }
+
         // 3. Optional double-buffered local UI preview ONLY when Echo's window is actually visible.
         //    When user is gaming (`PreviewRequest::Off`), ZERO preview work or staging readback occurs!
         if want_preview {
@@ -2966,6 +3015,9 @@ pub struct WinHwVideoDecoder {
     /// Clean visible dimensions (`MF_MT_MINIMUM_DISPLAY_APERTURE` if advertised, else `surface_*`).
     display_width: u32,
     display_height: u32,
+    /// Exact visible stream dimensions from wire header (crops padded AV1 superblock guard bands).
+    requested_width: u32,
+    requested_height: u32,
     /// Signed default stride (`MF_MT_DEFAULT_STRIDE`) for system-memory NV12 fallback.
     default_stride: usize,
     /// Optional adaptive output width cap (`0` = full native resolution).
@@ -3055,6 +3107,7 @@ impl DecodedNv12ToRgba {
             120,
             ColorConversionMode::Nv12Bt709ToBgra,
             crop,
+            None,
         )?;
         let nv12_in_tex = create_texture_2d(
             device,
@@ -3469,6 +3522,8 @@ impl WinHwVideoDecoder {
             surface_height: surf_h,
             display_width: disp_w,
             display_height: disp_h,
+            requested_width: width,
+            requested_height: height,
             default_stride,
             target_max_width: 0,
             pending_need_input: 0,
@@ -3713,8 +3768,18 @@ impl WinHwVideoDecoder {
                         unsafe { tex.GetDesc(&mut src_desc) };
                         let phys_w = src_desc.Width.max(2) & !1;
                         let phys_h = src_desc.Height.max(2) & !1;
-                        let crop_w = self.display_width.min(phys_w).max(2) & !1;
-                        let crop_h = self.display_height.min(phys_h).max(2) & !1;
+                        let crop_w = self
+                            .display_width
+                            .min(self.requested_width)
+                            .min(phys_w)
+                            .max(2)
+                            & !1;
+                        let crop_h = self
+                            .display_height
+                            .min(self.requested_height)
+                            .min(phys_h)
+                            .max(2)
+                            & !1;
 
                         // Adaptive GPU hardware scaling for multi-stream mosaic tiles vs native fullscreen!
                         let (out_w, out_h) = if self.target_max_width >= 320
@@ -3777,12 +3842,12 @@ impl WinHwVideoDecoder {
                     let rgba_opt = if !scanline0.is_null() && pitch > 0 {
                         let stride = pitch as usize;
                         let plane_h = self.surface_height as usize;
-                        let disp_w = self.display_width as usize;
-                        let disp_h = self.display_height as usize;
+                        let crop_w = self.display_width.min(self.requested_width).max(2) & !1;
+                        let crop_h = self.display_height.min(self.requested_height).max(2) & !1;
                         let total_bytes = stride.saturating_mul(plane_h + plane_h / 2);
                         let slice = unsafe { std::slice::from_raw_parts(scanline0, total_bytes) };
-                        nv12_strided_to_rgba(slice, stride, plane_h, disp_w, disp_h)
-                            .map(|v| (self.display_width, self.display_height, v))
+                        nv12_strided_to_rgba(slice, stride, plane_h, crop_w as usize, crop_h as usize)
+                            .map(|v| (crop_w, crop_h, v))
                     } else {
                         None
                     };
@@ -3804,14 +3869,16 @@ impl WinHwVideoDecoder {
         }
         let rgba_opt = if !ptr.is_null() && len > 0 {
             let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            let crop_w = self.display_width.min(self.requested_width).max(2) & !1;
+            let crop_h = self.display_height.min(self.requested_height).max(2) & !1;
             nv12_strided_to_rgba(
                 slice,
                 self.default_stride.max(self.surface_width as usize),
                 self.surface_height as usize,
-                self.display_width as usize,
-                self.display_height as usize,
+                crop_w as usize,
+                crop_h as usize,
             )
-            .map(|v| (self.display_width, self.display_height, v))
+            .map(|v| (crop_w, crop_h, v))
         } else {
             None
         };
@@ -3883,27 +3950,40 @@ mod tests {
 
     #[test]
     fn align_dimensions_enforces_mult16_and_mult64_for_av1() {
-        // User RX 7900 XT (3440x1440): AV1 safely aligns to 64-px superblocks (prevents AMD VCN4 crash),
-        // while HEVC & H.264 preserve exact native 3440x1440 verbatim!
-        let (w_av1, h_av1) = align_encode_dimensions(3440, 1440, 3440, 1440, VideoCodecId::Av1);
-        assert_eq!(w_av1 % 64, 0);
-        assert_eq!(h_av1 % 64, 0);
-        assert!(w_av1 <= 3440 && h_av1 <= 1440);
+        // User RX 7900 XT (3440x1440): visible resolution stays EXACT 3440x1440 across ALL codecs,
+        // while AV1 pads internal GPU surface UP to 3456x1472 (64-px superblocks) with zero downscale!
+        let (vis_av1_w, vis_av1_h) =
+            align_encode_dimensions(3440, 1440, 3440, 1440, VideoCodecId::Av1);
+        assert_eq!((vis_av1_w, vis_av1_h), (3440, 1440));
+        let (surf_av1_w, surf_av1_h) =
+            padded_surface_dimensions(vis_av1_w, vis_av1_h, VideoCodecId::Av1);
+        assert_eq!((surf_av1_w, surf_av1_h), (3456, 1472));
+        assert_eq!(surf_av1_w % 64, 0);
+        assert_eq!(surf_av1_h % 64, 0);
 
-        let (w_hevc, h_hevc) = align_encode_dimensions(3440, 1440, 3440, 1440, VideoCodecId::Hevc);
-        assert_eq!((w_hevc, h_hevc), (3440, 1440));
+        let (vis_hevc_w, vis_hevc_h) =
+            align_encode_dimensions(3440, 1440, 3440, 1440, VideoCodecId::Hevc);
+        assert_eq!((vis_hevc_w, vis_hevc_h), (3440, 1440));
+        assert_eq!(
+            padded_surface_dimensions(vis_hevc_w, vis_hevc_h, VideoCodecId::Hevc),
+            (3440, 1440)
+        );
 
         // Friend RX 7800 XT (2560x1440)
-        let (fw_av1, fh_av1) = align_encode_dimensions(2560, 1440, 2560, 1440, VideoCodecId::Av1);
-        assert_eq!(fw_av1 % 64, 0);
-        assert_eq!(fh_av1 % 64, 0);
+        let (fw, fh) = align_encode_dimensions(2560, 1440, 2560, 1440, VideoCodecId::Av1);
+        assert_eq!((fw, fh), (2560, 1440));
+        assert_eq!(
+            padded_surface_dimensions(fw, fh, VideoCodecId::Av1),
+            (2560, 1472)
+        );
 
-        // Cousin RTX 2060 (1920x1080): exact native 1920x1080 preserved for H.264 & HEVC!
-        let (cw_264, ch_264) = align_encode_dimensions(1920, 1080, 1920, 1080, VideoCodecId::H264);
-        assert_eq!((cw_264, ch_264), (1920, 1080));
-        let (cw_av1, ch_av1) = align_encode_dimensions(1920, 1080, 1920, 1080, VideoCodecId::Av1);
-        assert_eq!(cw_av1 % 64, 0);
-        assert_eq!(ch_av1 % 64, 0);
+        // Cousin RTX 2060 (1920x1080)
+        let (cw, ch) = align_encode_dimensions(1920, 1080, 1920, 1080, VideoCodecId::H264);
+        assert_eq!((cw, ch), (1920, 1080));
+        assert_eq!(
+            padded_surface_dimensions(cw, ch, VideoCodecId::Av1),
+            (1920, 1088)
+        );
     }
 
     #[test]
@@ -3993,8 +4073,15 @@ mod tests {
         ] {
             println!("=== BENCHMARK RATE CONTROL: {rc:?} ===");
             for codec in [VideoCodecId::Av1, VideoCodecId::Hevc, VideoCodecId::H264] {
-                let (enc_w, enc_h) =
+                let (vis_w, vis_h) =
                     align_encode_dimensions(native_w, native_h, native_w, native_h, codec);
+                let (enc_w, enc_h) = padded_surface_dimensions(vis_w, vis_h, codec);
+                let dst_rect = (vis_w < enc_w || vis_h < enc_h).then(|| RECT {
+                    left: 0,
+                    top: 0,
+                    right: vis_w as i32,
+                    bottom: vis_h as i32,
+                });
                 let conv = match GpuVideoConverter::new(
                     &device,
                     &ctx,
@@ -4005,6 +4092,7 @@ mod tests {
                     60,
                     ColorConversionMode::BgraToNv12Bt709,
                     None,
+                    dst_rect,
                 ) {
                     Ok(v) => v,
                     Err(e) => {
@@ -4078,7 +4166,7 @@ mod tests {
                             max_kb
                         );
                         if rc == RateControlStrategy::PeakConstrainedVbrNoFiller {
-                            if let Ok(mut dec) = WinHwVideoDecoder::new(enc.codec, enc_w, enc_h) {
+                            if let Ok(mut dec) = WinHwVideoDecoder::new(enc.codec, vis_w, vis_h) {
                                 let t_dec = Instant::now();
                                 let mut decoded_ok = 0_u32;
                                 let mut decoded_dims = (0_u32, 0_u32);
@@ -4087,6 +4175,11 @@ mod tests {
                                     if let Ok(Some((dw, dh, rgba))) = dec.decode_packet(&p.data) {
                                         decoded_ok += 1;
                                         decoded_dims = (dw, dh);
+                                        assert_eq!(
+                                            (dw, dh),
+                                            (vis_w, vis_h),
+                                            "decoded visible dimensions must match exact user resolution!"
+                                        );
                                         if rgba.len() >= 4 && rgba[3] != 255 {
                                             alpha_ok = false;
                                         }
@@ -4269,13 +4362,14 @@ mod tests {
 
         for (idx, (label, tw, th, fps, br, codec, live_br)) in transitions.into_iter().enumerate() {
             let (ew, eh) = align_encode_dimensions(tw, th, native_w, native_h, codec);
+            let (sw, sh) = crate::padded_surface_dimensions(ew, eh, codec);
             let Ok((conv, in_view, ring)) = WinHwScreenPipeline::build_nv12_stage(
-                &device, &ctx, &desktop, native_w, native_h, ew, eh, fps,
+                &device, &ctx, &desktop, native_w, native_h, ew, eh, sw, sh, fps,
             ) else {
                 continue;
             };
             let Ok(mut enc) = MfEncoderInstance::create_best(
-                &device, &dxgi_mgr, vendor, codec, ew, eh, fps, br,
+                &device, &dxgi_mgr, vendor, codec, sw, sh, fps, br,
             ) else {
                 continue;
             };
