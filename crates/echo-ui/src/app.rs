@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Utc};
 use echo_domain::spatial::Position3D;
 use echo_media::audio::{
     list_available_microphones, list_available_output_devices, CallAudioTxSink, PeerMixParams,
@@ -46,9 +46,8 @@ use crate::message::{
 };
 use crate::session::{
     attachment_cache_dir, avatar_cache_dir, clear_saved_session, clear_workspace_cache,
-    save_audio_prefs_async, save_session, save_workspace_cache_active_conv_async,
-    save_workspace_cache_snapshot_async, unfurl_cache_dir, AudioPrefs, SavedSession,
-    DEFAULT_SERVER_URL,
+    save_session, save_workspace_cache_active_conv_async, save_workspace_cache_snapshot_async,
+    unfurl_cache_dir, SavedSession, DEFAULT_SERVER_URL,
 };
 use crate::slide_transition::{slide_transition, SlideAxis};
 use crate::spring::{DampedSpring, SpringConfig};
@@ -332,10 +331,20 @@ impl EchoApp {
             EchoUiMessage::ActiveConvLoaded(conv_id, res) => {
                 return self.handle_active_conv_loaded(&conv_id, res);
             }
+            EchoUiMessage::LoadOlderMessages(conv_id) => {
+                return self.spawn_load_older_messages(conv_id);
+            }
+            EchoUiMessage::OlderMessagesLoaded(conv_id, res) => {
+                return self.handle_older_messages_loaded(&conv_id, res);
+            }
             EchoUiMessage::ConvPrefetched(conv_id, res) => {
                 if let Ok((msgs, parts)) = res {
                     let mapped_msgs: Vec<_> = msgs.into_iter().map(dto_to_mensaje).collect();
                     let mapped_parts: Vec<_> = parts.into_iter().map(dto_to_participante).collect();
+                    self.state
+                        .has_more_older_by_conv
+                        .entry(conv_id.clone())
+                        .or_insert(mapped_msgs.len() >= 50);
                     self.state
                         .cached_messages_by_conv
                         .insert(conv_id.clone(), mapped_msgs);
@@ -790,20 +799,23 @@ impl EchoApp {
                     }
                 }
             }
-            EchoUiMessage::NetworkActionResult(res) => match res {
-                Ok(maybe_conv_id) => {
-                    self.state.status_banner = None;
-                    if let Some(cid) = maybe_conv_id {
-                        self.state.active_conversacion_id = cid;
-                        let pane_task = self.transition_to_pane(ActiveWorkspacePane::ChatFeed);
-                        return Task::batch([pane_task, self.spawn_sync_workspace()]);
+            EchoUiMessage::NetworkActionResult(res) => {
+                self.state.calendar_mutation_in_flight = false;
+                match res {
+                    Ok(maybe_conv_id) => {
+                        self.state.status_banner = None;
+                        if let Some(cid) = maybe_conv_id {
+                            self.state.active_conversacion_id = cid;
+                            let pane_task = self.transition_to_pane(ActiveWorkspacePane::ChatFeed);
+                            return Task::batch([pane_task, self.spawn_sync_workspace()]);
+                        }
+                        return self.spawn_sync_workspace();
                     }
-                    return self.spawn_sync_workspace();
+                    Err(err) => {
+                        self.state.status_banner = Some(err);
+                    }
                 }
-                Err(err) => {
-                    self.state.status_banner = Some(err);
-                }
-            },
+            }
             EchoUiMessage::UserInspectedResult(res) => match res {
                 Ok(dto) => {
                     let user = dto_to_usuario(dto);
@@ -1064,14 +1076,18 @@ impl EchoApp {
             }
             EchoUiMessage::OpenCallVideoFullscreen(target) => {
                 if let crate::state::CallFullscreenTarget::RemoteScreen(ref uid) = target {
-                    let entry = self
-                        .state
-                        .remote_screen_tiles
-                        .entry(uid.clone())
-                        .or_default();
+                    let entry = self.state.ensure_remote_screen_tile(uid);
                     entry.is_watching = true;
                     entry.watch_spring.set_target(1.0);
                     entry.last_bootstrap_pli_at = Some(Instant::now());
+                    let saved_vol = entry.audio_volume_pct;
+                    let saved_muted = entry.audio_muted;
+                    self.state
+                        .audio_engine
+                        .set_remote_screen_audio_volume(uid, saved_vol);
+                    self.state
+                        .audio_engine
+                        .set_remote_screen_audio_muted(uid, saved_muted);
                     if let Some(ref p2p) = self.state.p2p {
                         p2p.set_watching_remote_screen(uid, true);
                         if !self.state.remote_screen_frames.contains_key(uid) {
@@ -1731,6 +1747,25 @@ impl EchoApp {
                         self.state.sending_flight = None;
                     }
                 }
+                // Automatic lazy history pagination: when the user scrolls near the top of the
+                // chat feed, seamlessly fetch the next 60 older messages from the server!
+                if clamped_max > 60.0
+                    && new_y <= 140.0
+                    && self.state.active_cluster_filter.is_none()
+                    && self.state.chat_msg_search_query.trim().is_empty()
+                    && self.state.loading_older_conv.is_none()
+                {
+                    let conv_id = self.state.active_conversacion_id.clone();
+                    if self
+                        .state
+                        .has_more_older_by_conv
+                        .get(&conv_id)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        return self.spawn_load_older_messages(conv_id);
+                    }
+                }
             }
             EchoUiMessage::StartChatAutoScroll(origin) => {
                 if self.state.chat_autoscroll_active {
@@ -1956,14 +1991,18 @@ impl EchoApp {
                 self.close_context_menu_animated();
             }
             EchoUiMessage::WatchRemoteScreen(uid) => {
-                let entry = self
-                    .state
-                    .remote_screen_tiles
-                    .entry(uid.clone())
-                    .or_default();
+                let entry = self.state.ensure_remote_screen_tile(&uid);
                 entry.is_watching = true;
                 entry.watch_spring.set_target(1.0);
                 entry.last_bootstrap_pli_at = Some(Instant::now());
+                let saved_vol = entry.audio_volume_pct;
+                let saved_muted = entry.audio_muted;
+                self.state
+                    .audio_engine
+                    .set_remote_screen_audio_volume(&uid, saved_vol);
+                self.state
+                    .audio_engine
+                    .set_remote_screen_audio_muted(&uid, saved_muted);
                 self.state.last_animation_instant = None;
                 if let Some(ref p2p) = self.state.p2p {
                     p2p.set_watching_remote_screen(&uid, true);
@@ -1998,37 +2037,46 @@ impl EchoApp {
                 self.state.sync_remote_decoder_resolutions();
             }
             EchoUiMessage::ToggleRemoteScreenAudioMute(uid) => {
-                let entry = self
-                    .state
-                    .remote_screen_tiles
-                    .entry(uid.clone())
-                    .or_default();
+                let entry = self.state.ensure_remote_screen_tile(&uid);
                 entry.audio_muted = !entry.audio_muted;
                 let muted = entry.audio_muted;
                 self.state
+                    .peer_audio_prefs
+                    .entry(uid.clone())
+                    .or_default()
+                    .stream_muted = muted;
+                self.state
                     .audio_engine
                     .set_remote_screen_audio_muted(&uid, muted);
+                self.state.persist_audio_prefs();
             }
             EchoUiMessage::SetRemoteScreenAudioVolume {
                 user_id,
                 volume_pct,
             } => {
                 let clamped = volume_pct.clamp(0.0, 200.0);
-                let entry = self
-                    .state
-                    .remote_screen_tiles
-                    .entry(user_id.clone())
-                    .or_default();
-                entry.audio_volume_pct = clamped;
-                if clamped > 0.5 && entry.audio_muted {
-                    entry.audio_muted = false;
+                let (unmuted_now, final_muted) = {
+                    let entry = self.state.ensure_remote_screen_tile(&user_id);
+                    entry.audio_volume_pct = clamped;
+                    let mut unmuted = false;
+                    if clamped > 0.5 && entry.audio_muted {
+                        entry.audio_muted = false;
+                        unmuted = true;
+                    }
+                    (unmuted, entry.audio_muted)
+                };
+                if unmuted_now {
                     self.state
                         .audio_engine
                         .set_remote_screen_audio_muted(&user_id, false);
                 }
+                let pref = self.state.peer_audio_prefs.entry(user_id.clone()).or_default();
+                pref.stream_volume_pct = clamped;
+                pref.stream_muted = final_muted;
                 self.state
                     .audio_engine
                     .set_remote_screen_audio_volume(&user_id, clamped);
+                self.state.persist_audio_prefs();
             }
             EchoUiMessage::RemoteScreenPreviewBlurReady {
                 user_id,
@@ -2801,6 +2849,124 @@ impl EchoApp {
         }
     }
 
+    fn spawn_load_older_messages(&mut self, conv_id: String) -> Task<EchoUiMessage> {
+        if !self.state.is_authenticated
+            || conv_id.is_empty()
+            || self.state.loading_older_conv.is_some()
+        {
+            return Task::none();
+        }
+        let oldest_id = if conv_id == self.state.active_conversacion_id {
+            self.state
+                .mensajes
+                .iter()
+                .find(|m| !m.id.starts_with("optimistic_"))
+                .map(|m| m.id.clone())
+        } else {
+            self.state
+                .cached_messages_by_conv
+                .get(&conv_id)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|m| !m.id.starts_with("optimistic_"))
+                        .map(|m| m.id.clone())
+                })
+        };
+        let Some(before_id) = oldest_id else {
+            self.state.has_more_older_by_conv.insert(conv_id, false);
+            return Task::none();
+        };
+        self.state.loading_older_conv = Some(conv_id.clone());
+        let api = self.state.api.clone();
+        let conv_cb = conv_id.clone();
+        Task::perform(
+            async move {
+                api.list_messages_paged(&conv_id, None, None, Some(&before_id), Some(60), None)
+                    .await
+            },
+            move |res| EchoUiMessage::OlderMessagesLoaded(conv_cb.clone(), res),
+        )
+    }
+
+    fn handle_older_messages_loaded(
+        &mut self,
+        conv_id: &str,
+        res: Result<Vec<echo_net::protocol::MensajeDto>, String>,
+    ) -> Task<EchoUiMessage> {
+        if self.state.loading_older_conv.as_deref() == Some(conv_id) {
+            self.state.loading_older_conv = None;
+        }
+        let Ok(older_dtos) = res else {
+            return Task::none();
+        };
+        let fetched_count = older_dtos.len();
+        if fetched_count < 60 {
+            self.state
+                .has_more_older_by_conv
+                .insert(conv_id.to_owned(), false);
+        }
+        if older_dtos.is_empty() {
+            return Task::none();
+        }
+        let mapped_older: Vec<MensajeDetail> =
+            older_dtos.into_iter().map(dto_to_mensaje).collect();
+
+        if let Some(cached) = self.state.cached_messages_by_conv.get_mut(conv_id) {
+            let mut merged = Vec::with_capacity(mapped_older.len() + cached.len());
+            for m in &mapped_older {
+                if !cached.iter().any(|e| e.id == m.id) {
+                    merged.push(m.clone());
+                }
+            }
+            merged.append(cached);
+            *cached = merged;
+        }
+
+        if conv_id != self.state.active_conversacion_id {
+            return Task::none();
+        }
+
+        let mut added = 0_usize;
+        let mut merged = Vec::with_capacity(mapped_older.len() + self.state.mensajes.len());
+        for m in mapped_older {
+            if !self.state.mensajes.iter().any(|e| e.id == m.id) {
+                merged.push(m);
+                added += 1;
+            }
+        }
+        if added == 0 {
+            self.state
+                .has_more_older_by_conv
+                .insert(conv_id.to_owned(), false);
+            return Task::none();
+        }
+        merged.append(&mut self.state.mensajes);
+        self.state.mensajes = merged;
+
+        // Rebuild cluster tags & known users cleanly with the prepended history
+        let mut clusters = BTreeSet::new();
+        for m in &self.state.mensajes {
+            for tag in &m.etiquetas_cluster {
+                clusters.insert(tag.clone());
+            }
+        }
+        self.state.available_clusters = clusters.into_iter().collect();
+        self.state.rebuild_known_users();
+
+        // Keep viewport anchored near what the user was reading so prepending older history
+        // doesn't snap back to y=0 and chain-load the entire database automatically.
+        #[allow(clippy::cast_precision_loss)]
+        let keep_y = self.state.viewport.scroll_offset_px + (added as f32 * 58.0);
+        let mut tasks = vec![scrollable::scroll_to(
+            self.state.chat_scroll_id.clone(),
+            scrollable::AbsoluteOffset { x: 0.0, y: keep_y },
+        )];
+        for url in self.state.uncached_avatar_urls() {
+            tasks.push(spawn_download_avatar(self.state.api.clone(), url));
+        }
+        Task::batch(tasks)
+    }
+
     fn handle_active_conv_loaded(
         &mut self,
         conv_id: &str,
@@ -2826,10 +2992,47 @@ impl EchoApp {
         let mapped_msgs: Vec<_> = msgs.into_iter().map(dto_to_mensaje).collect();
         let mapped_parts: Vec<_> = parts.into_iter().map(dto_to_participante).collect();
         if self.state.active_cluster_filter.is_none() {
+            let initial_has_more = mapped_msgs.len() >= 50;
+            self.state
+                .has_more_older_by_conv
+                .entry(conv_id.to_owned())
+                .or_insert(initial_has_more);
+        }
+
+        // Preserve any already-loaded older paginated history when a background refresh brings
+        // only the newest recent page for the SAME conversation!
+        let merge_with_existing = |existing: &[MensajeDetail], fresh: Vec<MensajeDetail>| {
+            if existing.is_empty() || fresh.is_empty() {
+                return fresh;
+            }
+            let first_fresh_id = fresh[0].id.as_str();
+            if let Some(split_idx) = existing.iter().position(|m| m.id == first_fresh_id) {
+                if split_idx > 0 {
+                    let mut combined = Vec::with_capacity(split_idx + fresh.len());
+                    combined.extend_from_slice(&existing[..split_idx]);
+                    combined.extend(fresh);
+                    return combined;
+                }
+            }
+            fresh
+        };
+
+        let merged_for_cache = if self.state.active_cluster_filter.is_none() {
+            let merged = self
+                .state
+                .cached_messages_by_conv
+                .get(conv_id)
+                .map_or_else(
+                    || mapped_msgs.clone(),
+                    |prev| merge_with_existing(prev, mapped_msgs.clone()),
+                );
             self.state
                 .cached_messages_by_conv
-                .insert(conv_id.to_owned(), mapped_msgs.clone());
-        }
+                .insert(conv_id.to_owned(), merged.clone());
+            merged
+        } else {
+            mapped_msgs
+        };
         self.state
             .cached_participants_by_conv
             .insert(conv_id.to_owned(), mapped_parts.clone());
@@ -2841,7 +3044,11 @@ impl EchoApp {
             return Task::none();
         }
 
-        let mut mapped_msgs = mapped_msgs;
+        let mut mapped_msgs = if self.state.active_cluster_filter.is_none() {
+            merge_with_existing(&self.state.mensajes, merged_for_cache)
+        } else {
+            merged_for_cache
+        };
         // Preserve any optimistically-inserted local messages still awaiting HTTP confirmation,
         // or smoothly remap an active send-flight's message ID if the server copy already arrived.
         let pending_optimistics: Vec<MensajeDetail> = self
@@ -3440,11 +3647,7 @@ impl EchoApp {
                             if let Some((w, h, rgba)) = decode_jpeg_to_rgba(&jpeg_bytes) {
                                 let preview = LiveVideoFrame::from_rgba(w, h, rgba.clone());
                                 let is_new = !self.state.remote_screen_tiles.contains_key(&user_id);
-                                let entry = self
-                                    .state
-                                    .remote_screen_tiles
-                                    .entry(user_id.clone())
-                                    .or_default();
+                                let entry = self.state.ensure_remote_screen_tile(&user_id);
                                 entry.preview_frame = Some(preview);
                                 entry.preview_seq = entry.preview_seq.wrapping_add(1);
                                 let seq = entry.preview_seq;
@@ -3577,6 +3780,16 @@ impl EchoApp {
             }
             WsPacket::NewMessage { mensaje } => {
                 let detail = dto_to_mensaje(mensaje);
+                // If this message belongs to a newly joined group not yet in our sidebar list,
+                // immediately trigger a workspace sync so the group appears right away!
+                if !self
+                    .state
+                    .conversaciones
+                    .iter()
+                    .any(|c| c.id == detail.id_conversacion)
+                {
+                    *need_sync = true;
+                }
                 // Trigger native Windows desktop notification + custom 1.1s WAV chime when chat
                 // is NOT muted and user is NOT actively focused on this exact chat conversation.
                 let is_incoming = detail.id_autor != self.state.local_user.id;
@@ -4148,10 +4361,7 @@ impl EchoApp {
                     }
                     if is_sharing_screen {
                         let is_new = !self.state.remote_screen_tiles.contains_key(&user_id);
-                        self.state
-                            .remote_screen_tiles
-                            .entry(user_id.clone())
-                            .or_default();
+                        let _ = self.state.ensure_remote_screen_tile(&user_id);
                         if is_new {
                             self.state.sync_mosaic_tile_targets();
                         }
@@ -4173,6 +4383,8 @@ impl EchoApp {
                             self.state.sync_mosaic_tile_targets();
                         }
                     }
+                    // Immediately update 3D binaural HRTF audio when a remote peer moves!
+                    self.refresh_audio_mixer_gains();
                 }
             }
             WsPacket::MessageDeleted {
@@ -4191,6 +4403,17 @@ impl EchoApp {
                 expira_en,
                 ..
             } => {
+                if action == "kick"
+                    && self.state.call_context_conv_id() == conversacion_id
+                    && !matches!(self.state.call_phase, CallSessionPhase::Idle)
+                    && target_user_id != self.state.local_user.id
+                {
+                    let secs = duration_secs.unwrap_or(10).clamp(1, 30);
+                    self.state.call_kick_cooldowns.insert(
+                        target_user_id.clone(),
+                        Instant::now() + Duration::from_secs(secs),
+                    );
+                }
                 if target_user_id == self.state.local_user.id {
                     match action.as_str() {
                         "kick" => {
@@ -4956,30 +5179,65 @@ impl EchoApp {
         let mut mix_map = HashMap::new();
 
         if is_3d {
-            /// Extra 3D spatial presence compensation so 3D calls feel rich and loud at every point
-            /// on the radar (even at max 21.2 m corner-to-corner distance) while preserving depth.
-            const SPATIAL_3D_PRESENCE_BOOST: f32 = 1.20;
+            /// Crisp close-range 3D presence boost so nearby friends sound loud & clear, while
+            /// realistic inverse-distance attenuation + true binaural HRTF (ITD, head-shadow LPF,
+            /// rear-pinna cue, and subtle distant room cue) create genuine 360° depth!
+            const SPATIAL_3D_NEAR_BOOST: f32 = 1.12;
             for (peer, cue) in self.state.compute_active_binaural_cues() {
                 let vol = if self.state.locally_muted_peers.contains(&peer.user_id) {
                     0.0
                 } else {
                     (peer.volume_pct / 100.0).clamp(0.0, 2.0)
                         * VOICE_RX_BASELINE_GAIN
-                        * SPATIAL_3D_PRESENCE_BOOST
+                        * SPATIAL_3D_NEAR_BOOST
                 };
-                // Natural HRTF head-shadow pan (85% separation preserves unmistakable L/R direction
-                // without leaving the opposite headphone ear completely dead or dropping loudness).
-                let pan = cue.azimuth_radians.sin().clamp(-1.0, 1.0) * 0.85;
-                // Keep a generous 0.45 distance floor so maximum corner separation (~21.2 m)
-                // clearly feels farther away yet remains 100% loud and intelligible!
-                let atten = cue.gain_attenuation.clamp(0.45, 1.0);
-                let left_gain = (1.0 - pan).sqrt() * atten * vol;
-                let right_gain = (1.0 + pan).sqrt() * atten * vol;
+                let sin_az = cue.azimuth_radians.sin().clamp(-1.0, 1.0);
+                let cos_az = cue.azimuth_radians.cos().clamp(-1.0, 1.0);
+
+                // Realistic near-vs-far dynamic range across the 21.2 m radar:
+                // <= 1.8 m = 1.00 (loud & clear), 6 m = ~0.34, opposite corners (21.2 m) = 0.10 (-20 dB)!
+                let dist_atten = cue.gain_attenuation.clamp(0.10, 1.0);
+
+                // Front-vs-behind pinna cue: sounds behind the listener (+Z, cos_az < 0) experience
+                // outer-ear high-frequency shadowing (down to ~3.6 kHz) & subtle -1.5 dB presence dip.
+                let behind_factor = (-cos_az).max(0.0).powf(1.2);
+                let pinna_gain = 1.0 - 0.16 * behind_factor;
+                let pinna_cutoff_hz = 20_000.0 - 16_400.0 * behind_factor;
+
+                // Strong binaural ILD panning (~12 dB contralateral shadow at ±90°!)
+                // combined with Woodworth ITD microsecond delay in RemotePeerStream!
+                let pan = sin_az * 0.91;
+                let left_ild = ((1.0 - pan).max(0.06)).powf(0.62);
+                let right_ild = ((1.0 + pan).max(0.06)).powf(0.62);
+
+                let total_atten = dist_atten * pinna_gain * vol;
+                let left_gain = left_ild * total_atten;
+                let right_gain = right_ild * total_atten;
+
+                // Contralateral head-shadow low-pass filter: far ear rolls off down to ~1.7 kHz at ±90°
+                let head_shadow_l_hz = 20_000.0 - 18_300.0 * sin_az.max(0.0);
+                let head_shadow_r_hz = 20_000.0 - 18_300.0 * (-sin_az).max(0.0);
+                let lp_cutoff_l_hz = head_shadow_l_hz
+                    .min(pinna_cutoff_hz)
+                    .min(cue.air_absorption_cutoff_hz)
+                    .clamp(1_400.0, 20_000.0);
+                let lp_cutoff_r_hz = head_shadow_r_hz
+                    .min(pinna_cutoff_hz)
+                    .min(cue.air_absorption_cutoff_hz)
+                    .clamp(1_400.0, 20_000.0);
+
+                // Distance-scaled subtle early reflections (0% when close, ~16% across the room)
+                let room_send = ((cue.distance_m - 2.0) / 14.0).clamp(0.0, 1.0) * 0.16;
+
                 mix_map.insert(
                     peer.user_id.clone(),
                     PeerMixParams {
                         left_gain,
                         right_gain,
+                        itd_seconds: cue.itd_seconds,
+                        lp_cutoff_l_hz,
+                        lp_cutoff_r_hz,
+                        room_send,
                     },
                 );
             }
@@ -4998,6 +5256,10 @@ impl EchoApp {
                     PeerMixParams {
                         left_gain: vol,
                         right_gain: vol,
+                        itd_seconds: 0.0,
+                        lp_cutoff_l_hz: 20_000.0,
+                        lp_cutoff_r_hz: 20_000.0,
+                        room_send: 0.0,
                     },
                 );
             }
@@ -6047,10 +6309,12 @@ impl EchoApp {
                 if user_id == self.state.local_user.id {
                     self.state.mic_volume_pct = clamped;
                     self.state.audio_engine.set_mic_gain_pct(clamped);
-                    save_audio_prefs_async(AudioPrefs {
-                        mic_volume_pct: clamped,
-                        noise_suppression_enabled: self.state.noise_suppression_enabled,
-                    });
+                } else {
+                    self.state
+                        .peer_audio_prefs
+                        .entry(user_id.clone())
+                        .or_default()
+                        .voice_volume_pct = clamped;
                 }
                 if let Some(peer) = self
                     .state
@@ -6060,6 +6324,7 @@ impl EchoApp {
                 {
                     peer.volume_pct = clamped;
                 }
+                self.state.persist_audio_prefs();
                 self.refresh_audio_mixer_gains();
             }
             EchoUiMessage::ToggleNoiseSuppression => {
@@ -6067,20 +6332,33 @@ impl EchoApp {
                 self.state
                     .audio_engine
                     .set_noise_suppression_enabled(self.state.noise_suppression_enabled);
-                save_audio_prefs_async(AudioPrefs {
-                    mic_volume_pct: self.state.mic_volume_pct,
-                    noise_suppression_enabled: self.state.noise_suppression_enabled,
-                });
+                self.state.persist_audio_prefs();
             }
             EchoUiMessage::MoveSpatialAvatarTo { x, z } => {
                 self.state.ensure_local_call_participant();
                 self.set_local_avatar_position(x, z);
+                // Update local binaural 3D HRTF audio IMMEDIATELY on every mouse pixel (0 ms lag!),
+                // while coalescing WS network broadcasts to ~25 Hz (40 ms) so fast sweeps never trip
+                // server WS rate limits and final drag release always flushes cleanly.
+                self.refresh_audio_mixer_gains();
+                let should_send = self
+                    .state
+                    .last_call_state_broadcast_at
+                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(40));
+                if should_send {
+                    self.state.last_call_state_broadcast_at = Some(Instant::now());
+                    self.broadcast_local_call_state();
+                }
+            }
+            EchoUiMessage::FlushSpatialAvatarPosition => {
+                self.state.last_call_state_broadcast_at = Some(Instant::now());
                 self.broadcast_local_call_state();
                 self.refresh_audio_mixer_gains();
             }
             EchoUiMessage::NudgeSpatialAvatar { dx, dz } => {
                 self.state.ensure_local_call_participant();
                 self.nudge_local_avatar(dx, dz);
+                self.state.last_call_state_broadcast_at = Some(Instant::now());
                 self.broadcast_local_call_state();
                 self.refresh_audio_mixer_gains();
             }
@@ -6133,15 +6411,29 @@ impl EchoApp {
                 self.broadcast_local_call_state();
             }
             EchoUiMessage::ToggleLocalMutePeer(uid) => {
-                if self.state.locally_muted_peers.contains(&uid) {
+                let now_muted = if self.state.locally_muted_peers.contains(&uid) {
                     self.state.locally_muted_peers.remove(&uid);
+                    false
                 } else {
-                    self.state.locally_muted_peers.insert(uid);
-                }
+                    self.state.locally_muted_peers.insert(uid.clone());
+                    true
+                };
+                self.state
+                    .peer_audio_prefs
+                    .entry(uid)
+                    .or_default()
+                    .voice_muted = now_muted;
+                self.state.persist_audio_prefs();
                 self.refresh_audio_mixer_gains();
             }
             EchoUiMessage::KickFromCall(target_id) => {
+                if self.state.kick_cooldown_remaining_secs(&target_id).is_some() {
+                    return Task::none();
+                }
                 self.close_context_menu_animated();
+                self.state
+                    .call_kick_cooldowns
+                    .insert(target_id.clone(), Instant::now() + Duration::from_secs(10));
                 self.send_call_moderation_ws(&target_id, "kick");
             }
             EchoUiMessage::RemoteMuteCallParticipant { user_id, muted } => {
@@ -6437,6 +6729,9 @@ impl EchoApp {
                 }
             }
             EchoUiMessage::CreateWeeklyScheduleSubmitted => {
+                if !self.try_begin_calendar_mutation() {
+                    return Task::none();
+                }
                 let api = self.state.api.clone();
                 return Task::perform(
                     async move {
@@ -6449,6 +6744,9 @@ impl EchoApp {
                 );
             }
             EchoUiMessage::SaveActiveWeeklySchedule => {
+                if !self.try_begin_calendar_mutation() {
+                    return Task::none();
+                }
                 let ordered_days: Vec<&str> = ["L", "M", "X", "J", "V", "S", "D"]
                     .into_iter()
                     .filter(|c| self.state.horario_days_set.contains(*c))
@@ -6483,6 +6781,9 @@ impl EchoApp {
                     self.state.status_banner = Some(
                         "No hay ningún horario recurrente añadido para eliminar.".to_owned(),
                     );
+                    return Task::none();
+                }
+                if !self.try_begin_calendar_mutation() {
                     return Task::none();
                 }
                 self.state.selected_horario_id.clear();
@@ -6568,6 +6869,13 @@ impl EchoApp {
                     );
                     return Task::none();
                 }
+                if let Some(conflict) = self.state.busy_date_conflict_reason(&start, &end) {
+                    self.state.status_banner = Some(conflict);
+                    return Task::none();
+                }
+                if !self.try_begin_calendar_mutation() {
+                    return Task::none();
+                }
                 let api = self.state.api.clone();
                 self.state.busy_reason_input.clear();
                 return Task::perform(
@@ -6579,6 +6887,9 @@ impl EchoApp {
                 );
             }
             EchoUiMessage::DeleteBusyDate(busy_id) => {
+                if !self.try_begin_calendar_mutation() {
+                    return Task::none();
+                }
                 let api = self.state.api.clone();
                 return Task::perform(
                     async move {
@@ -6602,6 +6913,24 @@ impl EchoApp {
     // =========================================================================
     // HELPERS
     // =========================================================================
+
+    /// Anti-spam gate for calendar mutations: prevents concurrent overlapping HTTP requests and
+    /// ignores rapid duplicate clicks within a 650 ms window.
+    fn try_begin_calendar_mutation(&mut self) -> bool {
+        if self.state.calendar_mutation_in_flight {
+            return false;
+        }
+        if self
+            .state
+            .last_calendar_mutation_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(650))
+        {
+            return false;
+        }
+        self.state.calendar_mutation_in_flight = true;
+        self.state.last_calendar_mutation_at = Some(Instant::now());
+        true
+    }
 
     /// Keeps `state.now` and `state.server_today` synchronized to the exact second so
     /// crossing `23:59:59 -> 00:00:00` while viewing the calendar immediately rolls over to the
@@ -7353,7 +7682,7 @@ impl EchoApp {
             autor_id_publico: self.state.local_user.id_publico.clone(),
             id_conversacion: conv_id.clone(),
             contenido: caption.clone(),
-            fecha_envio: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            fecha_envio: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             id_mensaje_respondido: reply_to.clone(),
             respuesta_autor_nombre: reply_author,
             respuesta_contenido_preview: reply_preview,

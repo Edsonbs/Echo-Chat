@@ -59,6 +59,9 @@ struct ActiveCallRoom {
     conversacion_id: String,
     participants: HashMap<String, CallParticipantSummaryDto>,
     rejected_by: HashSet<String>,
+    /// Authoritative 10-second per-target kick cooldown (`target_user_id -> expiry`) so a kicked
+    /// participant who rejoins cannot be immediately re-kicked until 10 s have elapsed.
+    kick_cooldowns: HashMap<String, Instant>,
     started_multi_at: Option<Instant>,
     peak_participants: usize,
     initiator_id: String,
@@ -214,6 +217,32 @@ impl WsHub {
         Some(room.to_dto())
     }
 
+    /// Authoritatively enforces a 10-second cooldown per kicked `target_user_id` inside `conv_id`'s
+    /// active call room. Returns `Ok(())` and arms the 10 s timer if allowed, or `Err(rem_secs)` if
+    /// the target was kicked less than 10 seconds ago.
+    pub async fn try_acquire_kick_cooldown(
+        &self,
+        conv_id: &str,
+        target_user_id: &str,
+    ) -> Result<(), u64> {
+        const KICK_COOLDOWN: Duration = Duration::from_secs(10);
+        let mut rooms = self.call_rooms.write().await;
+        let Some(room) = rooms.get_mut(conv_id) else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        room.kick_cooldowns.retain(|_, exp| *exp > now);
+        if let Some(&expiry) = room.kick_cooldowns.get(target_user_id) {
+            let rem_ms = expiry.saturating_duration_since(now).as_millis();
+            #[allow(clippy::cast_possible_truncation)]
+            let rem_secs = ((rem_ms + 999) / 1000).max(1) as u64;
+            return Err(rem_secs);
+        }
+        room.kick_cooldowns
+            .insert(target_user_id.to_owned(), now + KICK_COOLDOWN);
+        Ok(())
+    }
+
     /// Creates or refreshes a ringing call room, OR atomically merges the caller into the single
     /// authoritative live room for `conv_id` so **two separate calls can NEVER exist in one conversation**.
     #[allow(clippy::too_many_arguments)]
@@ -295,6 +324,7 @@ impl WsHub {
             conversacion_id: conv_id.to_owned(),
             participants,
             rejected_by: HashSet::new(),
+            kick_cooldowns: HashMap::new(),
             started_multi_at: None,
             peak_participants: 1,
             initiator_id: caller_id.to_owned(),
@@ -410,6 +440,7 @@ impl WsHub {
                 conversacion_id: conv_id.to_owned(),
                 participants: HashMap::new(),
                 rejected_by: HashSet::new(),
+                kick_cooldowns: HashMap::new(),
                 started_multi_at: None,
                 peak_participants: 0,
                 initiator_id: uid.clone(),
@@ -1422,6 +1453,14 @@ async fn process_client_ws_packet(
                 return;
             }
             let is_kick = action == "kick";
+            if is_kick
+                && hub
+                    .try_acquire_kick_cooldown(&conversacion_id, &target_user_id)
+                    .await
+                    .is_err()
+            {
+                return;
+            }
             let members = db.list_participant_ids(&conversacion_id).await;
             let verified = WsPacket::CallModeration {
                 call_id,
@@ -1429,7 +1468,7 @@ async fn process_client_ws_packet(
                 actor_id: actor_id.to_owned(),
                 target_user_id: target_user_id.clone(),
                 action,
-                duration_secs: None,
+                duration_secs: if is_kick { Some(10) } else { None },
                 expira_en: None,
             };
             hub.broadcast_to_users(&members, None, &verified).await;

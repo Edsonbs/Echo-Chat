@@ -1,24 +1,28 @@
 //! Dynamic, locale-aware Spanish timestamp parsing and relative formatting
 //! for sidebar conversation previews, chat message bubbles, and day separators.
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, Weekday};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
 
-/// Parses a stored SQLite timestamp (`YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DD HH:MM`,
-/// RFC 3339, or `YYYY-MM-DD`) into a local [`NaiveDateTime`].
+/// Parses a stored server UTC timestamp (`YYYY-MM-DD HH:MM:SS`, `YYYY-MM-DD HH:MM`,
+/// RFC 3339, or calendar date `YYYY-MM-DD`) into the user's exact OS local [`NaiveDateTime`].
+///
+/// Server timestamps are stored in canonical UTC (`YYYY-MM-DD HH:MM:SS` or RFC 3339).
+/// Converting explicitly via `Utc -> Local` guarantees messages, call logs, and sidebar
+/// previews always match the user's local system clock regardless of server timezone or DST.
 #[must_use]
 pub fn parse_local_datetime(raw: &str) -> Option<NaiveDateTime> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
-        return Some(dt);
-    }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M") {
-        return Some(dt);
-    }
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&Local).naive_local());
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        return Some(Utc.from_utc_datetime(&dt).with_timezone(&Local).naive_local());
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M") {
+        return Some(Utc.from_utc_datetime(&dt).with_timezone(&Local).naive_local());
     }
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         return date.and_hms_opt(0, 0, 0);

@@ -120,9 +120,9 @@ impl Default for RoomAcoustics {
     fn default() -> Self {
         Self {
             preset: AcousticPreset::ObsidianLounge,
-            reference_distance_m: 3.0,
-            max_distance_m: 35.0,
-            rolloff_factor: 0.28,
+            reference_distance_m: 1.8,
+            max_distance_m: 26.0,
+            rolloff_factor: 0.85,
         }
     }
 }

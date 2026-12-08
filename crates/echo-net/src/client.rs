@@ -273,15 +273,44 @@ impl EchoApiClient {
         tag: Option<&str>,
         q: Option<&str>,
     ) -> Result<Vec<MensajeDto>, String> {
+        self.list_messages_paged(conv_id, tag, q, None, Some(50), Some(3))
+            .await
+    }
+
+    /// Lists paginated messages in a conversation:
+    /// - Initial load (`before_id = None`): recent `since_days` (default 3 days) or latest `limit` messages.
+    /// - Older history load (`before_id = Some(oldest_id)`): next `limit` older messages before that cursor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on network or permission failure.
+    pub async fn list_messages_paged(
+        &self,
+        conv_id: &str,
+        tag: Option<&str>,
+        q: Option<&str>,
+        before_id: Option<&str>,
+        limit: Option<u32>,
+        since_days: Option<u32>,
+    ) -> Result<Vec<MensajeDto>, String> {
         let auth = self.auth_header()?;
         let url = format!("{}/api/v1/conversations/{conv_id}/messages", self.base_url);
         let mut req = self.http.get(url).header("Authorization", auth);
-        let mut params: Vec<(&str, &str)> = Vec::new();
+        let mut params: Vec<(&str, String)> = Vec::new();
         if let Some(t) = tag {
-            params.push(("tag", t));
+            params.push(("tag", t.to_owned()));
         }
         if let Some(query) = q.filter(|s| !s.trim().is_empty()) {
-            params.push(("q", query));
+            params.push(("q", query.to_owned()));
+        }
+        if let Some(bid) = before_id.filter(|s| !s.trim().is_empty()) {
+            params.push(("before_id", bid.to_owned()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        if let Some(days) = since_days {
+            params.push(("since_days", days.to_string()));
         }
         if !params.is_empty() {
             req = req.query(&params);

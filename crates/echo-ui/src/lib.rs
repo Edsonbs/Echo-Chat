@@ -133,31 +133,44 @@ mod tests {
     #[test]
     fn dynamic_relative_timestamps_format_accurately() {
         use crate::time_fmt::{format_day_separator, format_message_time, format_sidebar_timestamp};
-        use chrono::{Local, NaiveDate, TimeZone};
+        use chrono::{Local, NaiveDate, TimeZone, Utc};
 
         let now = Local
             .with_ymd_and_hms(2026, 11, 25, 14, 30, 0)
             .single()
             .unwrap_or_else(Local::now);
+        let to_utc_str = |y: i32, m: u32, d: u32, h: u32, min: u32, s: u32| {
+            Local
+                .with_ymd_and_hms(y, m, d, h, min, s)
+                .single()
+                .map_or_else(
+                    || format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{s:02}"),
+                    |dt| dt.with_timezone(&Utc).format("%Y-%m-%d %H:%M:%S").to_string(),
+                )
+        };
 
         assert_eq!(format_sidebar_timestamp(None, now), "");
+        let same_day_utc = to_utc_str(2026, 11, 25, 13, 45, 0);
         assert_eq!(
-            format_sidebar_timestamp(Some("2026-11-25 13:45:00"), now),
+            format_sidebar_timestamp(Some(&same_day_utc), now),
             "13:45"
         );
+        let yest_utc = to_utc_str(2026, 11, 24, 20, 10, 0);
         assert_eq!(
-            format_sidebar_timestamp(Some("2026-11-24 20:10:00"), now),
+            format_sidebar_timestamp(Some(&yest_utc), now),
             "Ayer"
         );
+        let older_utc = to_utc_str(2026, 11, 18, 19, 58, 42);
         assert_eq!(
-            format_sidebar_timestamp(Some("2026-11-18 19:58:00"), now),
+            format_sidebar_timestamp(Some(&older_utc), now),
             "18 nov"
         );
+        let prev_year_utc = to_utc_str(2025, 10, 15, 18, 30, 0);
         assert_eq!(
-            format_sidebar_timestamp(Some("2025-10-15 18:30:00"), now),
+            format_sidebar_timestamp(Some(&prev_year_utc), now),
             "15/10/2025"
         );
-        assert_eq!(format_message_time("2026-11-18 19:58:42"), "19:58");
+        assert_eq!(format_message_time(&older_utc), "19:58");
 
         if let Some(d_today) = NaiveDate::from_ymd_opt(2026, 11, 25) {
             assert_eq!(format_day_separator(d_today, now), "HOY");
@@ -481,5 +494,79 @@ mod tests {
         assert!(build_circular_avatar_handle(&corrupt_path).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn calendar_busy_overlap_detection_and_peer_audio_prefs_roundtrip() {
+        use crate::session::{AudioPrefs, PeerAudioPref};
+        use crate::state::EchoUiState;
+        use echo_storage::models::{FechaOcupadaDetail, HorarioSemanalRecord};
+
+        let mut state = EchoUiState::new_boot();
+        state.local_user.id = "u_me".to_owned();
+
+        // Add an existing specific busy block (Monday 2027-01-04 11:00..13:00)
+        state.fechas_ocupadas.push(FechaOcupadaDetail {
+            id: "occ_1".to_owned(),
+            id_usuario: "u_me".to_owned(),
+            usuario_nombre: "Me".to_owned(),
+            fecha_inicio: "2027-01-04 11:00".to_owned(),
+            fecha_fin: "2027-01-04 13:00".to_owned(),
+            motivo: Some("Médico".to_owned()),
+        });
+        // Add a recurring weekly schedule (Mon..Fri 15:00..18:00)
+        state.horarios_semanales.push(HorarioSemanalRecord {
+            id: "hor_1".to_owned(),
+            id_usuario: "u_me".to_owned(),
+            usuario_nombre: "Me".to_owned(),
+            nombre_horario: "Trabajo".to_owned(),
+            dias_semana: "L,M,X,J,V".to_owned(),
+            hora_inicio: "15:00".to_owned(),
+            hora_fin: "18:00".to_owned(),
+        });
+
+        // Exact duplicate / partial overlap against specific event -> blocked
+        assert!(state
+            .busy_date_conflict_reason("2027-01-04 11:00", "2027-01-04 13:00")
+            .is_some());
+        assert!(state
+            .busy_date_conflict_reason("2027-01-04 12:30", "2027-01-04 14:00")
+            .is_some());
+        // Overlap against recurring weekly schedule on Monday -> blocked
+        let rec_err = state
+            .busy_date_conflict_reason("2027-01-04 14:00", "2027-01-04 16:00")
+            .expect("should detect weekly schedule conflict");
+        assert!(rec_err.contains("Trabajo"));
+        // End <= Start -> blocked
+        assert!(state
+            .busy_date_conflict_reason("2027-01-04 10:00", "2027-01-04 09:00")
+            .is_some());
+        // Adjacent non-overlapping slot (13:00..15:00) -> allowed!
+        assert!(state
+            .busy_date_conflict_reason("2027-01-04 13:00", "2027-01-04 15:00")
+            .is_none());
+        // Saturday (not in L..V) at 16:00 -> allowed!
+        assert!(state
+            .busy_date_conflict_reason("2027-01-09 15:30", "2027-01-09 17:30")
+            .is_none());
+
+        // Verify per-user & per-stream audio prefs serialize/deserialize losslessly
+        let mut prefs = AudioPrefs::default();
+        prefs.peer_prefs.insert(
+            "u_friend".to_owned(),
+            PeerAudioPref {
+                voice_volume_pct: 145.0,
+                voice_muted: false,
+                stream_volume_pct: 35.0,
+                stream_muted: true,
+            },
+        );
+        let json = serde_json::to_string(&prefs).expect("serialize audio prefs");
+        let parsed: AudioPrefs = serde_json::from_str(&json).expect("deserialize audio prefs");
+        let p = parsed.peer_prefs.get("u_friend").expect("peer pref kept");
+        assert!((p.voice_volume_pct - 145.0).abs() < 1e-4);
+        assert!(!p.voice_muted);
+        assert!((p.stream_volume_pct - 35.0).abs() < 1e-4);
+        assert!(p.stream_muted);
     }
 }

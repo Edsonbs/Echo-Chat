@@ -171,18 +171,36 @@ fn render_module1_weekly_schedules(state: &EchoUiState) -> Element<'_, EchoUiMes
         );
     }
 
+    let cal_busy = state.calendar_mutation_in_flight;
+
     tabs_row = tabs_row.push(
         button(
             row![
-                Icon::Plus.view(12.0, ACCENT_EMERALD_SYNC),
+                Icon::Plus.view(
+                    12.0,
+                    if cal_busy {
+                        TEXT_ZINC_500
+                    } else {
+                        ACCENT_EMERALD_SYNC
+                    }
+                ),
                 Space::with_width(4),
-                text("Nueva Pestaña de Horario").size(11),
+                text(if cal_busy {
+                    "Guardando..."
+                } else {
+                    "Nueva Pestaña de Horario"
+                })
+                .size(11),
             ]
             .align_y(Alignment::Center),
         )
         .padding([5, 10])
-        .style(emerald_pill_button_style)
-        .on_press(EchoUiMessage::CreateWeeklyScheduleSubmitted),
+        .style(if cal_busy {
+            subtle_pill_button_style_fn
+        } else {
+            emerald_pill_button_style
+        })
+        .on_press_maybe((!cal_busy).then_some(EchoUiMessage::CreateWeeklyScheduleSubmitted)),
     );
 
     let mut day_buttons = row![text("Días activos:").size(11).color(TEXT_MUTED)]
@@ -224,21 +242,43 @@ fn render_module1_weekly_schedules(state: &EchoUiState) -> Element<'_, EchoUiMes
             .style(floating_input_style),
         button(
             row![
-                Icon::Check.view(12.0, Color::WHITE),
+                Icon::Check.view(12.0, if cal_busy { TEXT_ZINC_500 } else { Color::WHITE }),
                 Space::with_width(4),
-                text("Guardar Horario").size(11),
+                text(if cal_busy {
+                    "Guardando..."
+                } else {
+                    "Guardar Horario"
+                })
+                .size(11),
             ]
             .align_y(Alignment::Center)
         )
         .padding([6, 12])
-        .style(primary_pill_button_style)
-        .on_press(EchoUiMessage::SaveActiveWeeklySchedule),
-        button(Icon::Trash.view(13.0, ACCENT_CRIMSON))
-            .padding([6, 10])
-            .style(danger_pill_button_style)
-            .on_press(EchoUiMessage::DeleteWeeklySchedule(
+        .style(if cal_busy {
+            subtle_pill_button_style_fn
+        } else {
+            primary_pill_button_style
+        })
+        .on_press_maybe((!cal_busy).then_some(EchoUiMessage::SaveActiveWeeklySchedule)),
+        button(Icon::Trash.view(
+            13.0,
+            if cal_busy {
+                TEXT_ZINC_500
+            } else {
+                ACCENT_CRIMSON
+            }
+        ))
+        .padding([6, 10])
+        .style(if cal_busy {
+            subtle_pill_button_style_fn
+        } else {
+            danger_pill_button_style
+        })
+        .on_press_maybe(
+            (!cal_busy).then_some(EchoUiMessage::DeleteWeeklySchedule(
                 state.selected_horario_id.clone()
-            )),
+            ))
+        ),
     ]
     .spacing(6)
     .align_y(Alignment::Center)
@@ -383,36 +423,47 @@ fn render_module2_monthly_calendar_and_busy_form(
         .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
         .is_some_and(|d| d < state.server_today);
     let block_add_past = selected_day_is_past || input_day_is_past;
+    let conflict_reason = if block_add_past {
+        None
+    } else {
+        state.busy_date_conflict_reason(&state.busy_start_input, &state.busy_end_input)
+    };
+    let in_flight = state.calendar_mutation_in_flight;
+    let disable_occupy = block_add_past || in_flight || conflict_reason.is_some();
+    let occupy_label = if in_flight {
+        "Guardando..."
+    } else if block_add_past {
+        "Día pasado"
+    } else if conflict_reason.is_some() {
+        "Ya ocupado"
+    } else {
+        "Ocupar"
+    };
 
     let occupy_btn = button(
         row![
             Icon::Plus.view(
                 12.0,
-                if block_add_past {
+                if disable_occupy {
                     TEXT_ZINC_500
                 } else {
                     Color::WHITE
                 }
             ),
             Space::with_width(4),
-            text(if block_add_past {
-                "Día pasado"
-            } else {
-                "Ocupar"
-            })
-            .size(11),
+            text(occupy_label).size(11),
         ]
         .align_y(Alignment::Center),
     )
     .padding([6, 12])
-    .style(if block_add_past {
+    .style(if disable_occupy {
         subtle_pill_button_style_fn
     } else {
         primary_pill_button_style
     })
-    .on_press_maybe((!block_add_past).then_some(EchoUiMessage::AddBusyDateSubmitted));
+    .on_press_maybe((!disable_occupy).then_some(EchoUiMessage::AddBusyDateSubmitted));
 
-    let add_busy_bar: Element<'_, EchoUiMessage> = if stacked {
+    let add_busy_inputs: Element<'_, EchoUiMessage> = if stacked {
         column![
             row![all_day_btn, start_in, end_in]
                 .spacing(6)
@@ -428,6 +479,17 @@ fn render_module2_monthly_calendar_and_busy_form(
             .spacing(6)
             .align_y(Alignment::Center)
             .into()
+    };
+
+    let add_busy_bar: Element<'_, EchoUiMessage> = if let Some(reason) = conflict_reason {
+        column![
+            add_busy_inputs,
+            text(reason).size(10).color(ACCENT_HARMONIC_AMBER),
+        ]
+        .spacing(4)
+        .into()
+    } else {
+        add_busy_inputs
     };
 
     let mut busy_items_row = row![].spacing(6);
@@ -448,10 +510,19 @@ fn render_module2_monthly_calendar_and_busy_form(
                     .size(10)
                     .color(TEXT_MUTED),
                     Space::with_width(4),
-                    button(Icon::Close.view(10.0, ACCENT_CRIMSON))
-                        .padding([1, 4])
-                        .style(ghost_text_button_style)
-                        .on_press(EchoUiMessage::DeleteBusyDate(item.id.clone())),
+                    button(Icon::Close.view(
+                        10.0,
+                        if in_flight {
+                            TEXT_ZINC_500
+                        } else {
+                            ACCENT_CRIMSON
+                        }
+                    ))
+                    .padding([1, 4])
+                    .style(ghost_text_button_style)
+                    .on_press_maybe(
+                        (!in_flight).then_some(EchoUiMessage::DeleteBusyDate(item.id.clone()))
+                    ),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -682,11 +753,23 @@ fn render_module3_hourly_group_breakdown(
             .align_y(Alignment::Center);
 
             if let Some(busy_id) = ev.busy_id {
+                let cal_busy = state.calendar_mutation_in_flight;
                 card_row = card_row.push(
-                    button(Icon::Trash.view(13.0, ACCENT_CRIMSON))
-                        .padding([5, 8])
-                        .style(danger_pill_button_style)
-                        .on_press(EchoUiMessage::DeleteBusyDate(busy_id)),
+                    button(Icon::Trash.view(
+                        13.0,
+                        if cal_busy {
+                            TEXT_ZINC_500
+                        } else {
+                            ACCENT_CRIMSON
+                        }
+                    ))
+                    .padding([5, 8])
+                    .style(if cal_busy {
+                        subtle_pill_button_style_fn
+                    } else {
+                        danger_pill_button_style
+                    })
+                    .on_press_maybe((!cal_busy).then_some(EchoUiMessage::DeleteBusyDate(busy_id))),
                 );
             }
 

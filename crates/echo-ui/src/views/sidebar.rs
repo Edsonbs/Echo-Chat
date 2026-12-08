@@ -819,6 +819,9 @@ fn render_conversation_cards(
 }
 
 fn format_sidebar_preview(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("GROUP_EVENT|") {
+        return rest.to_owned();
+    }
     if let Some(rest) = raw.strip_prefix("CALL_LOG|") {
         let secs = rest
             .split('|')

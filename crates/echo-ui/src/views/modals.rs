@@ -1406,9 +1406,10 @@ fn render_remote_stream_context_menu<'a>(
     display_name: &str,
 ) -> Element<'a, EchoUiMessage> {
     let tile_st = state.remote_screen_tiles.get(user_id);
+    let saved_pref = state.peer_audio_prefs.get(user_id).copied().unwrap_or_default();
     let is_watching = tile_st.is_some_and(|t| t.is_watching);
-    let audio_muted = tile_st.is_some_and(|t| t.audio_muted);
-    let volume_pct = tile_st.map_or(100.0, |t| t.audio_volume_pct);
+    let audio_muted = tile_st.map_or(saved_pref.stream_muted, |t| t.audio_muted);
+    let volume_pct = tile_st.map_or(saved_pref.stream_volume_pct, |t| t.audio_volume_pct);
     let uid_vol = user_id.to_owned();
     let uid_mute = user_id.to_owned();
     let uid_watch = user_id.to_owned();
@@ -1744,15 +1745,34 @@ fn render_call_participant_context_menu<'a>(
     ]
     .spacing(6);
 
-    // 3. Kick from call (ANY group member can kick target; target can rejoin immediately)
+    // 3. Kick from call (ANY group member can kick target; 10-second per-target cooldown prevents instant re-kick)
     if is_group {
         col = col.push(horizontal_rule(1).style(subtle_rule_style));
-        col = col.push(context_menu_item(
-            Icon::PhoneOff,
-            ACCENT_HARMONIC_AMBER,
-            "Echar de la llamada",
-            EchoUiMessage::KickFromCall(user_id.to_owned()),
-        ));
+        if let Some(rem_secs) = state.kick_cooldown_remaining_secs(user_id) {
+            col = col.push(
+                button(
+                    row![
+                        Icon::PhoneOff.view(13.0, TEXT_ZINC_500),
+                        Space::with_width(8),
+                        text(format!("Echar de la llamada ({rem_secs} s)"))
+                            .size(12)
+                            .color(TEXT_ZINC_500),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(ghost_text_button_style)
+                .on_press_maybe(None),
+            );
+        } else {
+            col = col.push(context_menu_item(
+                Icon::PhoneOff,
+                ACCENT_HARMONIC_AMBER,
+                "Echar de la llamada",
+                EchoUiMessage::KickFromCall(user_id.to_owned()),
+            ));
+        }
     }
 
     // 4. Remote Mute & Remote Deafen (Admin & Owner ONLY — admins CAN mutually mute/deafen each other!)

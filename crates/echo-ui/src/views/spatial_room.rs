@@ -2865,7 +2865,13 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                *is_dragging = false;
+                if *is_dragging {
+                    *is_dragging = false;
+                    return (
+                        canvas::event::Status::Captured,
+                        Some(EchoUiMessage::FlushSpatialAvatarPosition),
+                    );
+                }
             }
             _ => {}
         }

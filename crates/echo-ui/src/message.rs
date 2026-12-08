@@ -358,6 +358,9 @@ pub enum EchoUiMessage {
         z: f32,
     },
 
+    /// Flushes the final 3D spatial avatar position over WebSocket upon releasing the radar drag.
+    FlushSpatialAvatarPosition,
+
     /// Nudges the local user's avatar inside the 3D Spatial Room by `(dx, dz)` meters.
     NudgeSpatialAvatar {
         /// Horizontal step in meters.
@@ -569,6 +572,10 @@ pub enum EchoUiMessage {
     WorkspaceSynced(Result<WorkspaceSnapshotDto, String>),
     /// Callback with loaded messages and participants for the active conversation.
     ActiveConvLoaded(String, Result<(Vec<MensajeDto>, Vec<ParticipanteDto>), String>),
+    /// Requests the next older page of messages for `conversacion_id` when scrolling to top.
+    LoadOlderMessages(String),
+    /// Callback with older paginated messages prepended into `conversacion_id`.
+    OlderMessagesLoaded(String, Result<Vec<MensajeDto>, String>),
     /// Callback after sending a message over the network.
     MessageSentResult(Result<MensajeDto, String>),
     /// Callback confirming an optimistically inserted text message sent over the network.

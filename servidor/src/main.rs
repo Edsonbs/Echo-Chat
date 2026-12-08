@@ -990,16 +990,26 @@ async fn add_member(
     Json(req): Json<MemberActionRequest>,
 ) -> Result<StatusCode, ApiError> {
     let (_token, user) = authenticate_request(&state, &headers, addr).await?;
-    state
+    let alert_msg = state
         .db
         .add_member_authorized(&user.id, &conv_id, &req.user_id)
         .await?;
     let members = state.db.list_participant_ids(&conv_id).await;
+    // Broadcast the group join alert message AND an immediate workspace sync to ALL members
+    // (including the newly added user!) so the group appears instantaneously in their sidebar.
     state
         .hub
         .broadcast_to_users(
             &members,
-            Some(&user.id),
+            None,
+            &WsPacket::NewMessage { mensaje: alert_msg },
+        )
+        .await;
+    state
+        .hub
+        .broadcast_to_users(
+            &members,
+            None,
             &WsPacket::SyncRequired {
                 reason: "member_added".to_owned(),
             },
@@ -1150,6 +1160,9 @@ async fn lift_member_timeout(
 struct MessageQuery {
     tag: Option<String>,
     q: Option<String>,
+    before_id: Option<String>,
+    limit: Option<i64>,
+    since_days: Option<i64>,
 }
 
 async fn list_messages(
@@ -1167,6 +1180,9 @@ async fn list_messages(
             &conv_id,
             query.tag.as_deref(),
             query.q.as_deref(),
+            query.before_id.as_deref(),
+            query.limit,
+            query.since_days,
         )
         .await?;
     Ok(Json(list))
@@ -1934,5 +1950,30 @@ mod tests {
             .await
             .expect("av2");
         assert_eq!(prev2.as_deref(), Some("/api/v1/avatars/av_pg_1.png"));
+    }
+
+    #[test]
+    fn ws_hub_enforces_ten_second_per_target_kick_cooldown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let hub = WsHub::default();
+            hub.record_call_join("conv_kick", "u_owner").await;
+            hub.record_call_join("conv_kick", "u_target").await;
+            hub.record_call_join("conv_kick", "u_other").await;
+
+            // First kick against u_target succeeds and arms 10 s cooldown.
+            assert!(hub.try_acquire_kick_cooldown("conv_kick", "u_target").await.is_ok());
+            // Immediate second kick against same u_target is rejected with remaining seconds (1..=10).
+            let rem = hub
+                .try_acquire_kick_cooldown("conv_kick", "u_target")
+                .await
+                .expect_err("second kick inside 10s window must fail");
+            assert!((1..=10).contains(&rem));
+            // Kicking a DIFFERENT target user in the same call succeeds immediately!
+            assert!(hub.try_acquire_kick_cooldown("conv_kick", "u_other").await.is_ok());
+        });
     }
 }

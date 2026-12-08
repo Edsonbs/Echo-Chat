@@ -2,7 +2,9 @@
 //! instant-boot workspace snapshot cache (`workspace_cache.json`),
 //! and local image cache directories for profile avatars and downloaded inline media.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use echo_net::protocol::{MensajeDto, ParticipanteDto, UsuarioDto, WorkspaceSnapshotDto};
 use serde::{Deserialize, Serialize};
@@ -79,6 +81,34 @@ pub fn unfurl_cache_dir() -> PathBuf {
     dir
 }
 
+/// Per-remote-user call audio preferences persisted across calls and app restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PeerAudioPref {
+    /// Remote user voice volume percentage (`0.0..=200.0`, default `100.0`).
+    #[serde(default = "default_mic_volume_pct")]
+    pub voice_volume_pct: f32,
+    /// Whether this remote user is muted locally ("Silenciar para mí").
+    #[serde(default)]
+    pub voice_muted: bool,
+    /// Remote user screen-share stream audio volume percentage (`0.0..=200.0`, default `100.0`).
+    #[serde(default = "default_mic_volume_pct")]
+    pub stream_volume_pct: f32,
+    /// Whether this remote user's screen-share stream audio is muted.
+    #[serde(default)]
+    pub stream_muted: bool,
+}
+
+impl Default for PeerAudioPref {
+    fn default() -> Self {
+        Self {
+            voice_volume_pct: default_mic_volume_pct(),
+            voice_muted: false,
+            stream_volume_pct: default_mic_volume_pct(),
+            stream_muted: false,
+        }
+    }
+}
+
 /// Saved local audio preferences persisted across restarts (`%LOCALAPPDATA%\EchoChat\audio_prefs.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioPrefs {
@@ -88,6 +118,9 @@ pub struct AudioPrefs {
     /// Whether intelligent neural noise suppression (RNNoise GRU) is enabled (`true` by default).
     #[serde(default = "default_noise_suppression_enabled")]
     pub noise_suppression_enabled: bool,
+    /// Saved per-user call voice & screen-share audio settings (`user_id -> PeerAudioPref`).
+    #[serde(default)]
+    pub peer_prefs: HashMap<String, PeerAudioPref>,
 }
 
 const fn default_mic_volume_pct() -> f32 {
@@ -103,9 +136,12 @@ impl Default for AudioPrefs {
         Self {
             mic_volume_pct: default_mic_volume_pct(),
             noise_suppression_enabled: default_noise_suppression_enabled(),
+            peer_prefs: HashMap::new(),
         }
     }
 }
+
+static AUDIO_PREFS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 fn session_file_path() -> PathBuf {
     app_data_dir().join("session.json")
@@ -119,7 +155,7 @@ fn audio_prefs_file_path() -> PathBuf {
     app_data_dir().join("audio_prefs.json")
 }
 
-/// Loads persisted local audio preferences (`mic_volume_pct`), falling back to defaults cleanly.
+/// Loads persisted local & per-user call audio preferences, falling back to defaults cleanly.
 #[must_use]
 pub fn load_audio_prefs() -> AudioPrefs {
     let Ok(raw) = std::fs::read_to_string(audio_prefs_file_path()) else {
@@ -131,16 +167,36 @@ pub fn load_audio_prefs() -> AudioPrefs {
     } else {
         prefs.mic_volume_pct = prefs.mic_volume_pct.clamp(0.0, 200.0);
     }
+    for p in prefs.peer_prefs.values_mut() {
+        p.voice_volume_pct = if p.voice_volume_pct.is_finite() {
+            p.voice_volume_pct.clamp(0.0, 200.0)
+        } else {
+            100.0
+        };
+        p.stream_volume_pct = if p.stream_volume_pct.is_finite() {
+            p.stream_volume_pct.clamp(0.0, 200.0)
+        } else {
+            100.0
+        };
+    }
     prefs
 }
 
-/// Persists local audio preferences on a detached background thread (zero UI stutter while dragging slider).
+/// Persists local & per-user audio preferences atomically on a background thread (zero UI stutter).
 pub fn save_audio_prefs_async(prefs: AudioPrefs) {
     let _ = std::thread::Builder::new()
         .name("echo-audio-prefs".to_owned())
         .spawn(move || {
+            let _guard = AUDIO_PREFS_WRITE_LOCK.lock();
             if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-                let _ = std::fs::write(audio_prefs_file_path(), json);
+                let target = audio_prefs_file_path();
+                let tmp = target.with_extension("json.tmp");
+                if std::fs::write(&tmp, &json).is_ok() {
+                    if std::fs::rename(&tmp, &target).is_err() {
+                        let _ = std::fs::write(&target, json);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
             }
         });
 }

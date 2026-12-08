@@ -375,6 +375,9 @@ impl MensajeDetail {
     /// Returns human-readable plain text for previews and clipboard copy.
     #[must_use]
     pub fn plain_text_display(&self) -> String {
+        if let Some(rest) = self.contenido.strip_prefix("GROUP_EVENT|") {
+            return rest.to_owned();
+        }
         if let Some(att) = self.parsed_attachment() {
             if let Some((dur, sr, bits, _)) = att.voice_note_meta() {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

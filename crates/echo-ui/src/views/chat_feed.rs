@@ -230,6 +230,54 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
             .padding([16, 0]),
         );
     } else {
+        // Pagination header at the top of the feed when older history exists on the server
+        let show_load_older = state.active_cluster_filter.is_none()
+            && state.chat_msg_search_query.trim().is_empty()
+            && state
+                .has_more_older_by_conv
+                .get(&state.active_conversacion_id)
+                .copied()
+                .unwrap_or(false);
+        if show_load_older {
+            let is_loading = state.loading_older_conv.as_deref()
+                == Some(state.active_conversacion_id.as_str());
+            let conv_id_older = state.active_conversacion_id.clone();
+            let older_pill: Element<'_, EchoUiMessage> = if is_loading {
+                container(
+                    text("Cargando mensajes anteriores...")
+                        .size(11)
+                        .color(TEXT_MUTED),
+                )
+                .padding([5, 14])
+                .clip(true)
+                .style(today_separator_pill_style)
+                .into()
+            } else {
+                button(
+                    row![
+                        Icon::Clock.view(11.0, ACCENT_RESONANCE_CYAN),
+                        Space::with_width(6),
+                        text("Cargar mensajes más antiguos")
+                            .size(11)
+                            .color(TEXT_PRIMARY),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 14])
+                .style(subtle_pill_button_style(false))
+                .on_press(EchoUiMessage::LoadOlderMessages(conv_id_older))
+                .into()
+            };
+            messages_col = messages_col.push(
+                row![
+                    Space::with_width(Length::Fill),
+                    older_pill,
+                    Space::with_width(Length::Fill),
+                ]
+                .padding([4, 0]),
+            );
+        }
+
         let mut last_date = None;
         for msg in visible_msgs {
             let msg_date = message_calendar_date(&msg.fecha_envio);
@@ -690,16 +738,20 @@ fn render_conversation_header(
         };
 
         let unified_join_btn = button(
-            row![
-                live_dot,
-                Space::with_width(6),
-                Icon::Phone.view(icon_sz - 2.0, icon_color),
-                Space::with_width(6),
-                text(label)
-                    .size(if metrics.ultra_compact_header { 12 } else { 13 })
-                    .color(icon_color)
-                    .wrapping(text::Wrapping::None),
-            ]
+            container(
+                row![
+                    live_dot,
+                    Space::with_width(6),
+                    Icon::Phone.view(icon_sz - 2.0, icon_color),
+                    Space::with_width(6),
+                    text(label)
+                        .size(if metrics.ultra_compact_header { 12 } else { 13 })
+                        .color(icon_color)
+                        .wrapping(text::Wrapping::None),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fill)
             .align_y(Alignment::Center),
         )
         .height(Length::Fixed(btn_sz))
@@ -779,6 +831,47 @@ fn render_message_row<'a>(
     metrics: ResponsiveMetrics,
     flight_t: Option<f32>,
 ) -> Element<'a, EchoUiMessage> {
+    if let Some(rest) = msg.contenido.strip_prefix("GROUP_EVENT|") {
+        let time_label = format_message_time(&msg.fecha_envio);
+        return row![
+            Space::with_width(Length::Fill),
+            container(
+                row![
+                    container(Icon::Users.view(12.0, ACCENT_RESONANCE_CYAN))
+                        .width(Length::Fixed(24.0))
+                        .height(Length::Fixed(24.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .clip(true)
+                        .style(|_| container::Style {
+                            background: Some(iced::Background::Color(composite_over(
+                                ISLAND_SURFACE,
+                                ACCENT_RESONANCE_CYAN,
+                                0.16,
+                            ))),
+                            border: iced::Border {
+                                color: composite_over(ISLAND_SURFACE, ACCENT_RESONANCE_CYAN, 0.38),
+                                width: 1.0,
+                                radius: 12.0.into(),
+                            },
+                            ..container::Style::default()
+                        }),
+                    Space::with_width(8),
+                    text(rest).size(12).color(TEXT_PRIMARY),
+                    Space::with_width(8),
+                    text(time_label).size(10).color(TEXT_ZINC_500),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 14])
+            .clip(true)
+            .style(today_separator_pill_style),
+            Space::with_width(Length::Fill),
+        ]
+        .padding([4, 0])
+        .into();
+    }
+
     if let Some(rest) = msg.contenido.strip_prefix("CALL_LOG|") {
         let mut parts = rest.split('|');
         let secs = parts

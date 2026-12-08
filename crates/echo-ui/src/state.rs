@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, Weekday};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use echo_domain::ids::RoomId;
 use echo_domain::spatial::{
     compute_binaural_cue, BinauralCue, ListenerOrientation, Position3D, RoomAcoustics,
@@ -44,7 +44,8 @@ use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EditableResolutionA
 use crate::mosaic_layout::compute_mosaic_grid_slots;
 use crate::responsive::ResponsiveMetrics;
 use crate::session::{
-    app_data_dir, load_audio_prefs, load_saved_session, load_workspace_cache, DEFAULT_SERVER_URL,
+    app_data_dir, load_audio_prefs, load_saved_session, load_workspace_cache,
+    save_audio_prefs_async, AudioPrefs, PeerAudioPref, DEFAULT_SERVER_URL,
 };
 use crate::spring::{DampedSpring, SpringConfig};
 use crate::updater::{just_updated_from_version, AppUpdateState, CURRENT_VERSION};
@@ -1902,6 +1903,10 @@ pub struct EchoUiState {
     pub busy_end_input: String,
     /// Busy block reason input.
     pub busy_reason_input: String,
+    /// `true` while a calendar create/update/delete HTTP mutation is in flight (prevents spam).
+    pub calendar_mutation_in_flight: bool,
+    /// Last time a calendar mutation was dispatched (anti-spam debounce cooldown).
+    pub last_calendar_mutation_at: Option<Instant>,
     /// Sidebar smooth collapse/expand spring.
     pub sidebar_spring: DampedSpring,
     /// Inspector/drawer spring.
@@ -2185,6 +2190,8 @@ pub struct EchoUiState {
     /// Monotonic instant when the active `IncomingRinging` call invite was last refreshed by the caller
     /// (auto-clears ghost incoming calls after 18 s if the caller crashed before hanging up).
     pub incoming_ring_last_seen_at: Option<Instant>,
+    /// Monotonic instant when local 3D avatar position was last broadcast over WS (coalesces fast drag).
+    pub last_call_state_broadcast_at: Option<Instant>,
     /// Tracks automatic P2P UDP offer retries (`peer_user_id -> (last_sent_at, attempts)`) for unverified peers.
     pub p2p_offer_retries: HashMap<String, (Instant, u8)>,
     /// Cooldown per remote peer for echoing back `P2pOffer` replies (prevents offer storms while guaranteeing recovery).
@@ -2197,6 +2204,15 @@ pub struct EchoUiState {
     pub solo_active_since: Option<Instant>,
     /// Peer user IDs muted ONLY locally ("Silenciar para mí") on this client.
     pub locally_muted_peers: HashSet<String>,
+    /// Persisted per-user call voice & screen-share audio settings (`user_id -> PeerAudioPref`),
+    /// preserved across calls and app restarts!
+    pub peer_audio_prefs: HashMap<String, PeerAudioPref>,
+    /// Per-target 10-second kick cooldown deadlines in the active call (`target_user_id -> expiry`).
+    pub call_kick_cooldowns: HashMap<String, Instant>,
+    /// Per-conversation flag indicating older message history may still exist on the server.
+    pub has_more_older_by_conv: HashMap<String, bool>,
+    /// Conversation ID currently fetching an older page of message history (prevents duplicate loads).
+    pub loading_older_conv: Option<String>,
     /// Selected 10-level discrete timeout slider index (`0..=9`).
     pub timeout_slider_level: u8,
     /// Active group temporary timeouts synced from `echo-server`.
@@ -2303,6 +2319,7 @@ impl EchoUiState {
         let audio_prefs = load_audio_prefs();
         let mic_volume_pct = audio_prefs.mic_volume_pct.clamp(0.0, 200.0);
         let noise_suppression_enabled = audio_prefs.noise_suppression_enabled;
+        let peer_audio_prefs = audio_prefs.peer_prefs;
         let audio_engine = AudioEngineHandle::start();
         audio_engine.set_mic_gain_pct(mic_volume_pct);
         audio_engine.set_noise_suppression_enabled(noise_suppression_enabled);
@@ -2430,6 +2447,8 @@ impl EchoUiState {
             busy_start_input: format!("{today_date} 11:00"),
             busy_end_input: format!("{today_date} 13:00"),
             busy_reason_input: "Cita / Evento".to_owned(),
+            calendar_mutation_in_flight: false,
+            last_calendar_mutation_at: None,
             sidebar_spring: DampedSpring::new(1.0, SpringConfig::SIDEBAR_GLIDE),
             inspector_spring: DampedSpring::new(0.0, SpringConfig::SNAPPY_DRAWER),
             modal_spring: DampedSpring::new(0.0, SpringConfig::HERO_MORPH),
@@ -2574,11 +2593,16 @@ impl EchoUiState {
             outgoing_ring_started_at: None,
             outgoing_last_invite_at: None,
             incoming_ring_last_seen_at: None,
+            last_call_state_broadcast_at: None,
             p2p_offer_retries: HashMap::new(),
             p2p_offer_last_replied_at: HashMap::new(),
             active_calls_by_conv: HashMap::new(),
             solo_active_since: None,
             locally_muted_peers: HashSet::new(),
+            peer_audio_prefs,
+            call_kick_cooldowns: HashMap::new(),
+            has_more_older_by_conv: HashMap::new(),
+            loading_older_conv: None,
             timeout_slider_level: 0,
             active_timeouts: Vec::new(),
             timeouts_synced_at: Instant::now(),
@@ -3170,6 +3194,7 @@ impl EchoUiState {
         self.p2p_offer_last_replied_at.clear();
         self.solo_active_since = None;
         self.locally_muted_peers.clear();
+        self.call_kick_cooldowns.clear();
         self.call_phase = CallSessionPhase::Idle;
         self.sync_mosaic_tile_targets();
     }
@@ -3200,6 +3225,58 @@ impl EchoUiState {
                 };
                 self.remote_video_decoder.set_stream_max_width(uid, cap);
             }
+        }
+    }
+
+    /// Persists local mic gain, noise suppression, and all per-user call voice & stream audio
+    /// preferences atomically to `%LOCALAPPDATA%\EchoChat\audio_prefs.json`.
+    pub fn persist_audio_prefs(&self) {
+        save_audio_prefs_async(AudioPrefs {
+            mic_volume_pct: self.mic_volume_pct,
+            noise_suppression_enabled: self.noise_suppression_enabled,
+            peer_prefs: self.peer_audio_prefs.clone(),
+        });
+    }
+
+    /// Returns a mutable reference to `user_id`'s remote screen-share tile state, hydrating its
+    /// saved per-user stream volume (`0%..=200%`) and mute flag from `peer_audio_prefs` on creation
+    /// and synchronizing both to `AudioEngineHandle`.
+    pub fn ensure_remote_screen_tile(&mut self, user_id: &str) -> &mut RemoteScreenTileState {
+        let saved = self
+            .peer_audio_prefs
+            .get(user_id)
+            .copied()
+            .unwrap_or_default();
+        let is_new = !self.remote_screen_tiles.contains_key(user_id);
+        let entry = self
+            .remote_screen_tiles
+            .entry(user_id.to_owned())
+            .or_insert_with(|| RemoteScreenTileState {
+                audio_muted: saved.stream_muted,
+                audio_volume_pct: saved.stream_volume_pct.clamp(0.0, 200.0),
+                ..RemoteScreenTileState::default()
+            });
+        if is_new {
+            self.audio_engine
+                .set_remote_screen_audio_volume(user_id, entry.audio_volume_pct);
+            self.audio_engine
+                .set_remote_screen_audio_muted(user_id, entry.audio_muted);
+        }
+        entry
+    }
+
+    /// Returns remaining whole seconds (`1..=10`) of the kick cooldown for `user_id` in the active
+    /// call, or `None` once the 10-second cooldown has elapsed (or if never kicked).
+    #[must_use]
+    pub fn kick_cooldown_remaining_secs(&self, user_id: &str) -> Option<u64> {
+        let deadline = self.call_kick_cooldowns.get(user_id).copied()?;
+        let now = Instant::now();
+        if deadline <= now {
+            None
+        } else {
+            let rem_ms = deadline.duration_since(now).as_millis();
+            #[allow(clippy::cast_possible_truncation)]
+            Some(((rem_ms + 999) / 1000).max(1) as u64)
         }
     }
 
@@ -3311,6 +3388,16 @@ impl EchoUiState {
                 existing.color_hex = av.to_owned();
             }
         } else {
+            let saved = self
+                .peer_audio_prefs
+                .get(user_id)
+                .copied()
+                .unwrap_or_default();
+            if saved.voice_muted {
+                self.locally_muted_peers.insert(user_id.to_owned());
+            } else {
+                self.locally_muted_peers.remove(user_id);
+            }
             #[allow(clippy::cast_precision_loss)]
             let idx = self.spatial_avatars.len() as f32;
             let angle = idx * 1.65;
@@ -3331,7 +3418,7 @@ impl EchoUiState {
                 is_deafened: false,
                 has_camera: false,
                 is_sharing_screen: false,
-                volume_pct: 100.0,
+                volume_pct: saved.voice_volume_pct.clamp(0.0, 200.0),
             });
             self.sync_mosaic_tile_targets();
         }
@@ -3667,6 +3754,104 @@ impl EchoUiState {
             day,
             &members,
         )
+    }
+
+    /// Checks whether a proposed `[start_raw, end_raw]` busy range is invalid or overlaps any
+    /// existing specific busy date (`FECHAS_OCUPADAS`) or recurring weekly schedule
+    /// (`HORARIOS_SEMANALES`) owned by the local user. Returns a Spanish explanation if blocked.
+    #[must_use]
+    pub fn busy_date_conflict_reason(&self, start_raw: &str, end_raw: &str) -> Option<String> {
+        let new_start = parse_calendar_dt_client(start_raw, false)?;
+        let new_end = parse_calendar_dt_client(end_raw, true)?;
+
+        if new_end <= new_start {
+            return Some("La hora de fin debe ser posterior a la de inicio.".to_owned());
+        }
+        if (new_end.date() - new_start.date()).num_days() > 365 {
+            return Some("Un evento ocupado no puede superar 365 días seguidos.".to_owned());
+        }
+
+        let uid = self.local_user.id.as_str();
+
+        // 1) Check overlaps against existing specific busy blocks.
+        for item in self.fechas_ocupadas.iter().filter(|f| f.id_usuario == uid) {
+            if let (Some(ex_start), Some(ex_end)) = (
+                parse_calendar_dt_client(&item.fecha_inicio, false),
+                parse_calendar_dt_client(&item.fecha_fin, true),
+            ) {
+                if new_start < ex_end && ex_start < new_end {
+                    let label = item
+                        .motivo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("otro evento");
+                    return Some(format!(
+                        "Esa fecha y franja ya está ocupada ({label})."
+                    ));
+                }
+            }
+        }
+
+        // 2) Check overlaps against recurring weekly schedules.
+        let own_schedules: Vec<_> = self
+            .horarios_semanales
+            .iter()
+            .filter(|h| h.id_usuario == uid)
+            .collect();
+        if !own_schedules.is_empty() {
+            let end_of_day = NaiveTime::from_hms_opt(23, 59, 59).unwrap_or(NaiveTime::MIN);
+            let mut cur_day = new_start.date();
+            let last_day = new_end.date();
+            while cur_day <= last_day {
+                let day_start = if cur_day == new_start.date() {
+                    new_start.time()
+                } else {
+                    NaiveTime::MIN
+                };
+                let day_end = if cur_day == last_day {
+                    new_end.time()
+                } else {
+                    end_of_day
+                };
+                if day_end > day_start {
+                    let code = Self::day_of_week_code(
+                        cur_day.year(),
+                        cur_day.month(),
+                        cur_day.day(),
+                    );
+                    for h in &own_schedules {
+                        if !h.includes_day(code) {
+                            continue;
+                        }
+                        if let (Some(hs), Some(he)) = (
+                            parse_hhmm_client(&h.hora_inicio),
+                            parse_hhmm_client(&h.hora_fin),
+                        ) {
+                            let overlaps = if he > hs {
+                                day_start < he && hs < day_end
+                            } else if he < hs {
+                                day_start < he || day_end > hs
+                            } else {
+                                false
+                            };
+                            if overlaps {
+                                return Some(format!(
+                                    "Ya ocupado por tu horario recurrente '{}'.",
+                                    h.nombre_horario.trim()
+                                ));
+                            }
+                        }
+                    }
+                }
+                let Some(next_day) = cur_day.succ_opt() else {
+                    break;
+                };
+                cur_day = next_day;
+            }
+        }
+
+        None
     }
 
     /// Computes exact minute-merged traffic-light availability (`Free` / `Partial` / `Full`)
@@ -4061,8 +4246,7 @@ impl EchoUiState {
         if msg.id_autor != self.local_user.id || msg.is_deleted_tombstone() {
             return false;
         }
-        let Ok(sent_dt) = NaiveDateTime::parse_from_str(msg.fecha_envio.trim(), "%Y-%m-%d %H:%M:%S")
-        else {
+        let Some(sent_dt) = crate::time_fmt::parse_local_datetime(&msg.fecha_envio) else {
             return false;
         };
         let elapsed_secs = (Local::now().naive_local() - sent_dt).num_seconds();
@@ -4443,6 +4627,31 @@ pub fn classify_day_busy_intervals(
         free_minutes,
         has_specific_event,
     }
+}
+
+fn parse_calendar_dt_client(raw: &str, default_end_of_day: bool) -> Option<NaiveDateTime> {
+    let clean = raw.trim();
+    if let Ok(dt) = NaiveDateTime::parse_from_str(clean, "%Y-%m-%d %H:%M") {
+        return Some(dt);
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(clean, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt);
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(clean, "%Y-%m-%d") {
+        return if default_end_of_day {
+            d.and_hms_opt(23, 59, 59)
+        } else {
+            d.and_hms_opt(0, 0, 0)
+        };
+    }
+    None
+}
+
+fn parse_hhmm_client(raw: &str) -> Option<NaiveTime> {
+    let clean = raw.trim();
+    NaiveTime::parse_from_str(clean, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(clean, "%H:%M:%S"))
+        .ok()
 }
 
 fn empty_user() -> UsuarioRecord {

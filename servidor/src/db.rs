@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use chrono::{Duration, Local, NaiveDate, NaiveDateTime};
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -1356,17 +1356,24 @@ impl ServerDb {
         actor_id: &str,
         conversacion_id: &str,
         target_user_id: &str,
-    ) -> DbResult<()> {
+    ) -> DbResult<MensajeDto> {
         let role = resolve_group_role(&self.pool, conversacion_id, actor_id).await?;
         if role != "rol_owner" && role != "rol_admin" {
             return Err(ApiError::forbidden(
                 "Solo el propietario o un administrador pueden añadir miembros.",
             ));
         }
-        let _ = query_usuario_by_id(&self.pool, target_user_id).await?;
+        let actor_user = query_usuario_by_id(&self.pool, actor_id).await?;
+        let target_user = query_usuario_by_id(&self.pool, target_user_id).await?;
         if !are_friends(&self.pool, actor_id, target_user_id).await {
             return Err(ApiError::forbidden(
                 "Solo puedes añadir a un grupo a usuarios que sean tus amigos.",
+            ));
+        }
+        let already_member = self.is_participant(conversacion_id, target_user_id).await;
+        if already_member {
+            return Err(ApiError::bad_request(
+                "Este usuario ya pertenece al grupo.",
             ));
         }
         let member_count: i64 =
@@ -1380,7 +1387,12 @@ impl ServerDb {
                 "El grupo ha alcanzado el límite máximo de 100 miembros.",
             ));
         }
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let msg_id = format!("msg_{}", Uuid::now_v7().simple());
+        let alert_body = format!(
+            "GROUP_EVENT|{} ha añadido a {} al grupo",
+            actor_user.nombre, target_user.nombre
+        );
         let mut tx = self
             .pool
             .begin()
@@ -1407,10 +1419,39 @@ impl ServerDb {
         .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::internal("Error asignando rol."))?;
+        sqlx::query(
+            "INSERT INTO mensajes (id, id_autor, id_conversacion, contenido, fecha_envio, id_mensaje_respondido, id_tipo_mensaje)
+             VALUES ($1, $2, $3, $4, $5, NULL, 'tipo_texto')",
+        )
+        .bind(&msg_id)
+        .bind(actor_id)
+        .bind(conversacion_id)
+        .bind(&alert_body)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal("Error guardando alerta de nuevo miembro."))?;
         tx.commit()
             .await
             .map_err(|_| ApiError::internal("Error confirmando miembro."))?;
-        Ok(())
+
+        let row = sqlx::query(
+            "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
+                    m.contenido, m.fecha_envio, m.id_mensaje_respondido,
+                    ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                    m.id_tipo_mensaje, tm.nombre AS tipo_nombre
+               FROM mensajes m
+               JOIN usuarios u ON u.id = m.id_autor
+               JOIN tipo_mensaje tm ON tm.id = m.id_tipo_mensaje
+               LEFT JOIN mensajes mr ON mr.id = m.id_mensaje_respondido
+               LEFT JOIN usuarios ur ON ur.id = mr.id_autor
+              WHERE m.id = $1",
+        )
+        .bind(&msg_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| ApiError::internal("Error recuperando alerta de miembro."))?;
+        Ok(map_mensaje_row(&row))
     }
 
     pub async fn change_member_role_authorized(
@@ -1662,14 +1703,18 @@ impl ServerDb {
         conversacion_id: &str,
         cluster_filter: Option<&str>,
         search_query: Option<&str>,
+        before_id: Option<&str>,
+        limit: Option<i64>,
+        since_days: Option<i64>,
     ) -> DbResult<Vec<MensajeDto>> {
         ensure_participant(&self.pool, conversacion_id, actor_id).await?;
 
         let clean_search = search_query.map(str::trim).filter(|q| !q.is_empty());
+        let clean_before = before_id.map(str::trim).filter(|s| !s.is_empty());
 
         let rows = if let Some(q) = clean_search {
             let like_pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-            sqlx::query(
+            let mut found = sqlx::query(
                 "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                         m.contenido, m.fecha_envio, m.id_mensaje_respondido,
                         ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
@@ -1685,16 +1730,31 @@ impl ServerDb {
                         OR m.contenido ILIKE $3 ESCAPE '\\'
                         OR u.nombre ILIKE $3 ESCAPE '\\'
                     )
-                  ORDER BY m.seq ASC",
+                  ORDER BY m.seq DESC
+                  LIMIT 300",
             )
             .bind(conversacion_id)
             .bind(q)
             .bind(&like_pat)
             .fetch_all(&self.pool)
             .await
-            .map_err(|_| ApiError::internal("Error buscando mensajes."))?
-        } else {
-            sqlx::query(
+            .map_err(|_| ApiError::internal("Error buscando mensajes."))?;
+            found.reverse();
+            found
+        } else if let Some(bid) = clean_before {
+            let page_limit = limit.unwrap_or(60).clamp(1, 200);
+            let before_seq: Option<i64> = sqlx::query_scalar(
+                "SELECT seq FROM mensajes WHERE id = $1 AND id_conversacion = $2",
+            )
+            .bind(bid)
+            .bind(conversacion_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|_| ApiError::internal("Error consultando cursor de mensajes."))?;
+            let Some(cursor_seq) = before_seq else {
+                return Ok(Vec::new());
+            };
+            let mut older = sqlx::query(
                 "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                         m.contenido, m.fecha_envio, m.id_mensaje_respondido,
                         ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
@@ -1705,12 +1765,93 @@ impl ServerDb {
                    LEFT JOIN mensajes mr ON mr.id = m.id_mensaje_respondido
                    LEFT JOIN usuarios ur ON ur.id = mr.id_autor
                   WHERE m.id_conversacion = $1
-                  ORDER BY m.seq ASC",
+                    AND m.seq < $2
+                  ORDER BY m.seq DESC
+                  LIMIT $3",
+            )
+            .bind(conversacion_id)
+            .bind(cursor_seq)
+            .bind(page_limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| ApiError::internal("Error consultando historial anterior."))?;
+            older.reverse();
+            older
+        } else if cluster_filter.is_some() {
+            let mut tagged = sqlx::query(
+                "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
+                        m.contenido, m.fecha_envio, m.id_mensaje_respondido,
+                        ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                        m.id_tipo_mensaje, tm.nombre AS tipo_nombre
+                   FROM mensajes m
+                   JOIN usuarios u ON u.id = m.id_autor
+                   JOIN tipo_mensaje tm ON tm.id = m.id_tipo_mensaje
+                   LEFT JOIN mensajes mr ON mr.id = m.id_mensaje_respondido
+                   LEFT JOIN usuarios ur ON ur.id = mr.id_autor
+                  WHERE m.id_conversacion = $1
+                  ORDER BY m.seq DESC
+                  LIMIT 400",
             )
             .bind(conversacion_id)
             .fetch_all(&self.pool)
             .await
-            .map_err(|_| ApiError::internal("Error consultando mensajes."))?
+            .map_err(|_| ApiError::internal("Error consultando mensajes por etiqueta."))?;
+            tagged.reverse();
+            tagged
+        } else {
+            // Recent-first smart window: load the last `since_days` days (default 3 days, capped
+            // at 250 messages so ultra-active groups stay snappy), falling back to at least
+            // `min_batch` (default 50) recent messages so quiet groups still show immediate context!
+            let min_batch = limit.unwrap_or(50).clamp(20, 200);
+            let days = since_days.unwrap_or(3).clamp(1, 30);
+            let cutoff = (Utc::now() - Duration::days(days))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+
+            let mut recent = sqlx::query(
+                "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
+                        m.contenido, m.fecha_envio, m.id_mensaje_respondido,
+                        ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                        m.id_tipo_mensaje, tm.nombre AS tipo_nombre
+                   FROM mensajes m
+                   JOIN usuarios u ON u.id = m.id_autor
+                   JOIN tipo_mensaje tm ON tm.id = m.id_tipo_mensaje
+                   LEFT JOIN mensajes mr ON mr.id = m.id_mensaje_respondido
+                   LEFT JOIN usuarios ur ON ur.id = mr.id_autor
+                  WHERE m.id_conversacion = $1
+                    AND m.fecha_envio >= $2
+                  ORDER BY m.seq DESC
+                  LIMIT 250",
+            )
+            .bind(conversacion_id)
+            .bind(&cutoff)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| ApiError::internal("Error consultando mensajes recientes."))?;
+
+            if (recent.len() as i64) < min_batch {
+                recent = sqlx::query(
+                    "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
+                            m.contenido, m.fecha_envio, m.id_mensaje_respondido,
+                            ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                            m.id_tipo_mensaje, tm.nombre AS tipo_nombre
+                       FROM mensajes m
+                       JOIN usuarios u ON u.id = m.id_autor
+                       JOIN tipo_mensaje tm ON tm.id = m.id_tipo_mensaje
+                       LEFT JOIN mensajes mr ON mr.id = m.id_mensaje_respondido
+                       LEFT JOIN usuarios ur ON ur.id = mr.id_autor
+                      WHERE m.id_conversacion = $1
+                      ORDER BY m.seq DESC
+                      LIMIT $2",
+                )
+                .bind(conversacion_id)
+                .bind(min_batch)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|_| ApiError::internal("Error consultando mensajes."))?;
+            }
+            recent.reverse();
+            recent
         };
 
         let all = rows.iter().map(map_mensaje_row).collect::<Vec<_>>();
@@ -1792,7 +1933,7 @@ impl ServerDb {
         }
 
         let msg_id = format!("msg_{}", Uuid::now_v7().simple());
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
         let mut tx = self
             .pool
@@ -1875,7 +2016,7 @@ impl ServerDb {
         };
 
         let msg_id = format!("msg_{}", Uuid::now_v7().simple());
-        let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let body = format!(
             "CALL_LOG|{}|{}",
             duration_secs.max(1),
@@ -1962,10 +2103,10 @@ impl ServerDb {
             ));
         }
 
-        // Rule 1: Must be within 5 minutes (300 seconds) of sending
+        // Rule 1: Must be within 5 minutes (300 seconds) of sending (canonical UTC)
         let sent_dt = NaiveDateTime::parse_from_str(fecha_envio.trim(), "%Y-%m-%d %H:%M:%S")
             .map_err(|_| ApiError::internal("Fecha de mensaje inválida."))?;
-        let elapsed_secs = (Local::now().naive_local() - sent_dt).num_seconds();
+        let elapsed_secs = (Utc::now().naive_utc() - sent_dt).num_seconds();
         if elapsed_secs > MAX_DELETE_MESSAGE_SECS {
             return Err(ApiError::forbidden(
                 "Solo puedes eliminar un mensaje durante los primeros 5 minutos tras enviarlo.",
@@ -2599,15 +2740,129 @@ impl ServerDb {
         if clean_inicio.is_empty() || clean_fin.is_empty() {
             return Err(ApiError::bad_request("Fechas obligatorias."));
         }
-        let date_prefix = clean_inicio.get(0..10).unwrap_or("");
-        let parsed_day = NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d").map_err(|_| {
-            ApiError::bad_request("Formato de fecha inválido (esperado YYYY-MM-DD HH:MM).")
-        })?;
+        let Some(new_start) = parse_calendar_dt(clean_inicio, false) else {
+            return Err(ApiError::bad_request(
+                "Formato de fecha inválido (esperado YYYY-MM-DD HH:MM).",
+            ));
+        };
+        let Some(new_end) = parse_calendar_dt(clean_fin, true) else {
+            return Err(ApiError::bad_request(
+                "Formato de fecha de fin inválido (esperado YYYY-MM-DD HH:MM).",
+            ));
+        };
+        if new_end <= new_start {
+            return Err(ApiError::bad_request(
+                "La fecha y hora de fin deben ser posteriores a la de inicio.",
+            ));
+        }
+        if (new_end.date() - new_start.date()).num_days() > 365 {
+            return Err(ApiError::bad_request(
+                "Un evento ocupado no puede superar 365 días seguidos.",
+            ));
+        }
         let server_today = Local::now().date_naive();
-        if parsed_day < server_today {
+        if new_start.date() < server_today {
             return Err(ApiError::bad_request(
                 "No puedes añadir eventos en fechas pasadas.",
             ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| ApiError::internal("Error iniciando transacción de calendario."))?;
+
+        // Serialize concurrent calendar writes for the same user so rapid duplicate clicks
+        // cannot race past the overlap check.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(format!("cal_busy:{actor_id}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::internal("Error sincronizando calendario del usuario."))?;
+
+        // 1) Check overlaps against existing specific busy dates.
+        let existing_busy: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT fecha_inicio, fecha_fin, motivo FROM fechas_ocupadas WHERE id_usuario = $1",
+        )
+        .bind(actor_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal("Error consultando fechas ocupadas."))?;
+
+        for (ex_inicio, ex_fin, ex_motivo) in &existing_busy {
+            if let (Some(ex_start), Some(ex_end)) = (
+                parse_calendar_dt(ex_inicio, false),
+                parse_calendar_dt(ex_fin, true),
+            ) {
+                if new_start < ex_end && ex_start < new_end {
+                    let label = ex_motivo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("otro evento");
+                    return Err(ApiError::bad_request(format!(
+                        "Esa fecha y franja horaria ya está ocupada ({label})."
+                    )));
+                }
+            }
+        }
+
+        // 2) Check overlaps against the user's recurring weekly schedules.
+        let existing_schedules: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT nombre_horario, dias_semana, hora_inicio, hora_fin
+               FROM horarios_semanales
+              WHERE id_usuario = $1",
+        )
+        .bind(actor_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal("Error consultando horarios recurrentes."))?;
+
+        if !existing_schedules.is_empty() {
+            let end_of_day = NaiveTime::from_hms_opt(23, 59, 59).unwrap_or(NaiveTime::MIN);
+            let mut cur_day = new_start.date();
+            let last_day = new_end.date();
+            while cur_day <= last_day {
+                let day_start = if cur_day == new_start.date() {
+                    new_start.time()
+                } else {
+                    NaiveTime::MIN
+                };
+                let day_end = if cur_day == last_day {
+                    new_end.time()
+                } else {
+                    end_of_day
+                };
+                if day_end > day_start {
+                    let code = weekday_es_code(cur_day.weekday());
+                    for (nombre, dias, h_ini, h_fin) in &existing_schedules {
+                        if !schedule_includes_day(dias, code) {
+                            continue;
+                        }
+                        if let (Some(hs), Some(he)) = (parse_hhmm(h_ini), parse_hhmm(h_fin)) {
+                            let overlaps = if he > hs {
+                                day_start < he && hs < day_end
+                            } else if he < hs {
+                                // Overnight recurring shift: [hs, 23:59:59] U [00:00, he]
+                                day_start < he || day_end > hs
+                            } else {
+                                false
+                            };
+                            if overlaps {
+                                return Err(ApiError::bad_request(format!(
+                                    "Esa franja ya está ocupada por tu horario recurrente '{}'.",
+                                    nombre.trim()
+                                )));
+                            }
+                        }
+                    }
+                }
+                let Some(next_day) = cur_day.succ_opt() else {
+                    break;
+                };
+                cur_day = next_day;
+            }
         }
 
         let id = format!("ocup_{}", Uuid::now_v7().simple());
@@ -2620,9 +2875,13 @@ impl ServerDb {
         .bind(clean_inicio)
         .bind(clean_fin)
         .bind(motivo.trim())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::internal("Error guardando fecha ocupada."))?;
+
+        tx.commit()
+            .await
+            .map_err(|_| ApiError::internal("Error confirmando fecha ocupada."))?;
         Ok(id)
     }
 
@@ -2641,6 +2900,49 @@ impl ServerDb {
 // =============================================================================
 // INTERNAL ASYNC POSTGRESQL HELPERS
 // =============================================================================
+
+fn parse_calendar_dt(raw: &str, default_end_of_day: bool) -> Option<NaiveDateTime> {
+    let clean = raw.trim();
+    if let Ok(dt) = NaiveDateTime::parse_from_str(clean, "%Y-%m-%d %H:%M") {
+        return Some(dt);
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(clean, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt);
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(clean, "%Y-%m-%d") {
+        return if default_end_of_day {
+            d.and_hms_opt(23, 59, 59)
+        } else {
+            d.and_hms_opt(0, 0, 0)
+        };
+    }
+    None
+}
+
+fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
+    let clean = raw.trim();
+    NaiveTime::parse_from_str(clean, "%H:%M")
+        .or_else(|_| NaiveTime::parse_from_str(clean, "%H:%M:%S"))
+        .ok()
+}
+
+const fn weekday_es_code(w: Weekday) -> &'static str {
+    match w {
+        Weekday::Mon => "L",
+        Weekday::Tue => "M",
+        Weekday::Wed => "X",
+        Weekday::Thu => "J",
+        Weekday::Fri => "V",
+        Weekday::Sat => "S",
+        Weekday::Sun => "D",
+    }
+}
+
+fn schedule_includes_day(dias_csv: &str, code: &str) -> bool {
+    dias_csv
+        .split(',')
+        .any(|tok| tok.trim().eq_ignore_ascii_case(code))
+}
 
 fn map_unique_user_error(err: &sqlx::Error) -> &'static str {
     if let sqlx::Error::Database(db_err) = err {
@@ -2981,7 +3283,9 @@ async fn query_conversaciones(pool: &PgPool, user_id: &str) -> DbResult<Vec<Conv
             let unread: i64 = row.get(10);
             let raw_preview: Option<String> = row.get(7);
             let clean_preview = raw_preview.map(|raw| {
-                if let Some(rest) = raw.strip_prefix("ATTACHMENT|") {
+                if let Some(rest) = raw.strip_prefix("GROUP_EVENT|") {
+                    rest.to_owned()
+                } else if let Some(rest) = raw.strip_prefix("ATTACHMENT|") {
                     let mut parts = rest.splitn(4, '|');
                     let _path = parts.next();
                     let fname = parts.next().unwrap_or("Archivo");

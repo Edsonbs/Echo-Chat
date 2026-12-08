@@ -370,13 +370,22 @@ impl RemoteSpatialStream {
     }
 }
 
-/// Stereo mixing gains for a remote participant computed from 2D volume or 3D HRTF cues.
+/// Binaural 2D/3D HRTF mixing parameters for a remote call participant.
 #[derive(Debug, Clone, Copy)]
 pub struct PeerMixParams {
-    /// Left ear linear gain (`0.0..=2.0`).
+    /// Left ear linear gain (`0.0..=3.0`).
     pub left_gain: f32,
-    /// Right ear linear gain (`0.0..=2.0`).
+    /// Right ear linear gain (`0.0..=3.0`).
     pub right_gain: f32,
+    /// Woodworth Interaural Time Difference in seconds (`> 0` = source on right -> left ear delayed;
+    /// `< 0` = source on left -> right ear delayed). `0.0` in 2D mode.
+    pub itd_seconds: f32,
+    /// Left-ear HRTF head-shadow / rear-pinna / air-absorption low-pass cutoff in Hz (`1_200..=20_000`).
+    pub lp_cutoff_l_hz: f32,
+    /// Right-ear HRTF head-shadow / rear-pinna / air-absorption low-pass cutoff in Hz (`1_200..=20_000`).
+    pub lp_cutoff_r_hz: f32,
+    /// Subtle distance-scaled early-reflection room cue (`0.0` close/2D .. `0.18` far 3D).
+    pub room_send: f32,
 }
 
 impl Default for PeerMixParams {
@@ -384,11 +393,24 @@ impl Default for PeerMixParams {
         Self {
             left_gain: 1.0,
             right_gain: 1.0,
+            itd_seconds: 0.0,
+            lp_cutoff_l_hz: 20_000.0,
+            lp_cutoff_r_hz: 20_000.0,
+            room_send: 0.0,
         }
     }
 }
 
-/// Per-peer adaptive jitter buffer & interpolated resampler state.
+const HRTF_DELAY_RING_LEN: usize = 2048;
+const HRTF_DELAY_RING_MASK: usize = HRTF_DELAY_RING_LEN - 1;
+
+/// Per-peer adaptive jitter buffer, resampler, and zero-allocation binaural 3D HRTF DSP processor.
+///
+/// Synthesizes all 4 real-time headphone 3D localization cues with per-sample smoothing (~8 ms):
+/// 1. Fractional Woodworth Interaural Time Difference (`ITD`, up to ±660 µs)
+/// 2. Interaural Level Difference (`ILD`) + contralateral head-shadow low-pass filter
+/// 3. Front-vs-behind pinna spectral cue
+/// 4. Distance air-absorption + subtle stereo decorrelated early reflections
 struct RemotePeerStream {
     sample_rate_hz: u32,
     queue: VecDeque<f32>,
@@ -400,6 +422,24 @@ struct RemotePeerStream {
     curr_sample: f32,
     /// Soft fade-out envelope on packet underrun so missing packets never click or pop.
     underrun_fade: f32,
+    /// Circular delay line supporting fractional ITD + decorrelated stereo room early reflections.
+    hrtf_ring: [f32; HRTF_DELAY_RING_LEN],
+    hrtf_write_pos: usize,
+    /// Smoothed binaural DSP state (prevents clicks/zipper noise during ultra-fast radar sweeps).
+    smooth_init: bool,
+    smooth_gain_l: f32,
+    smooth_gain_r: f32,
+    smooth_delay_l: f32,
+    smooth_delay_r: f32,
+    smooth_alpha_l: f32,
+    smooth_alpha_r: f32,
+    smooth_room_send: f32,
+    /// Per-ear 1-pole low-pass filter memory (head shadow + pinna + air absorption).
+    lp_state_l: f32,
+    lp_state_r: f32,
+    /// Subtle warm damping filter for distant early reflections.
+    room_lp_l: f32,
+    room_lp_r: f32,
 }
 
 impl RemotePeerStream {
@@ -412,7 +452,118 @@ impl RemotePeerStream {
             prev_sample: 0.0,
             curr_sample: 0.0,
             underrun_fade: 0.0,
+            hrtf_ring: [0.0; HRTF_DELAY_RING_LEN],
+            hrtf_write_pos: 0,
+            smooth_init: false,
+            smooth_gain_l: 1.0,
+            smooth_gain_r: 1.0,
+            smooth_delay_l: 0.0,
+            smooth_delay_r: 0.0,
+            smooth_alpha_l: 1.0,
+            smooth_alpha_r: 1.0,
+            smooth_room_send: 0.0,
+            lp_state_l: 0.0,
+            lp_state_r: 0.0,
+            room_lp_l: 0.0,
+            room_lp_r: 0.0,
         }
+    }
+
+    #[inline]
+    fn read_delay_linear(&self, delay_samples: f32) -> f32 {
+        let clamped = delay_samples.clamp(0.0, (HRTF_DELAY_RING_LEN - 4) as f32);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let int_delay = clamped as usize;
+        #[allow(clippy::cast_precision_loss)]
+        let frac = clamped - int_delay as f32;
+        let idx0 = self.hrtf_write_pos.wrapping_sub(int_delay) & HRTF_DELAY_RING_MASK;
+        let idx1 = idx0.wrapping_sub(1) & HRTF_DELAY_RING_MASK;
+        let s0 = self.hrtf_ring[idx0];
+        let s1 = self.hrtf_ring[idx1];
+        s0 + (s1 - s0) * frac
+    }
+
+    /// Spatializes one mono voice sample into stereo `(left, right)` using smoothed binaural HRTF.
+    #[inline]
+    fn process_binaural_sample(
+        &mut self,
+        mono: f32,
+        out_rate_hz: u32,
+        target: PeerMixParams,
+    ) -> (f32, f32) {
+        #[allow(clippy::cast_precision_loss)]
+        let sr = out_rate_hz.max(8_000) as f32;
+
+        // Write incoming sample into circular delay ring
+        self.hrtf_write_pos = (self.hrtf_write_pos + 1) & HRTF_DELAY_RING_MASK;
+        self.hrtf_ring[self.hrtf_write_pos] = mono;
+
+        // Compute target fractional ITD delays (positive itd => right ear leads, left ear delayed)
+        let itd_samples = (target.itd_seconds * sr).clamp(-160.0, 160.0);
+        let target_delay_l = itd_samples.max(0.0);
+        let target_delay_r = (-itd_samples).max(0.0);
+
+        // Exact 1-pole low-pass alpha from cutoff frequency (`>= 19 kHz` => bypass `1.0`)
+        let cutoff_to_alpha = |hz: f32| -> f32 {
+            if hz >= 18_500.0 {
+                1.0
+            } else {
+                let c = hz.clamp(900.0, 18_500.0);
+                (1.0 - (-2.0 * std::f32::consts::PI * c / sr).exp()).clamp(0.04, 1.0)
+            }
+        };
+        let target_alpha_l = cutoff_to_alpha(target.lp_cutoff_l_hz);
+        let target_alpha_r = cutoff_to_alpha(target.lp_cutoff_r_hz);
+        let target_room = target.room_send.clamp(0.0, 0.25);
+
+        if !self.smooth_init {
+            self.smooth_init = true;
+            self.smooth_gain_l = target.left_gain;
+            self.smooth_gain_r = target.right_gain;
+            self.smooth_delay_l = target_delay_l;
+            self.smooth_delay_r = target_delay_r;
+            self.smooth_alpha_l = target_alpha_l;
+            self.smooth_alpha_r = target_alpha_r;
+            self.smooth_room_send = target_room;
+        } else {
+            // Fast ~8 ms exponential smoothing: tracks ultra-fast radar sweeps instantaneously
+            // without any clicks, Doppler tearing, or zipper artifacts!
+            let slew = (1.0 - (-1.0 / (0.008 * sr)).exp()).clamp(0.001, 0.25);
+            self.smooth_gain_l += (target.left_gain - self.smooth_gain_l) * slew;
+            self.smooth_gain_r += (target.right_gain - self.smooth_gain_r) * slew;
+            self.smooth_delay_l += (target_delay_l - self.smooth_delay_l) * slew;
+            self.smooth_delay_r += (target_delay_r - self.smooth_delay_r) * slew;
+            self.smooth_alpha_l += (target_alpha_l - self.smooth_alpha_l) * slew;
+            self.smooth_alpha_r += (target_alpha_r - self.smooth_alpha_r) * slew;
+            self.smooth_room_send += (target_room - self.smooth_room_send) * slew;
+        }
+
+        // 1. Fractional Woodworth ITD delay per ear
+        let raw_l = self.read_delay_linear(self.smooth_delay_l);
+        let raw_r = self.read_delay_linear(self.smooth_delay_r);
+
+        // 2. Frequency-dependent head-shadowing + rear-pinna + air-absorption LPF per ear
+        self.lp_state_l += (raw_l - self.lp_state_l) * self.smooth_alpha_l;
+        self.lp_state_r += (raw_r - self.lp_state_r) * self.smooth_alpha_r;
+
+        let mut out_l = self.lp_state_l * self.smooth_gain_l;
+        let mut out_r = self.lp_state_r * self.smooth_gain_r;
+
+        // 3. Subtle decorrelated early-reflection room cue for distant 3D voices
+        if self.smooth_room_send > 0.001 {
+            let er_l_delay = (0.0115 * sr).min((HRTF_DELAY_RING_LEN - 8) as f32);
+            let er_r_delay = (0.0163 * sr).min((HRTF_DELAY_RING_LEN - 8) as f32);
+            let er_l = self.read_delay_linear(er_l_delay);
+            let er_r = self.read_delay_linear(er_r_delay);
+            let room_alpha = (1.0 - (-2.0 * std::f32::consts::PI * 3_200.0 / sr).exp()).clamp(0.05, 0.8);
+            self.room_lp_l += (er_l - self.room_lp_l) * room_alpha;
+            self.room_lp_r += (er_r - self.room_lp_r) * room_alpha;
+            let avg_gain = 0.5 * (self.smooth_gain_l + self.smooth_gain_r);
+            out_l += self.room_lp_l * avg_gain * self.smooth_room_send;
+            out_r += self.room_lp_r * avg_gain * self.smooth_room_send;
+        }
+
+        (out_l, out_r)
     }
 
     fn push_samples(&mut self, sample_rate_hz: u32, samples: &[f32]) {
@@ -2672,14 +2823,15 @@ fn fill_output_f32(
             bus[1] += tone;
         }
 
-        // 2. Smoothly interpolated Hi-Fi remote call voices with 2D/3D HRTF gains
+        // 2. Smoothly interpolated Hi-Fi remote call voices with true binaural 2D/3D HRTF DSP
         if call_audio_active {
             if let Some(ref mut map) = remote_guard {
                 for (uid, stream) in map.iter_mut() {
                     let sample = stream.next_interpolated(out_rate);
                     let params = mix_snapshot.get(uid).copied().unwrap_or_default();
-                    bus[0] += sample * params.left_gain;
-                    bus[1] += sample * params.right_gain;
+                    let (l, r) = stream.process_binaural_sample(sample, out_rate, params);
+                    bus[0] += l;
+                    bus[1] += r;
                 }
             }
 
