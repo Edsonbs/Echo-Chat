@@ -932,8 +932,9 @@ pub fn render_context_menu_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
         ContextMenuTarget::Image {
             file_path,
             file_name,
+            msg_id,
         } => (
-            render_image_context_menu(state, file_path, file_name),
+            render_image_context_menu(state, file_path, file_name, msg_id.as_deref()),
             metrics.modal_width(280.0),
             crate::physics_widgets::MorphPopoverAlign::BesideOrigin,
             file_name.clone(),
@@ -1923,6 +1924,7 @@ fn render_image_context_menu<'a>(
     _state: &'a EchoUiState,
     file_path: &str,
     file_name: &str,
+    msg_id: Option<&str>,
 ) -> Element<'a, EchoUiMessage> {
     let size_bytes = std::fs::metadata(file_path).map_or(0, |m| m.len());
     let format_label = std::path::Path::new(file_name)
@@ -1965,6 +1967,7 @@ fn render_image_context_menu<'a>(
                 file_name: file_name.to_owned(),
                 size_bytes,
                 format_label,
+                source_msg_id: msg_id.map(str::to_owned),
             },
         ),
     ]

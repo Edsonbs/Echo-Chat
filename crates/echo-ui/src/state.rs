@@ -493,7 +493,7 @@ impl CallPipState {
     }
 }
 
-/// Active fullscreen image lightbox viewer state (pure mouse-wheel zoom + left-click drag pan + click-outside exit).
+    /// Active fullscreen image lightbox viewer state (pure mouse-wheel zoom `>= 100%` + drag pan + hero-morph).
 #[derive(Debug, Clone)]
 pub struct ImageLightboxState {
     /// Local file path of the displayed image.
@@ -504,16 +504,30 @@ pub struct ImageLightboxState {
     pub size_bytes: u64,
     /// Display format badge (`PNG`, `JPEG`, `WEBP`, `JPEG-XL`, `HEIC`, `SVG`).
     pub format_label: String,
-    /// Current zoom multiplier (`0.4..=6.0`, default `1.0`).
+    /// Optional chat message ID whose thumbnail launched this lightbox (drives hero-morph & hiding).
+    pub source_msg_id: Option<String>,
+    /// Measured screen rectangle of the chat thumbnail for pixel-exact zoom-in & zoom-out landing.
+    pub origin_rect: Option<iced::Rectangle>,
+    /// `true` once the 1-frame initial `visible_bounds` query completed so hero-morph begins cleanly.
+    pub bounds_ready: bool,
+    /// Current zoom multiplier (`1.0..=6.0`, default `1.0`).
     pub zoom: f32,
-    /// Horizontal pan offset in logical pixels (dragged via left mouse button).
+    /// Horizontal pan offset in logical pixels (dragged via left mouse button when `zoom > 1.0`).
     pub pan_x: f32,
-    /// Vertical pan offset in logical pixels (dragged via left mouse button).
+    /// Vertical pan offset in logical pixels (dragged via left mouse button when `zoom > 1.0`).
     pub pan_y: f32,
-    /// Natural image width in pixels (used for exact click-outside hit testing).
+    /// Natural image width in pixels.
     pub natural_w: u32,
     /// Natural image height in pixels.
     pub natural_h: u32,
+}
+
+impl ImageLightboxState {
+    /// Stable widget ID for a chat message's image thumbnail container (for `container::visible_bounds`).
+    #[must_use]
+    pub fn container_id_for(msg_id: &str) -> container::Id {
+        container::Id::new(format!("chat_img_thumb_{msg_id}"))
+    }
 }
 
 /// Active tab on the Login / Registration screen.
@@ -1999,10 +2013,20 @@ pub struct EchoUiState {
     pub call_header_title_id: container::Id,
     /// Cached Iced main window ID used for zero-roundtrip `window::screenshot` blur capture.
     pub main_window_id: Option<iced::window::Id>,
-    /// Smooth zoom-in / zoom-out spring (`0.0` -> `1.0`) for fullscreen image lightbox.
+    /// Smooth zoom-in / zoom-out hero-morph spring (`0.0` -> `1.0`) for fullscreen image lightbox.
     pub lightbox_spring: DampedSpring,
     /// `true` while the fullscreen image lightbox is playing its reverse zoom-out exit animation.
     pub lightbox_closing: bool,
+    /// Monotonic generation counter matching async `LightboxOriginBoundsReady` queries to the active lightbox.
+    pub lightbox_open_seq: u64,
+    /// Whether the floating top HUD pill in the image lightbox is currently visible.
+    pub lightbox_banner_visible: bool,
+    /// Smooth spring (`0.0` hidden -> `1.0` visible) sliding the image lightbox top HUD pill.
+    pub lightbox_banner_spring: DampedSpring,
+    /// Whether cursor is currently hovering near the top edge while the image lightbox HUD is hidden.
+    pub lightbox_top_hover: bool,
+    /// Smooth spring (`0.0` -> `1.0`) dropping the top-center reveal chevron when the image lightbox HUD is hidden.
+    pub lightbox_top_chevron_spring: DampedSpring,
     /// Smooth slide in-out spring (`0.0` hidden -> `1.0` visible) for the composer reply banner.
     pub reply_banner_spring: DampedSpring,
     /// Cached `(author_name, snippet)` kept alive during the reply banner's reverse slide-out animation.
@@ -2619,8 +2643,13 @@ impl EchoUiState {
             chat_header_title_id: container::Id::unique(),
             call_header_title_id: container::Id::unique(),
             main_window_id: None,
-            lightbox_spring: DampedSpring::new(0.0, SpringConfig::MODAL_POP),
+            lightbox_spring: DampedSpring::new(0.0, SpringConfig::HERO_MORPH),
             lightbox_closing: false,
+            lightbox_open_seq: 0,
+            lightbox_banner_visible: true,
+            lightbox_banner_spring: DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE),
+            lightbox_top_hover: false,
+            lightbox_top_chevron_spring: DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE),
             reply_banner_spring: DampedSpring::new(0.0, SpringConfig::MODAL_POP),
             reply_banner_snapshot: None,
             nav_pill_spring: DampedSpring::new(0.0, SpringConfig::NAV_PILL_GLIDE),
@@ -3689,6 +3718,8 @@ impl EchoUiState {
             || !self.modal_spring.is_at_rest()
             || !self.nested_modal_spring.is_at_rest()
             || !self.lightbox_spring.is_at_rest()
+            || !self.lightbox_banner_spring.is_at_rest()
+            || !self.lightbox_top_chevron_spring.is_at_rest()
             || !self.reply_banner_spring.is_at_rest()
             || !self.nav_pill_spring.is_at_rest()
             || !self.nav_pill_alpha_spring.is_at_rest()

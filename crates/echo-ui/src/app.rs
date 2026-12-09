@@ -1441,30 +1441,100 @@ impl EchoApp {
                 file_name,
                 size_bytes,
                 format_label,
+                source_msg_id,
             } => {
                 self.close_context_menu_animated();
                 let path_buf = PathBuf::from(file_path);
                 let (natural_w, natural_h) = image::image_dimensions(&path_buf).unwrap_or((1280, 720));
+                self.state.lightbox_open_seq = self.state.lightbox_open_seq.wrapping_add(1);
+                let lb_seq = self.state.lightbox_open_seq;
+                let has_source = source_msg_id.is_some();
                 self.state.image_lightbox = Some(ImageLightboxState {
                     file_path: path_buf,
                     file_name,
                     size_bytes,
                     format_label,
+                    source_msg_id: source_msg_id.clone(),
+                    origin_rect: None,
+                    bounds_ready: !has_source,
                     zoom: 1.0,
                     pan_x: 0.0,
                     pan_y: 0.0,
                     natural_w: natural_w.max(1),
                     natural_h: natural_h.max(1),
                 });
+                self.state.hovered_image_msg_id = None;
                 self.state.lightbox_closing = false;
-                self.state.lightbox_spring = DampedSpring::new(0.0, SpringConfig::MODAL_POP);
-                self.state.lightbox_spring.set_target(1.0);
+                self.state.lightbox_spring = DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                self.state.lightbox_banner_visible = true;
+                self.state.lightbox_banner_spring =
+                    DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
+                self.state.lightbox_top_hover = false;
+                self.state.lightbox_top_chevron_spring =
+                    DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
                 self.state.last_animation_instant = None;
+                if let Some(mid) = source_msg_id {
+                    return container::visible_bounds(ImageLightboxState::container_id_for(&mid))
+                        .map(move |r| EchoUiMessage::LightboxOriginBoundsReady(lb_seq, r));
+                }
+                self.state.lightbox_spring.set_target(1.0);
+                self.state.lightbox_banner_spring.set_target(1.0);
+            }
+            EchoUiMessage::LightboxOriginBoundsReady(seq, rect_opt) => {
+                if seq == self.state.lightbox_open_seq {
+                    if let Some(ref mut lb) = self.state.image_lightbox {
+                        lb.origin_rect = rect_opt;
+                        if !lb.bounds_ready {
+                            lb.bounds_ready = true;
+                            if !self.state.lightbox_closing {
+                                self.state.lightbox_spring.set_target(1.0);
+                                self.state.lightbox_banner_spring.set_target(1.0);
+                                self.state.last_animation_instant = None;
+                            }
+                        }
+                    }
+                }
+            }
+            EchoUiMessage::SetLightboxBannerVisible(visible) => {
+                self.state.lightbox_banner_visible = visible;
+                if visible {
+                    self.state
+                        .lightbox_banner_spring
+                        .set_config(SpringConfig::EDGE_BOUNCE);
+                    self.state.lightbox_banner_spring.set_target(1.0);
+                    self.state.lightbox_top_hover = false;
+                    self.state
+                        .lightbox_top_chevron_spring
+                        .set_config(SpringConfig::SIDEBAR_GLIDE);
+                    self.state.lightbox_top_chevron_spring.set_target(0.0);
+                } else {
+                    self.state
+                        .lightbox_banner_spring
+                        .set_config(SpringConfig::SIDEBAR_GLIDE);
+                    self.state.lightbox_banner_spring.set_target(0.0);
+                }
+                self.state.last_animation_instant = None;
+            }
+            EchoUiMessage::SetLightboxTopEdgeHover(hovered) => {
+                let want = hovered && !self.state.lightbox_banner_visible;
+                if self.state.lightbox_top_hover != want {
+                    self.state.lightbox_top_hover = want;
+                    self.state.lightbox_top_chevron_spring.set_config(if want {
+                        SpringConfig::EDGE_BOUNCE
+                    } else {
+                        SpringConfig::SIDEBAR_GLIDE
+                    });
+                    self.state
+                        .lightbox_top_chevron_spring
+                        .set_target(if want { 1.0 } else { 0.0 });
+                    self.state.last_animation_instant = None;
+                }
             }
             EchoUiMessage::ZoomImageLightbox(delta) => {
                 if let Some(ref mut lb) = self.state.image_lightbox {
-                    lb.zoom = (lb.zoom + delta).clamp(0.4, 6.0);
-                    if lb.zoom <= 1.0 {
+                    lb.zoom = (lb.zoom + delta).clamp(1.0, 6.0);
+                    if lb.zoom <= 1.001 {
+                        lb.zoom = 1.0;
                         lb.pan_x = 0.0;
                         lb.pan_y = 0.0;
                     }
@@ -1472,9 +1542,14 @@ impl EchoApp {
             }
             EchoUiMessage::PanImageLightbox { dx, dy } => {
                 if let Some(ref mut lb) = self.state.image_lightbox {
-                    let max_pan = (lb.zoom * 1200.0).max(400.0);
-                    lb.pan_x = (lb.pan_x + dx).clamp(-max_pan, max_pan);
-                    lb.pan_y = (lb.pan_y + dy).clamp(-max_pan, max_pan);
+                    if lb.zoom <= 1.001 {
+                        lb.pan_x = 0.0;
+                        lb.pan_y = 0.0;
+                    } else {
+                        let max_pan = (lb.zoom * 2200.0).max(600.0);
+                        lb.pan_x = (lb.pan_x + dx).clamp(-max_pan, max_pan);
+                        lb.pan_y = (lb.pan_y + dy).clamp(-max_pan, max_pan);
+                    }
                 }
             }
             EchoUiMessage::ResetImageLightboxZoom => {
@@ -1485,12 +1560,31 @@ impl EchoApp {
                 }
             }
             EchoUiMessage::CloseImageLightbox => {
-                if self.state.image_lightbox.is_some() {
-                    self.state.lightbox_closing = true;
-                    self.state.lightbox_spring.set_target(0.0);
-                    self.state.last_animation_instant = None;
+                let mut tasks = Vec::new();
+                if let Some(ref lb) = self.state.image_lightbox {
+                    if !self.state.lightbox_closing {
+                        self.state.lightbox_closing = true;
+                        self.state.lightbox_spring.set_target(0.0);
+                        self.state
+                            .lightbox_banner_spring
+                            .set_config(SpringConfig::SIDEBAR_GLIDE);
+                        self.state.lightbox_banner_spring.set_target(0.0);
+                        self.state.lightbox_top_hover = false;
+                        self.state.lightbox_top_chevron_spring.set_target(0.0);
+                        self.state.last_animation_instant = None;
+                        if let Some(ref mid) = lb.source_msg_id {
+                            let lb_seq = self.state.lightbox_open_seq;
+                            tasks.push(
+                                container::visible_bounds(ImageLightboxState::container_id_for(mid))
+                                    .map(move |r| {
+                                        EchoUiMessage::LightboxOriginBoundsReady(lb_seq, r)
+                                    }),
+                            );
+                        }
+                    }
                 }
-                return self.focus_composer_task();
+                tasks.push(self.focus_composer_task());
+                return Task::batch(tasks);
             }
             EchoUiMessage::WindowOpened(id) => {
                 self.state.main_window_id = Some(id);
@@ -1649,6 +1743,16 @@ impl EchoApp {
                             .map(move |r| EchoUiMessage::CallFullscreenStageBoundsReady(fs_seq, r)),
                     );
                 }
+                // Keep fullscreen image lightbox zoom-out target synced to the NEW window size!
+                if let Some(ref lb) = self.state.image_lightbox {
+                    if let Some(ref mid) = lb.source_msg_id {
+                        let lb_seq = self.state.lightbox_open_seq;
+                        tasks.push(
+                            container::visible_bounds(ImageLightboxState::container_id_for(mid))
+                                .map(move |r| EchoUiMessage::LightboxOriginBoundsReady(lb_seq, r)),
+                        );
+                    }
+                }
                 // Keep any open hero-morph modal's return destination synced to the NEW window size!
                 if !matches!(self.state.active_modal, ActiveModal::None) {
                     let source_id_opt = match self.state.modal_origin.source {
@@ -1730,10 +1834,21 @@ impl EchoApp {
                         DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
                 }
                 self.state.lightbox_spring.step(dt);
-                if self.state.lightbox_closing && self.state.lightbox_spring.value() <= 0.02 {
+                self.state.lightbox_banner_spring.step(dt);
+                self.state.lightbox_top_chevron_spring.step(dt);
+                if self.state.lightbox_closing
+                    && (self.state.lightbox_spring.value() <= 0.004
+                        || self.state.lightbox_spring.is_at_rest())
+                {
                     self.state.image_lightbox = None;
                     self.state.lightbox_closing = false;
-                    self.state.lightbox_spring = DampedSpring::new(0.0, SpringConfig::MODAL_POP);
+                    self.state.lightbox_banner_visible = true;
+                    self.state.lightbox_top_hover = false;
+                    self.state.lightbox_spring = DampedSpring::new(0.0, SpringConfig::HERO_MORPH);
+                    self.state.lightbox_banner_spring =
+                        DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
+                    self.state.lightbox_top_chevron_spring =
+                        DampedSpring::new(0.0, SpringConfig::EDGE_BOUNCE);
                 }
                 self.state.reply_banner_spring.step(dt);
                 if self.state.reply_target_id.is_none()
@@ -2012,10 +2127,29 @@ impl EchoApp {
                         && !self.state.context_menu_closing)
                 {
                     self.close_context_menu_animated();
-                } else if self.state.image_lightbox.is_some() && !self.state.lightbox_closing {
-                    self.state.lightbox_closing = true;
-                    self.state.lightbox_spring.set_target(0.0);
-                    self.state.last_animation_instant = None;
+                } else if let Some(ref lb) = self.state.image_lightbox {
+                    if !self.state.lightbox_closing {
+                        let source_mid = lb.source_msg_id.clone();
+                        let lb_seq = self.state.lightbox_open_seq;
+                        self.state.lightbox_closing = true;
+                        self.state.lightbox_spring.set_target(0.0);
+                        self.state
+                            .lightbox_banner_spring
+                            .set_config(SpringConfig::SIDEBAR_GLIDE);
+                        self.state.lightbox_banner_spring.set_target(0.0);
+                        self.state.lightbox_top_hover = false;
+                        self.state.lightbox_top_chevron_spring.set_target(0.0);
+                        self.state.last_animation_instant = None;
+                        if let Some(mid) = source_mid {
+                            return Task::batch([
+                                container::visible_bounds(ImageLightboxState::container_id_for(
+                                    &mid,
+                                ))
+                                .map(move |r| EchoUiMessage::LightboxOriginBoundsReady(lb_seq, r)),
+                                self.focus_composer_task(),
+                            ]);
+                        }
+                    }
                 } else if self.state.active_call_dropdown != ActiveCallDropdown::None {
                     self.close_call_dropdown_animated();
                 } else if self.state.call_fullscreen_video.is_some() {

@@ -59,6 +59,8 @@ pub enum ContextMenuTarget {
         file_path: String,
         /// Original friendly filename (`captura.png`).
         file_name: String,
+        /// Optional chat message ID owning this thumbnail (for exact hero-morph when opened via menu).
+        msg_id: Option<String>,
     },
     /// Right-click on a participant inside the Call mosaic (per-user volume, local mute, kick, mute/deafen, timeout).
     CallParticipant {
@@ -733,7 +735,15 @@ pub enum EchoUiMessage {
         size_bytes: u64,
         /// Format label (`PNG`, `JPEG`, `WEBP`, `SVG`, `HEIC`, `JPEG-XL`).
         format_label: String,
+        /// Optional chat message ID whose thumbnail launched the viewer (for hero-morph & hiding).
+        source_msg_id: Option<String>,
     },
+    /// Callback delivering the exact screen rectangle of the chat image thumbnail for hero-morph zoom-in/out.
+    LightboxOriginBoundsReady(u64, Option<iced::Rectangle>),
+    /// Shows or hides the centered floating top HUD pill in the image lightbox.
+    SetLightboxBannerVisible(bool),
+    /// Fires when the cursor enters/leaves the top edge of the image lightbox while the HUD pill is hidden.
+    SetLightboxTopEdgeHover(bool),
     /// Adjusts the fullscreen image lightbox zoom factor by delta (mouse wheel or +/- buttons).
     ZoomImageLightbox(f32),
     /// Pans the zoomed image in the fullscreen lightbox when dragging with left mouse button.

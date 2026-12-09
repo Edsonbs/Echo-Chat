@@ -21,103 +21,374 @@ use crate::state::{
     LiveVideoFrame,
 };
 use crate::theme::{
-    composite_over, danger_pill_button_style, modal_backdrop_animated_style,
-    modal_card_animated_style, subtle_pill_button_style, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC,
-    ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400, TEXT_MUTED, TEXT_PRIMARY,
+    composite_over, danger_pill_button_style, subtle_pill_button_style, ACCENT_CRIMSON,
+    ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400, TEXT_MUTED,
+    TEXT_PRIMARY,
 };
 
-/// Renders the full-window Image Lightbox overlay:
-/// - **Mouse wheel**: zooms in/out ONLY (zero scrollbars!)
-/// - **Left-click drag on image**: smoothly pans around the zoomed image
-/// - **Left-click outside image**: closes fullscreen and returns straight to chat
-/// - **Right-click**: opens Save / Copy image context menu.
+fn truncate_hud_label(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        raw.to_owned()
+    } else {
+        let mut s: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Renders the full-window cinema Image Lightbox overlay (matching fullscreen stream view):
+/// - Pure black progressive background & edge-to-edge proportional image fit (`100%` minimum zoom)
+/// - True shared-element hero-morph zooming out of and back into the exact chat thumbnail slot
+/// - Sleek centered opaque floating top HUD pill with concentric zoom capsule, hide/reveal chevron,
+///   Copy, Save, and Exit controls.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn render_image_lightbox(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
     let lb = state.image_lightbox.as_ref()?;
-    let anim_t = state.lightbox_spring.value().clamp(0.0, 1.0);
-    if anim_t <= 0.005 && state.lightbox_closing {
+    if !lb.bounds_ready {
+        return None;
+    }
+    let open_t = state.lightbox_spring.value().clamp(0.0, 1.0);
+    if state.lightbox_closing && open_t <= 0.003 {
         return None;
     }
 
     let size_label = format_file_size(lb.size_bytes);
-    let zoom_pct = (lb.zoom * 100.0).round();
+    let zoom_pct = (lb.zoom.max(1.0) * 100.0).round();
     let path_str = lb.file_path.display().to_string();
+    let title_label = truncate_hud_label(&lb.file_name, 34);
+    let meta_badge = format!(
+        "{} · {}×{} · {size_label}",
+        lb.format_label, lb.natural_w, lb.natural_h
+    );
 
-    let toolbar_h = (56.0 * anim_t).max(1.0);
-    let toolbar = container(
-        row![
-            Icon::Image.view(16.0, ACCENT_RESONANCE_CYAN),
-            Space::with_width(8),
-            column![
-                text(&lb.file_name).size(13).color(TEXT_PRIMARY),
-                text(format!(
-                    "{} • {} • Rueda: zoom | Arrastrar: mover | Clic fuera: volver",
-                    lb.format_label, size_label
-                ))
-                .size(11)
-                .color(TEXT_MUTED),
-            ]
-            .spacing(1),
-            Space::with_width(Length::Fill),
-            button(text("−").size(14))
-                .padding([5, 11])
-                .style(subtle_pill_button_style(false))
-                .on_press(EchoUiMessage::ZoomImageLightbox(-0.25)),
-            button(text(format!("{zoom_pct:.0}%")).size(11))
-                .padding([6, 10])
-                .style(subtle_pill_button_style(true))
-                .on_press(EchoUiMessage::ResetImageLightboxZoom),
-            button(text("+").size(14))
-                .padding([5, 11])
-                .style(subtle_pill_button_style(false))
-                .on_press(EchoUiMessage::ZoomImageLightbox(0.25)),
-            Space::with_width(6),
-            button(
-                row![
-                    Icon::Copy.view(13.0, ACCENT_RESONANCE_CYAN),
-                    Space::with_width(5),
-                    text("Copiar").size(12),
-                ]
-                .align_y(Alignment::Center)
-            )
-            .padding([6, 12])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::CopyImageToClipboard(path_str.clone())),
-            button(
-                row![
-                    Icon::Download.view(13.0, ACCENT_EMERALD_SYNC),
-                    Space::with_width(5),
-                    text("Guardar").size(12),
-                ]
-                .align_y(Alignment::Center)
-            )
-            .padding([6, 12])
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::SaveImageAs {
-                source_path: path_str.clone(),
-                suggested_name: lb.file_name.clone(),
+    let hud_surface = Color::from_rgb(0.072, 0.076, 0.098);
+    let hud_divider = move || -> Element<'_, EchoUiMessage> {
+        container(Space::with_width(Length::Fixed(1.0)))
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(20.0))
+            .style(move |_theme| iced::widget::container::Style {
+                background: Some(iced::Background::Color(composite_over(
+                    hud_surface,
+                    Color::WHITE,
+                    0.12,
+                ))),
+                ..iced::widget::container::Style::default()
+            })
+            .into()
+    };
+
+    let hide_banner_btn = button(
+        container(Icon::ChevronUp.view(14.0, TEXT_PRIMARY))
+            .width(Length::Fixed(34.0))
+            .height(Length::Fixed(24.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(move |_theme, status| {
+        let hovered = matches!(status, iced::widget::button::Status::Hovered);
+        let pressed = matches!(status, iced::widget::button::Status::Pressed);
+        let bg = if pressed {
+            Color::from_rgb(0.15, 0.17, 0.27)
+        } else if hovered {
+            Color::from_rgb(0.125, 0.145, 0.225)
+        } else {
+            Color::from_rgb(0.102, 0.108, 0.142)
+        };
+        iced::widget::button::Style {
+            background: Some(iced::Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: iced::Border {
+                radius: 12.0.into(),
+                width: 1.0,
+                color: if hovered {
+                    composite_over(bg, ACCENT_RESONANCE_CYAN, 0.65)
+                } else {
+                    composite_over(bg, Color::WHITE, 0.12)
+                },
+            },
+            shadow: iced::Shadow::default(),
+        }
+    })
+    .on_press(EchoUiMessage::SetLightboxBannerVisible(false));
+
+    // Row 1: Image identity + crisp metadata pill + hide chevron
+    let header_line = row![
+        container(Icon::Image.view(13.0, ACCENT_RESONANCE_CYAN))
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(26.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_theme| {
+                let bg = composite_over(hud_surface, ACCENT_RESONANCE_CYAN, 0.14);
+                iced::widget::container::Style {
+                    background: Some(iced::Background::Color(bg)),
+                    border: iced::Border {
+                        radius: 13.0.into(),
+                        width: 1.0,
+                        color: composite_over(bg, ACCENT_RESONANCE_CYAN, 0.34),
+                    },
+                    ..iced::widget::container::Style::default()
+                }
             }),
-            Space::with_width(6),
+        Space::with_width(8),
+        text(title_label).size(13).color(Color::WHITE),
+        Space::with_width(8),
+        container(text(meta_badge).size(10).color(TEXT_MUTED))
+            .padding([3, 9])
+            .style(move |_theme| {
+                let bg = Color::from_rgb(0.102, 0.108, 0.142);
+                iced::widget::container::Style {
+                    background: Some(iced::Background::Color(bg)),
+                    border: iced::Border {
+                        radius: 999.0.into(),
+                        width: 1.0,
+                        color: composite_over(bg, Color::WHITE, 0.10),
+                    },
+                    ..iced::widget::container::Style::default()
+                }
+            }),
+        Space::with_width(12),
+        hide_banner_btn,
+    ]
+    .align_y(Alignment::Center);
+
+    // Group A: Concentric full-pill zoom capsule (− | 100% | +), minimum locked at 100%
+    let zoom_capsule_bg = Color::from_rgb(0.095, 0.100, 0.132);
+    let zoom_pill_btn_style = move |is_active: bool| {
+        move |_theme: &Theme, status: iced::widget::button::Status| {
+            let hovered = matches!(status, iced::widget::button::Status::Hovered);
+            let pressed = matches!(status, iced::widget::button::Status::Pressed);
+            let disabled = matches!(status, iced::widget::button::Status::Disabled);
+            let bg = if disabled {
+                Color::from_rgb(0.088, 0.092, 0.120)
+            } else if pressed {
+                composite_over(zoom_capsule_bg, INDIGO_400, 0.28)
+            } else if is_active {
+                composite_over(
+                    zoom_capsule_bg,
+                    INDIGO_400,
+                    if hovered { 0.30 } else { 0.20 },
+                )
+            } else if hovered {
+                Color::from_rgb(0.145, 0.152, 0.205)
+            } else {
+                Color::from_rgb(0.118, 0.124, 0.162)
+            };
+            let border_col = if disabled {
+                composite_over(bg, Color::WHITE, 0.05)
+            } else if is_active {
+                composite_over(bg, INDIGO_400, 0.45)
+            } else if hovered {
+                composite_over(bg, Color::WHITE, 0.18)
+            } else {
+                composite_over(bg, Color::WHITE, 0.10)
+            };
+            iced::widget::button::Style {
+                background: Some(iced::Background::Color(bg)),
+                text_color: if disabled {
+                    TEXT_MUTED
+                } else {
+                    Color::WHITE
+                },
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    width: 1.0,
+                    color: border_col,
+                },
+                shadow: iced::Shadow::default(),
+            }
+        }
+    };
+
+    let can_zoom_out = lb.zoom > 1.001;
+    let zoom_out_btn = {
+        let b = button(
+            container(text("−").size(13))
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(26.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(zoom_pill_btn_style(false));
+        if can_zoom_out {
+            b.on_press(EchoUiMessage::ZoomImageLightbox(-0.25))
+        } else {
+            b
+        }
+    };
+    let zoom_group = container(
+        row![
+            zoom_out_btn,
             button(
-                row![
-                    Icon::Close.view(14.0, ACCENT_CRIMSON),
-                    Space::with_width(5),
-                    text("Volver al chat").size(12),
-                ]
-                .align_y(Alignment::Center)
+                container(text(format!("{zoom_pct:.0}%")).size(11))
+                    .height(Length::Fixed(26.0))
+                    .padding([0, 10])
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
             )
-            .padding([6, 14])
-            .style(danger_pill_button_style)
-            .on_press(EchoUiMessage::CloseImageLightbox),
+            .padding(0)
+            .style(zoom_pill_btn_style(can_zoom_out))
+            .on_press(EchoUiMessage::ResetImageLightboxZoom),
+            button(
+                container(text("+").size(13))
+                    .width(Length::Fixed(28.0))
+                    .height(Length::Fixed(26.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(zoom_pill_btn_style(false))
+            .on_press(EchoUiMessage::ZoomImageLightbox(0.25)),
         ]
-        .spacing(6)
+        .spacing(4)
         .align_y(Alignment::Center),
     )
-    .padding([10, 16])
-    .width(Length::Fill)
-    .height(Length::Fixed(toolbar_h))
-    .clip(true)
-    .style(modal_card_animated_style(anim_t));
+    .padding(3)
+    .style(move |_theme| iced::widget::container::Style {
+        background: Some(iced::Background::Color(zoom_capsule_bg)),
+        border: iced::Border {
+            radius: 999.0.into(),
+            width: 1.0,
+            color: composite_over(zoom_capsule_bg, Color::WHITE, 0.11),
+        },
+        ..iced::widget::container::Style::default()
+    });
+
+    // Group B: Image actions (Copy / Save)
+    let action_group = row![
+        button(
+            row![
+                Icon::Copy.view(12.0, ACCENT_RESONANCE_CYAN),
+                Space::with_width(5),
+                text("Copiar").size(11),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 11])
+        .style(subtle_pill_button_style(false))
+        .on_press(EchoUiMessage::CopyImageToClipboard(path_str.clone())),
+        button(
+            row![
+                Icon::Download.view(12.0, ACCENT_EMERALD_SYNC),
+                Space::with_width(5),
+                text("Guardar").size(11),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 11])
+        .style(subtle_pill_button_style(false))
+        .on_press(EchoUiMessage::SaveImageAs {
+            source_path: path_str.clone(),
+            suggested_name: lb.file_name.clone(),
+        }),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    // Group C: Exit button
+    let exit_btn = button(
+        row![
+            Icon::Close.view(12.0, ACCENT_RESONANCE_CYAN),
+            Space::with_width(5),
+            text("Salir").size(11),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([6, 13])
+    .style(subtle_pill_button_style(true))
+    .on_press(EchoUiMessage::CloseImageLightbox);
+
+    let controls_row = row![
+        zoom_group,
+        hud_divider(),
+        action_group,
+        hud_divider(),
+        exit_btn,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    // 100% opaque centered top HUD capsule (matching fullscreen stream cinema HUD)
+    let compact_banner = container(
+        column![header_line, controls_row]
+            .spacing(8)
+            .align_x(Alignment::Center),
+    )
+    .padding([10, 14])
+    .width(Length::Shrink)
+    .style(move |_theme| iced::widget::container::Style {
+        background: Some(iced::Background::Color(hud_surface)),
+        text_color: Some(TEXT_PRIMARY),
+        border: iced::Border {
+            radius: 18.0.into(),
+            width: 1.0,
+            color: composite_over(hud_surface, Color::WHITE, 0.14),
+        },
+        shadow: iced::Shadow::default(),
+    });
+
+    let banner_fade = ((open_t - 0.12) / 0.88).clamp(0.0, 1.0);
+    let banner_overlay = EdgeSlideOverlay::new(
+        compact_banner,
+        EdgeSlideAnchor::TopCenter { pad_y: 12.0 },
+        state.lightbox_banner_spring.value() * banner_fade,
+    );
+
+    // Top-edge reveal chevron (`⌄`) when header is hidden
+    let reveal_chevron_btn = button(
+        container(Icon::ChevronDown.view(16.0, Color::WHITE))
+            .width(Length::Fixed(52.0))
+            .height(Length::Fixed(28.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(|_theme, status| {
+        let hovered = matches!(status, iced::widget::button::Status::Hovered);
+        let pressed = matches!(status, iced::widget::button::Status::Pressed);
+        let bg = if pressed {
+            Color::from_rgb(0.15, 0.17, 0.27)
+        } else if hovered {
+            Color::from_rgb(0.115, 0.135, 0.215)
+        } else {
+            Color::from_rgb(0.082, 0.088, 0.122)
+        };
+        let border_col = if hovered {
+            composite_over(bg, ACCENT_RESONANCE_CYAN, 0.72)
+        } else {
+            composite_over(bg, Color::WHITE, 0.18)
+        };
+        iced::widget::button::Style {
+            background: Some(iced::Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: iced::Border {
+                radius: 14.0.into(),
+                width: 1.0,
+                color: border_col,
+            },
+            shadow: iced::Shadow::default(),
+        }
+    })
+    .on_press(EchoUiMessage::SetLightboxBannerVisible(true));
+
+    let mut top_chevron_overlay = EdgeSlideOverlay::new(
+        reveal_chevron_btn,
+        EdgeSlideAnchor::TopCenter { pad_y: 10.0 },
+        state.lightbox_top_chevron_spring.value(),
+    );
+    if !state.lightbox_banner_visible {
+        top_chevron_overlay = top_chevron_overlay.with_hover_trigger(
+            EdgeHoverZone::Top {
+                enter_px: 48.0,
+                leave_px: 78.0,
+            },
+            state.lightbox_top_hover,
+            EchoUiMessage::SetLightboxTopEdgeHover,
+        );
+    }
 
     let animated_gif_handle = state
         .gif_animations
@@ -128,33 +399,30 @@ pub fn render_image_lightbox(state: &EchoUiState) -> Option<Element<'_, EchoUiMe
             anim.frame_at(elapsed).cloned()
         });
 
-    let canvas_stage = Canvas::new(ImageLightboxCanvas {
-        lb,
-        animated_handle: animated_gif_handle,
-        anim_t,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    Some(
-        container(
-            column![toolbar, canvas_stage]
-                .spacing(10)
-                .padding(14)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
+    let canvas_stage = container(
+        Canvas::new(ImageLightboxCanvas {
+            lb,
+            animated_handle: animated_gif_handle,
+            open_t,
+        })
         .width(Length::Fill)
-        .height(Length::Fill)
-        .style(modal_backdrop_animated_style(anim_t))
-        .into(),
+        .height(Length::Fill),
     )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true);
+
+    let fs_stack = stack![canvas_stage, banner_overlay, top_chevron_overlay]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    Some(OpaqueStageBarrier::new(fs_stack, Color::TRANSPARENT).into())
 }
 
 struct ImageLightboxCanvas<'a> {
     lb: &'a ImageLightboxState,
     animated_handle: Option<iced_image::Handle>,
-    anim_t: f32,
+    open_t: f32,
 }
 
 #[derive(Default)]
@@ -164,32 +432,75 @@ struct LightboxDragState {
 }
 
 impl ImageLightboxCanvas<'_> {
-    /// Computes the exact rendered rectangle of the zoomed & panned image within `bounds`,
-    /// smoothly scaling in (`0.26 -> 1.0`) and zooming out (`1.0 -> 0.26`) via `anim_t`.
-    fn compute_image_rect(&self, bounds: Rectangle) -> Rectangle {
-        let avail_w = (bounds.width - 48.0).max(120.0);
-        let avail_h = (bounds.height - 32.0).max(120.0);
+    /// Computes the edge-to-edge full-window target rectangle (touching whichever window axis
+    /// limits first at `100%` zoom, identical to fullscreen streams!).
+    fn compute_target_rect(&self, bounds: Rectangle) -> Rectangle {
+        let avail_w = bounds.width.max(1.0);
+        let avail_h = bounds.height.max(1.0);
         #[allow(clippy::cast_precision_loss)]
         let nat_w = self.lb.natural_w.max(1) as f32;
         #[allow(clippy::cast_precision_loss)]
         let nat_h = self.lb.natural_h.max(1) as f32;
 
-        let t = self.anim_t.clamp(0.0, 1.0);
-        let anim_scale = 0.26 + 0.74 * t;
-        let fit_scale = (avail_w / nat_w).min(avail_h / nat_h).min(1.0);
-        let base_w = nat_w * fit_scale;
-        let base_h = nat_h * fit_scale;
-        let draw_w = (base_w * self.lb.zoom * anim_scale).max(48.0);
-        let draw_h = (base_h * self.lb.zoom * anim_scale).max(48.0);
+        // Edge-to-edge proportional fit along the limiting axis (100% zoom = touches window border!)
+        let fit_scale = (avail_w / nat_w).min(avail_h / nat_h);
+        let z = self.lb.zoom.max(1.0);
+        let draw_w = (nat_w * fit_scale * z).max(1.0);
+        let draw_h = (nat_h * fit_scale * z).max(1.0);
 
-        let cx = bounds.width * 0.5 + self.lb.pan_x * t;
-        let cy = bounds.height * 0.5 + self.lb.pan_y * t + (1.0 - t) * 24.0;
+        let max_pan_x = ((draw_w - avail_w) * 0.5).max(0.0);
+        let max_pan_y = ((draw_h - avail_h) * 0.5).max(0.0);
+        let cx = avail_w * 0.5 + self.lb.pan_x.clamp(-max_pan_x, max_pan_x);
+        let cy = avail_h * 0.5 + self.lb.pan_y.clamp(-max_pan_y, max_pan_y);
 
         Rectangle {
             x: cx - draw_w * 0.5,
             y: cy - draw_h * 0.5,
             width: draw_w,
             height: draw_h,
+        }
+    }
+
+    /// Computes the current animated rectangle interpolating smoothly between the exact chat
+    /// thumbnail `origin_rect` (`t = 0.0`) and `compute_target_rect` (`t = 1.0`).
+    fn compute_animated_rect(&self, bounds: Rectangle) -> Rectangle {
+        let t = self.open_t.clamp(0.0, 1.0);
+        let target_rect = self.compute_target_rect(bounds);
+        if t >= 0.998 {
+            return target_rect;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let nat_w = self.lb.natural_w.max(1) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let nat_h = self.lb.natural_h.max(1) as f32;
+
+        let start_rect = if let Some(orig) = self.lb.origin_rect {
+            let fit = (orig.width / nat_w).min(orig.height / nat_h);
+            let sw = (nat_w * fit).max(24.0);
+            let sh = (nat_h * fit).max(24.0);
+            Rectangle {
+                x: orig.x + (orig.width - sw) * 0.5,
+                y: orig.y + (orig.height - sh) * 0.5,
+                width: sw,
+                height: sh,
+            }
+        } else {
+            let scale0 = 0.72_f32;
+            let sw = (target_rect.width * scale0).max(64.0);
+            let sh = (target_rect.height * scale0).max(40.0);
+            Rectangle {
+                x: target_rect.x + (target_rect.width - sw) * 0.5,
+                y: target_rect.y + (target_rect.height - sh) * 0.5,
+                width: sw,
+                height: sh,
+            }
+        };
+
+        Rectangle {
+            x: start_rect.x + (target_rect.x - start_rect.x) * t,
+            y: start_rect.y + (target_rect.y - start_rect.y) * t,
+            width: (start_rect.width + (target_rect.width - start_rect.width) * t).max(16.0),
+            height: (start_rect.height + (target_rect.height - start_rect.height) * t).max(16.0),
         }
     }
 }
@@ -205,7 +516,7 @@ impl canvas::Program<EchoUiMessage> for ImageLightboxCanvas<'_> {
         cursor: mouse::Cursor,
     ) -> (canvas::event::Status, Option<EchoUiMessage>) {
         match event {
-            // Mouse wheel ALWAYS zooms in/out — NEVER scrolls!
+            // Mouse wheel ALWAYS zooms in/out (clamped >= 100%) — NEVER scrolls!
             canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 if cursor.position_in(bounds).is_some() {
                     let step = match delta {
@@ -218,15 +529,18 @@ impl canvas::Program<EchoUiMessage> for ImageLightboxCanvas<'_> {
                             Some(EchoUiMessage::ZoomImageLightbox(step)),
                         );
                     }
+                    return (canvas::event::Status::Captured, None);
                 }
             }
-            // Left-click inside image starts drag-to-pan; left-click OUTSIDE image returns to chat!
+            // Left-click inside zoomed image pans; left-click OUTSIDE image closes smoothly back to chat!
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds) {
-                    let img_rect = self.compute_image_rect(bounds);
+                    let img_rect = self.compute_animated_rect(bounds);
                     if img_rect.contains(pos) {
-                        drag.dragging = true;
-                        drag.last_pos = Some(pos);
+                        if self.lb.zoom > 1.005 {
+                            drag.dragging = true;
+                            drag.last_pos = Some(pos);
+                        }
                         return (canvas::event::Status::Captured, None);
                     }
                     return (
@@ -266,6 +580,7 @@ impl canvas::Program<EchoUiMessage> for ImageLightboxCanvas<'_> {
                         Some(EchoUiMessage::OpenContextMenu(ContextMenuTarget::Image {
                             file_path: self.lb.file_path.display().to_string(),
                             file_name: self.lb.file_name.clone(),
+                            msg_id: self.lb.source_msg_id.clone(),
                         })),
                     );
                 }
@@ -285,9 +600,12 @@ impl canvas::Program<EchoUiMessage> for ImageLightboxCanvas<'_> {
             return mouse::Interaction::Grabbing;
         }
         if let Some(pos) = cursor.position_in(bounds) {
-            let img_rect = self.compute_image_rect(bounds);
+            let img_rect = self.compute_animated_rect(bounds);
             if img_rect.contains(pos) {
-                return mouse::Interaction::Grab;
+                if self.lb.zoom > 1.005 {
+                    return mouse::Interaction::Grab;
+                }
+                return mouse::Interaction::default();
             }
             return mouse::Interaction::Pointer;
         }
@@ -303,21 +621,28 @@ impl canvas::Program<EchoUiMessage> for ImageLightboxCanvas<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let t = self.anim_t.clamp(0.0, 1.0);
-        let img_rect = self.compute_image_rect(bounds);
+        let t = self.open_t.clamp(0.0, 1.0);
 
-        // Soft atmospheric frosted-glass glow behind the zooming image
-        let halo_r = (img_rect.width.max(img_rect.height) * 0.62).max(80.0);
-        let center = Point::new(
-            img_rect.x + img_rect.width * 0.5,
-            img_rect.y + img_rect.height * 0.5,
+        // 0. Pure cinema black backdrop fading smoothly 0% -> 100% on open (and reverse on close)
+        frame.fill_rectangle(
+            Point::ORIGIN,
+            bounds.size(),
+            Color::from_rgba(0.0, 0.0, 0.0, t),
         );
-        for (mul, alpha) in [(1.18_f32, 0.055_f32), (0.96, 0.07), (0.76, 0.08)] {
-            let circle = Path::circle(center, halo_r * mul);
-            frame.fill(
-                &circle,
-                Color::from_rgba(0.18, 0.20, 0.34, alpha * t),
+
+        let img_rect = self.compute_animated_rect(bounds);
+
+        if t < 0.995 {
+            // Subtle elevation shadow beneath the flying image during hero-morph flight
+            let lift = (1.0 - t).clamp(0.0, 1.0);
+            let glow_rect = Path::rectangle(
+                Point::new(img_rect.x - 6.0 * lift, img_rect.y + 6.0 * lift),
+                Size::new(
+                    img_rect.width + 12.0 * lift,
+                    img_rect.height + 12.0 * lift,
+                ),
             );
+            frame.fill(&glow_rect, Color::from_rgba(0.0, 0.0, 0.0, 0.42 * lift));
         }
 
         let is_svg = self.lb.format_label.eq_ignore_ascii_case("SVG")
@@ -330,17 +655,6 @@ impl canvas::Program<EchoUiMessage> for ImageLightboxCanvas<'_> {
 
         if let Some(ref anim_h) = self.animated_handle {
             frame.draw_image(img_rect, anim_h);
-
-            let border_path = Path::rectangle(
-                Point::new(img_rect.x, img_rect.y),
-                Size::new(img_rect.width, img_rect.height),
-            );
-            frame.stroke(
-                &border_path,
-                Stroke::default()
-                    .with_width(1.0)
-                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16 * t)),
-            );
         } else if self.lb.file_path.exists() {
             if is_svg {
                 let handle = svg::Handle::from_path(&self.lb.file_path);
@@ -349,17 +663,6 @@ impl canvas::Program<EchoUiMessage> for ImageLightboxCanvas<'_> {
                 let handle = iced_image::Handle::from_path(&self.lb.file_path);
                 frame.draw_image(img_rect, &handle);
             }
-
-            let border_path = Path::rectangle(
-                Point::new(img_rect.x, img_rect.y),
-                Size::new(img_rect.width, img_rect.height),
-            );
-            frame.stroke(
-                &border_path,
-                Stroke::default()
-                    .with_width(1.0)
-                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16 * t)),
-            );
         }
 
         vec![frame.into_geometry()]

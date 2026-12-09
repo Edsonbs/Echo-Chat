@@ -31,7 +31,7 @@ use crate::physics_widgets::{
 };
 use crate::responsive::ResponsiveMetrics;
 use crate::slide_transition::{slide_transition, SlideAxis};
-use crate::state::{format_file_size, EchoUiState, ModalSourceKind};
+use crate::state::{format_file_size, EchoUiState, ImageLightboxState, ModalSourceKind};
 use crate::theme::{
     avatar_circle_style, composite_over, composer_pill_container_style, danger_pill_button_style,
     dark_scrollable_style, floating_input_style, floating_island_style, ghost_text_button_style,
@@ -1449,8 +1449,13 @@ fn render_real_attachment_widget<'a>(
             .into()
         };
 
+        let is_lightbox_source = state
+            .image_lightbox
+            .as_ref()
+            .is_some_and(|lb| lb.bounds_ready && lb.source_msg_id.as_deref() == Some(msg_id));
+
         // Subtle translucent bottom hover strip showing weight & image format (e.g. "PNG • 1.4 MB")
-        let layered: Element<'a, EchoUiMessage> = if is_hovered {
+        let layered: Element<'a, EchoUiMessage> = if is_hovered && !is_lightbox_source {
             let hover_footer = container(
                 container(
                     row![
@@ -1490,23 +1495,36 @@ fn render_real_attachment_widget<'a>(
             visual
         };
 
-        let interactive_img = mouse_area(container(layered).clip(true))
-            .interaction(mouse::Interaction::Pointer)
-            .on_enter(EchoUiMessage::SetHoveredImage(Some(msg_id.to_owned())))
-            .on_exit(EchoUiMessage::SetHoveredImage(None))
-            .on_press(EchoUiMessage::OpenImageLightbox {
-                file_path: resolved_path.clone(),
-                file_name: att.file_name.clone(),
-                size_bytes: att.size_bytes,
-                format_label,
-            })
-            .on_right_press(EchoUiMessage::OpenContextMenu(ContextMenuTarget::Image {
-                file_path: resolved_path,
-                file_name: att.file_name,
-            }));
+        let img_box = container(layered)
+            .id(ImageLightboxState::container_id_for(msg_id))
+            .clip(true);
+
+        let interactive_img: Element<'a, EchoUiMessage> = if is_lightbox_source {
+            // Keep 100% exact layout geometry & live `visible_bounds` while hiding the painted thumbnail
+            // so the shared-element zoom-in / zoom-out visibly lifts out of and lands back into this slot!
+            hidden_layout_proxy(img_box)
+        } else {
+            mouse_area(img_box)
+                .interaction(mouse::Interaction::Pointer)
+                .on_enter(EchoUiMessage::SetHoveredImage(Some(msg_id.to_owned())))
+                .on_exit(EchoUiMessage::SetHoveredImage(None))
+                .on_press(EchoUiMessage::OpenImageLightbox {
+                    file_path: resolved_path.clone(),
+                    file_name: att.file_name.clone(),
+                    size_bytes: att.size_bytes,
+                    format_label,
+                    source_msg_id: Some(msg_id.to_owned()),
+                })
+                .on_right_press(EchoUiMessage::OpenContextMenu(ContextMenuTarget::Image {
+                    file_path: resolved_path,
+                    file_name: att.file_name,
+                    msg_id: Some(msg_id.to_owned()),
+                }))
+                .into()
+        };
 
         if att.caption.trim().is_empty() {
-            return interactive_img.into();
+            return interactive_img;
         }
         return column![
             interactive_img,
