@@ -1171,6 +1171,16 @@ struct SharedAudioState {
     mic_gain_x100: AtomicU32,
     /// `true` to enable intelligent neural voice noise suppression (RNNoise GRU + speech-tail preservation).
     noise_suppression_enabled: AtomicBool,
+    /// `true` for automatic voice input sensitivity (Discord-style Auto mode); `false` enables manual dB gate.
+    input_sensitivity_auto: AtomicBool,
+    /// Manual input sensitivity gate threshold in dBFS (`-100.0..=0.0`, stored as `f32::to_bits`).
+    input_sensitivity_db_bits: AtomicU32,
+    /// `true` while the Profile Settings mic sensitivity panel is open (updates live meter even outside a call).
+    mic_monitor_active: AtomicBool,
+    /// Live smoothed microphone level in dBFS (`-100.0..=0.0`, stored as `f32::to_bits`) for the settings meter.
+    live_mic_db_bits: AtomicU32,
+    /// `true` when the microphone signal is currently above the active voice sensitivity threshold.
+    live_mic_gate_open: AtomicBool,
     /// Active native OS microphone sample rate used for lossless uncompressed P2P voice transmission.
     target_sample_rate_hz: AtomicU32,
     /// Active native OS microphone bit depth (`8`, `16`, `24`, `32`) used for lossless P2P voice transmission.
@@ -1232,6 +1242,11 @@ impl AudioEngineHandle {
             deafened: AtomicBool::new(false),
             mic_gain_x100: AtomicU32::new(100),
             noise_suppression_enabled: AtomicBool::new(true),
+            input_sensitivity_auto: AtomicBool::new(true),
+            input_sensitivity_db_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            mic_monitor_active: AtomicBool::new(false),
+            live_mic_db_bits: AtomicU32::new((-100.0_f32).to_bits()),
+            live_mic_gate_open: AtomicBool::new(false),
             target_sample_rate_hz: AtomicU32::new(DEFAULT_VOICE_SAMPLE_RATE_HZ),
             target_bit_depth: AtomicU32::new(24),
             active_output_sr: AtomicU32::new(DEFAULT_VOICE_SAMPLE_RATE_HZ),
@@ -1626,6 +1641,62 @@ impl AudioEngineHandle {
     #[must_use]
     pub fn noise_suppression_enabled(&self) -> bool {
         self.shared.noise_suppression_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Configures Discord-style microphone input sensitivity (`auto = true` disables manual gate;
+    /// `auto = false` applies a smooth hysteresis gate at `threshold_db` in `-100.0..=0.0` dBFS).
+    pub fn set_input_sensitivity(&self, auto: bool, threshold_db: f32) {
+        let clamped = if threshold_db.is_finite() {
+            threshold_db.clamp(-100.0, 0.0)
+        } else {
+            -60.0
+        };
+        self.shared
+            .input_sensitivity_auto
+            .store(auto, Ordering::Relaxed);
+        self.shared
+            .input_sensitivity_db_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Returns `(auto_sensitivity, threshold_db)` for the microphone input gate.
+    #[must_use]
+    pub fn input_sensitivity(&self) -> (bool, f32) {
+        let auto = self.shared.input_sensitivity_auto.load(Ordering::Relaxed);
+        let db = f32::from_bits(self.shared.input_sensitivity_db_bits.load(Ordering::Relaxed));
+        (auto, db.clamp(-100.0, 0.0))
+    }
+
+    /// Enables or disables live microphone level metering outside active calls (for Profile Settings UI).
+    pub fn set_mic_monitor_active(&self, active: bool) {
+        self.shared
+            .mic_monitor_active
+            .store(active, Ordering::Relaxed);
+        if !active && !self.shared.in_call.load(Ordering::Relaxed) {
+            self.shared
+                .live_mic_db_bits
+                .store((-100.0_f32).to_bits(), Ordering::Relaxed);
+            self.shared
+                .live_mic_gate_open
+                .store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the live smoothed microphone input level in dBFS (`-100.0..=0.0`).
+    #[must_use]
+    pub fn live_mic_level_db(&self) -> f32 {
+        let v = f32::from_bits(self.shared.live_mic_db_bits.load(Ordering::Relaxed));
+        if v.is_finite() {
+            v.clamp(-100.0, 0.0)
+        } else {
+            -100.0
+        }
+    }
+
+    /// Returns `true` when the microphone input currently passes the active voice sensitivity gate.
+    #[must_use]
+    pub fn live_mic_gate_open(&self) -> bool {
+        self.shared.live_mic_gate_open.load(Ordering::Relaxed)
     }
 
     /// Deafens or undeafens incoming call audio (silences all remote call peers immediately).
@@ -2419,7 +2490,7 @@ struct SmartVoiceDenoiser {
     in_pos: usize,
     /// Consecutive frames with strong non-impulsive neural speech probability (prevents 5 ms keyboard clicks from opening speech!).
     onset_streak: u8,
-    /// Remaining 10 ms frames of speech-tail protection (350 ms) so phrase endings NEVER chop off.
+    /// Remaining 10 ms frames of speech-tail protection (450 ms) so phrase endings NEVER chop off.
     hangover_frames: u32,
     clarity_blend: f32,
     post_gain: f32,
@@ -2584,68 +2655,70 @@ impl SmartVoiceDenoiser {
         let crest = if rms > 1e-5 { peak / rms } else { 10.0 };
 
         // Run pure-Rust RNNoise GRU recurrent neural network (~0.25% CPU in release)
+        // Constant input scale guarantees RNNoise's internal stationary-noise tracker stays rock-solid!
         let vad_prob = self.rnnoise.process_frame(&mut self.out_48k, &scaled_in);
+        // Sharp 5 ms mechanical keyboard clicks have high crest (>= 5.2) during silence.
+        // We ONLY use `is_impulsive_click` to prevent isolated keystrokes from falsely OPENING
+        // the gate from silence — once speaking (`hangover_frames > 0`), human plosives (/p/, /t/, /k/)
+        // are NEVER rejected!
         let is_impulsive_click = crest >= 5.2;
 
-        // Schmitt-trigger neural VAD hysteresis:
-        // - OPENING from silence requires high speech confidence (prevents fans & 5ms keyboard strikes
-        //   from ever opening the voice envelope!).
-        // - SUSTAINING an active sentence holds open down to `vad >= 0.28` with 350 ms hangover so
-        //   quiet trailing words, breaths, and Spanish `/s/`/`/f/` endings NEVER cut off!
+        // Smooth Schmitt-trigger neural VAD hysteresis:
+        // - OPENING from silence (rejects stationary fan hum & 5 ms keyboard strikes):
+        //   * Immediate (10 ms) at `vad >= 0.78`
+        //   * Standard (20 ms, 2 consecutive frames) at `vad >= 0.60`
+        // - SUSTAINING active speech: holds open down to `vad >= 0.15` with 500 ms hangover
+        //   regardless of plosive crest factor, so soft mics, breaths & Spanish endings NEVER chop!
         if self.hangover_frames > 0 {
-            if vad_prob >= 0.28 && (!is_impulsive_click || vad_prob >= 0.60) {
-                self.hangover_frames = 35; // 350 ms speech-tail protection
+            if vad_prob >= 0.15 {
+                self.hangover_frames = 50; // 500 ms speech-tail protection
             } else {
                 self.hangover_frames -= 1;
             }
             self.onset_streak = 2;
-        } else {
-            let strong_onset = !is_impulsive_click && vad_prob >= 0.62;
-            let immediate_voice = !is_impulsive_click && vad_prob >= 0.80;
-            if immediate_voice {
-                self.onset_streak = 2;
-                self.hangover_frames = 35;
-            } else if strong_onset {
-                self.onset_streak = self.onset_streak.saturating_add(1);
-                if self.onset_streak >= 2 {
-                    self.hangover_frames = 35;
-                }
-            } else {
-                self.onset_streak = 0;
+        } else if !is_impulsive_click && vad_prob >= 0.78 {
+            self.onset_streak = 2;
+            self.hangover_frames = 50;
+        } else if !is_impulsive_click && vad_prob >= 0.60 {
+            self.onset_streak = self.onset_streak.saturating_add(1);
+            if self.onset_streak >= 2 {
+                self.hangover_frames = 50;
             }
+        } else {
+            self.onset_streak = 0;
         }
 
         let speech_open = self.hangover_frames > 0;
 
         // Preserve natural breathy voice clarity ONLY on non-impulsive active speech;
         // mechanical keyboard clicks & idle noise ALWAYS get 0% dry bleed!
-        let target_clarity = if speech_open && !is_impulsive_click && vad_prob >= 0.65 {
-            0.06
-        } else if speech_open && !is_impulsive_click && self.hangover_frames >= 16 && vad_prob >= 0.25 {
+        let target_clarity = if speech_open && !is_impulsive_click && vad_prob >= 0.50 {
+            0.08
+        } else if speech_open && !is_impulsive_click && self.hangover_frames >= 20 && vad_prob >= 0.18 {
             0.06
         } else {
             0.0
         };
         let prev_clarity = self.clarity_blend;
         let clarity_alpha = if target_clarity > prev_clarity {
-            0.45
+            0.50
         } else {
-            0.25
+            0.22
         };
         self.clarity_blend = prev_clarity + (target_clarity - prev_clarity) * clarity_alpha;
         let new_clarity = self.clarity_blend;
 
-        // Smooth velvet noise floor when idle (-24 dB on top of RNNoise's spectral mask -> -30..-55 dB
-        // total on keyboards & fans!) with near-instant attack on speech onset so first syllables NEVER clip.
+        // Smooth velvet noise floor when idle (-17 dB on top of RNNoise's ~15 dB spectral mask ->
+        // ~32 dB total on fans & keyboards, without harsh hard-gating on quiet microphones!)
         let prev_pg = self.post_gain;
         if speech_open {
-            self.post_gain = prev_pg + (1.0 - prev_pg) * 0.90;
+            self.post_gain = prev_pg + (1.0 - prev_pg) * 0.92;
         } else if is_impulsive_click {
             // Extra transient suppression for sharp mechanical keystrokes while not speaking
-            self.post_gain = prev_pg * 0.55 + 0.04 * 0.45;
+            self.post_gain = prev_pg * 0.50 + 0.05 * 0.50;
         } else {
-            // Smooth ~110 ms release into velvet idle floor (0.06 = -24.4 dB)
-            self.post_gain = prev_pg * 0.82 + 0.06 * 0.18;
+            // Smooth ~160 ms release into velvet idle floor (0.14 = -17 dB)
+            self.post_gain = prev_pg * 0.87 + 0.14 * 0.13;
         }
         let new_pg = self.post_gain;
 
@@ -2693,6 +2766,10 @@ struct MicDspChain {
     lp_state: f32,
     use_lp: bool,
     denoiser: SmartVoiceDenoiser,
+    /// Smooth Discord-style manual input sensitivity gate gain (`0.0..=1.0`).
+    gate_gain: f32,
+    /// Remaining hold samples (~320 ms) before manual gate begins smooth release.
+    gate_hold_samples: u32,
     resamp_pos: f64,
     prev_filtered: f32,
     has_prev: bool,
@@ -2724,6 +2801,8 @@ impl MicDspChain {
             lp_state: 0.0,
             use_lp,
             denoiser: SmartVoiceDenoiser::new(in_rate.max(8_000)),
+            gate_gain: 1.0,
+            gate_hold_samples: 0,
             resamp_pos: 0.0,
             prev_filtered: 0.0,
             has_prev: false,
@@ -2882,11 +2961,16 @@ fn ingest_input_f32(
         .voice_recorder
         .lock()
         .is_ok_and(|r| r.active);
+    let is_monitoring = shared.mic_monitor_active.load(Ordering::Relaxed);
 
-    if !in_call && !is_recording {
+    if !in_call && !is_recording && !is_monitoring {
         shared
             .local_voice_level
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        shared
+            .live_mic_db_bits
+            .store((-100.0_f32).to_bits(), Ordering::Relaxed);
+        shared.live_mic_gate_open.store(false, Ordering::Relaxed);
         return;
     }
 
@@ -2915,6 +2999,71 @@ fn ingest_input_f32(
             frame.iter().copied().sum::<f32>() * inv_ch
         };
         dsp.process_mono_sample(mono, total_mic_gain, noise_suppression, temp_out);
+    }
+
+    // Measure live pre-gate dBFS level for BOTH the Profile Settings Discord-style meter AND manual gate
+    let sens_auto = shared.input_sensitivity_auto.load(Ordering::Relaxed);
+    let sens_thresh_db =
+        f32::from_bits(shared.input_sensitivity_db_bits.load(Ordering::Relaxed)).clamp(-100.0, 0.0);
+    if !temp_out.is_empty() {
+        let sum_sq: f32 = temp_out.iter().map(|s| s * s).sum();
+        #[allow(clippy::cast_precision_loss)]
+        let rms = (sum_sq / temp_out.len() as f32).sqrt();
+        let inst_db = if rms > 1e-5 {
+            (20.0 * rms.log10()).clamp(-100.0, 0.0)
+        } else {
+            -100.0
+        };
+        let prev_db = f32::from_bits(shared.live_mic_db_bits.load(Ordering::Relaxed));
+        let prev_db = if prev_db.is_finite() {
+            prev_db.clamp(-100.0, 0.0)
+        } else {
+            -100.0
+        };
+        let smooth_db = if inst_db > prev_db {
+            prev_db * 0.30 + inst_db * 0.70
+        } else {
+            prev_db * 0.82 + inst_db * 0.18
+        };
+        shared
+            .live_mic_db_bits
+            .store(smooth_db.to_bits(), Ordering::Relaxed);
+
+        let hold_reset = (dsp.out_rate.saturating_mul(32) / 100).max(2_560); // 320 ms hold
+        let gate_active = if sens_auto {
+            dsp.gate_hold_samples = hold_reset;
+            dsp.gate_gain = 1.0;
+            inst_db >= -58.0 || smooth_db >= -56.0
+        } else {
+            let open_now = inst_db >= sens_thresh_db
+                || (dsp.gate_hold_samples > 0 && inst_db >= (sens_thresh_db - 4.0));
+            if open_now {
+                dsp.gate_hold_samples = hold_reset;
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                let n_u32 = temp_out.len() as u32;
+                dsp.gate_hold_samples = dsp.gate_hold_samples.saturating_sub(n_u32);
+            }
+            let target_gain = if dsp.gate_hold_samples > 0 { 1.0 } else { 0.0 };
+            #[allow(clippy::cast_precision_loss)]
+            let atk_step = 1.0 / (0.004 * dsp.out_rate as f32).max(1.0); // 4 ms click-free attack
+            #[allow(clippy::cast_precision_loss)]
+            let rel_step = 1.0 / (0.090 * dsp.out_rate as f32).max(1.0); // 90 ms smooth release
+            if in_call && !is_recording {
+                for s in temp_out.iter_mut() {
+                    if target_gain > dsp.gate_gain {
+                        dsp.gate_gain = (dsp.gate_gain + atk_step).min(1.0);
+                    } else if target_gain < dsp.gate_gain {
+                        dsp.gate_gain = (dsp.gate_gain - rel_step).max(0.0);
+                    }
+                    *s *= dsp.gate_gain;
+                }
+            }
+            dsp.gate_hold_samples > 0
+        };
+        shared
+            .live_mic_gate_open
+            .store(gate_active, Ordering::Relaxed);
     }
 
     if in_call {
@@ -3622,6 +3771,11 @@ mod tests {
             deafened: AtomicBool::new(false),
             mic_gain_x100: AtomicU32::new(100),
             noise_suppression_enabled: AtomicBool::new(true),
+            input_sensitivity_auto: AtomicBool::new(true),
+            input_sensitivity_db_bits: AtomicU32::new((-60.0_f32).to_bits()),
+            mic_monitor_active: AtomicBool::new(false),
+            live_mic_db_bits: AtomicU32::new((-100.0_f32).to_bits()),
+            live_mic_gate_open: AtomicBool::new(false),
             target_sample_rate_hz: AtomicU32::new(48_000),
             target_bit_depth: AtomicU32::new(24),
             active_output_sr: AtomicU32::new(48_000),
@@ -3824,6 +3978,34 @@ mod tests {
         assert!(
             tail_retention >= 0.55,
             "Soft phrase tail was chopped off (tail_retention = {tail_retention:.3})"
+        );
+
+        // 4. Verify QUIET microphone (-36 dBFS soft voice) passes cleanly without chopping!
+        let mut quiet_denoiser = SmartVoiceDenoiser::new(48_000);
+        let mut quiet_in_sq = 0.0_f64;
+        let mut quiet_out_sq = 0.0_f64;
+        for i in 0..28_800 {
+            let t = i as f32 / 48_000.0;
+            let f0 = 140.0 + 10.0 * (2.0 * PI * 3.0 * t).sin();
+            let mut voice = 0.0_f32;
+            for h in 1..=12 {
+                let fh = f0 * h as f32;
+                let formant = 1.0 / (1.0 + ((fh - 620.0) / 300.0).powi(2))
+                    + 0.65 / (1.0 + ((fh - 1_700.0) / 400.0).powi(2));
+                voice += formant * (2.0 * PI * fh * t).sin();
+            }
+            // Quiet headset mic (~0.015 RMS, -36 dBFS!)
+            let x = (voice * 0.012).clamp(-0.2, 0.2);
+            let y = quiet_denoiser.process_sample(x, true);
+            if i >= 7_200 {
+                quiet_in_sq += f64::from(x) * f64::from(x);
+                quiet_out_sq += f64::from(y) * f64::from(y);
+            }
+        }
+        let quiet_retention = (quiet_out_sq / quiet_in_sq.max(1e-12)).sqrt();
+        assert!(
+            quiet_retention >= 0.60,
+            "Quiet microphone voice must NOT chop off (quiet_retention = {quiet_retention:.3})"
         );
     }
 }

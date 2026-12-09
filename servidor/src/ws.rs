@@ -1,6 +1,8 @@
 //! Ultra-lightweight WebSocket hub for real-time chat push, presence, authoritative
-//! single-call-per-conversation rooms, direct P2P UDP/X25519 signaling, and automatic
-//! zero-knowledge E2EE binary audio relay fallback for Symmetric NAT / CGNAT peers.
+//! single-call-per-conversation rooms, and direct P2P UDP/IPv6 + X25519 signaling.
+//!
+//! Strictly **0 bytes/s of call voice or screen-share video** ever pass through this server:
+//! all media travels 100% Peer-to-Peer over encrypted UDP.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -15,23 +17,12 @@ use crate::db::ServerDb;
 use crate::models::{ActiveCallRoomDto, CallParticipantSummaryDto, WsPacket};
 use crate::security::{is_valid_hex_64, MAX_WS_PAYLOAD_BYTES};
 
-/// Magic byte identifying Echo zero-knowledge E2EE binary call-relay frames.
-pub const E2EE_RELAY_MAGIC: u8 = 0xEC;
-/// Kind byte identifying an E2EE peer media datagram forwarded between verified room peers.
-pub const E2EE_RELAY_KIND_MEDIA: u8 = 0x01;
-
-/// Bounded per-connection outgoing queue size (prevents slow-loris / OOM DoS by hostile clients).
-const WS_OUTBOUND_CHANNEL_CAP: usize = 512;
-/// Queue slots strictly reserved for critical JSON signaling/chat frames (binary relay yields first).
-const WS_BINARY_RESERVED_HEADROOM: usize = 64;
+/// Bounded per-connection outgoing JSON queue size (prevents slow-loris / OOM DoS by hostile clients).
+const WS_OUTBOUND_CHANNEL_CAP: usize = 256;
 /// Maximum simultaneous WebSocket connections allowed per authenticated user.
 const MAX_WS_CONNS_PER_USER: usize = 8;
 /// Maximum incoming JSON WebSocket frames permitted per second per connection.
 const MAX_WS_FRAMES_PER_SEC: usize = 60;
-/// Maximum incoming binary E2EE relay frames permitted per second per connection.
-const MAX_WS_RELAY_FRAMES_PER_SEC: usize = 420;
-/// Maximum binary E2EE relay frame size in bytes (audio ADPCM + header + AEAD fits in ~350 B).
-const MAX_WS_RELAY_PAYLOAD_BYTES: usize = 2_048;
 /// Maximum sensitive call-invite / moderation frames permitted per 10 seconds per connection.
 const MAX_WS_MOD_FRAMES_PER_10S: usize = 40;
 /// Periodic native WebSocket Ping sent by server to detect dead TCP sockets rapidly behind proxies.
@@ -45,11 +36,10 @@ const SOLO_WAITING_STALE_TIMEOUT: Duration = Duration::from_secs(240);
 /// Window during which a newly connecting user receives pending ringing invites automatically.
 const PENDING_INVITE_DELIVERY_WINDOW: Duration = Duration::from_secs(50);
 
-/// Outbound WebSocket frame sent through a user's bounded channel.
+/// Outbound WebSocket JSON text frame sent through a user's bounded channel.
 #[derive(Debug, Clone)]
 pub enum WsOutFrame {
     Text(String),
-    Binary(Vec<u8>),
 }
 
 type ClientTx = mpsc::Sender<WsOutFrame>;
@@ -648,20 +638,6 @@ impl WsHub {
         }
     }
 
-    /// Forwards an opaque zero-knowledge E2EE binary media relay frame to `user_id`,
-    /// yielding automatically if the recipient's outbound queue is near capacity so critical
-    /// JSON signaling and chat frames are NEVER dropped.
-    pub async fn send_binary_to_user(&self, user_id: &str, payload: Vec<u8>) {
-        let map = self.connections.read().await;
-        if let Some(list) = map.get(user_id) {
-            for (_, tx) in list {
-                if tx.capacity() > WS_BINARY_RESERVED_HEADROOM {
-                    let _ = tx.try_send(WsOutFrame::Binary(payload.clone()));
-                }
-            }
-        }
-    }
-
     /// Sends a serialized [`WsPacket`] to every user ID in `user_ids` (optionally excluding `skip_user`).
     pub async fn broadcast_to_users(
         &self,
@@ -686,62 +662,8 @@ impl WsHub {
     }
 }
 
-/// Parses an incoming zero-knowledge E2EE binary relay frame:
-/// `[0xEC, 0x01, to_uid_len: u8, to_uid..., call_id_len: u8, call_id..., e2ee_payload...]`
-pub fn parse_e2ee_relay_frame(data: &[u8]) -> Option<(&str, &str, &[u8])> {
-    if data.len() > MAX_WS_RELAY_PAYLOAD_BYTES || data.len() < 4 + 29 {
-        return None;
-    }
-    if data[0] != E2EE_RELAY_MAGIC || data[1] != E2EE_RELAY_KIND_MEDIA {
-        return None;
-    }
-    let to_len = usize::from(data[2]);
-    if to_len == 0 || to_len > 64 || 3 + to_len + 1 >= data.len() {
-        return None;
-    }
-    let to_uid = std::str::from_utf8(&data[3..3 + to_len]).ok()?;
-    let call_len_idx = 3 + to_len;
-    let call_len = usize::from(data[call_len_idx]);
-    let payload_off = call_len_idx + 1 + call_len;
-    if call_len == 0 || call_len > 80 || payload_off + 29 > data.len() {
-        return None;
-    }
-    let call_id = std::str::from_utf8(&data[call_len_idx + 1..payload_off]).ok()?;
-    let e2ee_payload = &data[payload_off..];
-    Some((to_uid, call_id, e2ee_payload))
-}
-
-/// Encodes an outbound zero-knowledge E2EE binary relay frame stamped with the server-verified `from_user_id`.
-pub fn build_e2ee_relay_frame(
-    peer_user_id: &str,
-    call_id: &str,
-    e2ee_payload: &[u8],
-) -> Option<Vec<u8>> {
-    let peer_bytes = peer_user_id.as_bytes();
-    let call_bytes = call_id.as_bytes();
-    let peer_len = u8::try_from(peer_bytes.len()).ok()?;
-    let call_len = u8::try_from(call_bytes.len()).ok()?;
-    if peer_len == 0 || peer_len > 64 || call_len == 0 || call_len > 80 || e2ee_payload.len() < 29 {
-        return None;
-    }
-    let total = 4 + peer_bytes.len() + call_bytes.len() + e2ee_payload.len();
-    if total > MAX_WS_RELAY_PAYLOAD_BYTES {
-        return None;
-    }
-    let mut out = Vec::with_capacity(total);
-    out.push(E2EE_RELAY_MAGIC);
-    out.push(E2EE_RELAY_KIND_MEDIA);
-    out.push(peer_len);
-    out.extend_from_slice(peer_bytes);
-    out.push(call_len);
-    out.extend_from_slice(call_bytes);
-    out.extend_from_slice(e2ee_payload);
-    Some(out)
-}
-
 struct WsConnRateGuard {
     frames_1s: VecDeque<Instant>,
-    relay_frames_1s: VecDeque<Instant>,
     sensitive_10s: VecDeque<Instant>,
 }
 
@@ -749,7 +671,6 @@ impl WsConnRateGuard {
     fn new() -> Self {
         Self {
             frames_1s: VecDeque::with_capacity(MAX_WS_FRAMES_PER_SEC + 1),
-            relay_frames_1s: VecDeque::with_capacity(MAX_WS_RELAY_FRAMES_PER_SEC + 1),
             sensitive_10s: VecDeque::with_capacity(MAX_WS_MOD_FRAMES_PER_10S + 1),
         }
     }
@@ -767,22 +688,6 @@ impl WsConnRateGuard {
             return false;
         }
         self.frames_1s.push_back(now);
-        true
-    }
-
-    fn allow_relay_frame(&mut self) -> bool {
-        let now = Instant::now();
-        while let Some(&front) = self.relay_frames_1s.front() {
-            if now.saturating_duration_since(front) >= Duration::from_secs(1) {
-                self.relay_frames_1s.pop_front();
-            } else {
-                break;
-            }
-        }
-        if self.relay_frames_1s.len() >= MAX_WS_RELAY_FRAMES_PER_SEC {
-            return false;
-        }
-        self.relay_frames_1s.push_back(now);
         true
     }
 
@@ -892,11 +797,8 @@ pub async fn handle_ws_socket(
             tokio::select! {
                 maybe_frame = rx.recv() => {
                     let Some(frame) = maybe_frame else { break; };
-                    let msg = match frame {
-                        WsOutFrame::Text(payload) => Message::Text(payload),
-                        WsOutFrame::Binary(bytes) => Message::Binary(bytes),
-                    };
-                    if ws_sender.send(msg).await.is_err() {
+                    let WsOutFrame::Text(payload) = frame;
+                    if ws_sender.send(Message::Text(payload)).await.is_err() {
                         break;
                     }
                 }
@@ -928,22 +830,8 @@ pub async fn handle_ws_socket(
                 };
                 process_client_ws_packet(&user_id, packet, &db, &hub, &mut rate_guard).await;
             }
-            Ok(Some(Ok(Message::Binary(bin)))) => {
-                if bin.len() > MAX_WS_RELAY_PAYLOAD_BYTES || !rate_guard.allow_relay_frame() {
-                    continue;
-                }
-                if let Some((to_uid, call_id, e2ee_payload)) = parse_e2ee_relay_frame(&bin) {
-                    if hub
-                        .are_peers_in_same_call(None, call_id, &user_id, to_uid)
-                        .await
-                    {
-                        if let Some(forwarded) =
-                            build_e2ee_relay_frame(&user_id, call_id, e2ee_payload)
-                        {
-                            hub.send_binary_to_user(to_uid, forwarded).await;
-                        }
-                    }
-                }
+            Ok(Some(Ok(Message::Binary(_)))) => {
+                // Strictly 0 bytes/s media relay on server: ignore binary WebSocket frames.
             }
             Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
             Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
@@ -1343,6 +1231,7 @@ async fn process_client_ws_packet(
             to_user_id,
             public_addr,
             local_addr,
+            ipv6_addr,
             x25519_pubkey_hex,
             ..
         } => {
@@ -1350,6 +1239,7 @@ async fn process_client_ws_packet(
             if call_id.len() > 80
                 || public_addr.as_deref().is_some_and(|s| s.len() > 64)
                 || local_addr.as_deref().is_some_and(|s| s.len() > 64)
+                || ipv6_addr.as_deref().is_some_and(|s| s.len() > 80)
                 || !is_valid_hex_64(&x25519_pubkey_hex)
                 || !db.is_participant(&conversacion_id, actor_id).await
                 || !db.is_participant(&conversacion_id, &to_user_id).await
@@ -1370,6 +1260,7 @@ async fn process_client_ws_packet(
                 to_user_id: to_user_id.clone(),
                 public_addr,
                 local_addr,
+                ipv6_addr,
                 x25519_pubkey_hex,
             };
             hub.send_to_user(&to_user_id, &verified).await;
@@ -1380,7 +1271,11 @@ async fn process_client_ws_packet(
             x,
             z,
             is_muted,
+            self_muted,
+            server_muted,
             is_deafened,
+            self_deafened,
+            server_deafened,
             has_camera,
             is_sharing_screen,
             ..
@@ -1410,7 +1305,11 @@ async fn process_client_ws_packet(
                 x: x.clamp(-10.0, 10.0),
                 z: z.clamp(-10.0, 10.0),
                 is_muted,
+                self_muted,
+                server_muted,
                 is_deafened,
+                self_deafened,
+                server_deafened,
                 has_camera,
                 is_sharing_screen,
             };

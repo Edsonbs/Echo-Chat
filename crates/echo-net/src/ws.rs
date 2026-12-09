@@ -9,7 +9,7 @@
 //! - 15 s zero-drop retry slot so a `CallInvite`/`CallAccept`/`P2pOffer` popped right as a socket
 //!   drops is flushed immediately after reconnect instead of vanishing into the void.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -18,13 +18,6 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
 use crate::protocol::WsPacket;
-
-/// Bounded queue capacity for outgoing binary E2EE voice relay frames (drops oldest/excess on congestion
-/// so JSON signaling/chat frames are NEVER delayed or blocked by audio!).
-const WS_BINARY_OUT_CAP: usize = 64;
-
-/// Zero-hop callback invoked directly on `echo-ws-client` when a binary E2EE relay frame arrives.
-pub type BinaryRxSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 /// Connect timeout so a half-dead route never stalls reconnects for 60+ seconds.
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,12 +41,10 @@ pub enum WsClientEvent {
     Packet(WsPacket),
 }
 
-/// Handle to send outgoing WebSocket signaling & E2EE binary relay frames and poll incoming events.
+/// Handle to send outgoing WebSocket JSON signaling & chat frames and poll incoming events.
 #[derive(Clone)]
 pub struct WsConnectionHandle {
     out_tx: mpsc::UnboundedSender<(WsPacket, Instant)>,
-    bin_out_tx: mpsc::Sender<Vec<u8>>,
-    binary_rx_sink: Arc<RwLock<Option<BinaryRxSink>>>,
     in_queue: Arc<Mutex<Vec<WsClientEvent>>>,
     stop_tx: Arc<Mutex<Option<mpsc::Sender<()>>>>,
 }
@@ -69,9 +60,6 @@ impl WsConnectionHandle {
     #[must_use]
     pub fn spawn(ws_url: String, token: String) -> Self {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(WsPacket, Instant)>();
-        let (bin_out_tx, mut bin_out_rx) = mpsc::channel::<Vec<u8>>(WS_BINARY_OUT_CAP);
-        let binary_rx_sink: Arc<RwLock<Option<BinaryRxSink>>> = Arc::new(RwLock::new(None));
-        let bin_sink_clone = Arc::clone(&binary_rx_sink);
         let in_queue = Arc::new(Mutex::new(Vec::new()));
         let queue_clone = Arc::clone(&in_queue);
         let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
@@ -232,26 +220,12 @@ impl WsConnectionHandle {
                                                     }
                                                 }
                                             }
-                                            maybe_bin = bin_out_rx.recv() => {
-                                                let Some(bytes) = maybe_bin else { return; };
-                                                if write.send(Message::Binary(bytes)).await.is_err() {
-                                                    break;
-                                                }
-                                            }
                                             maybe_in = read.next() => {
                                                 match maybe_in {
                                                     Some(Ok(Message::Text(txt))) => {
                                                         last_rx_at = Instant::now();
                                                         if let Ok(pkt) = serde_json::from_str::<WsPacket>(&txt) {
                                                             push_event(&queue_clone, WsClientEvent::Packet(pkt));
-                                                        }
-                                                    }
-                                                    Some(Ok(Message::Binary(bytes))) => {
-                                                        last_rx_at = Instant::now();
-                                                        if let Ok(g) = bin_sink_clone.read() {
-                                                            if let Some(ref sink) = *g {
-                                                                sink(&bytes);
-                                                            }
                                                         }
                                                     }
                                                     Some(Ok(Message::Ping(payload))) => {
@@ -309,8 +283,6 @@ impl WsConnectionHandle {
 
         Self {
             out_tx,
-            bin_out_tx,
-            binary_rx_sink,
             in_queue,
             stop_tx: Arc::new(Mutex::new(Some(stop_tx))),
         }
@@ -320,18 +292,6 @@ impl WsConnectionHandle {
     pub fn send(&self, packet: WsPacket) {
         if self.out_tx.send((packet, Instant::now())).is_err() {
             warn!("Attempted to send WS packet after channel closed");
-        }
-    }
-
-    /// Enqueues an opaque zero-knowledge E2EE binary relay frame without blocking the audio thread.
-    pub fn send_binary(&self, payload: Vec<u8>) {
-        let _ = self.bin_out_tx.try_send(payload);
-    }
-
-    /// Registers or clears the zero-hop callback for incoming binary E2EE relay frames.
-    pub fn set_binary_rx_sink(&self, sink: Option<BinaryRxSink>) {
-        if let Ok(mut g) = self.binary_rx_sink.write() {
-            *g = sink;
         }
     }
 

@@ -1638,10 +1638,18 @@ pub struct SpatialAvatarNode {
     pub position: Position3D,
     /// Head orientation for `HRTF` binaural calculation.
     pub orientation: ListenerOrientation,
-    /// Whether the participant's microphone is muted.
+    /// Whether the participant's microphone is muted (`self_muted || server_muted`).
     pub is_muted: bool,
-    /// Whether the participant is deafened ("Ensordecido").
+    /// `true` when the participant muted themselves (private — cannot be force-unmuted by anyone!).
+    pub self_muted: bool,
+    /// `true` when an admin/owner muted this participant for everyone in the call.
+    pub server_muted: bool,
+    /// Whether the participant is deafened (`self_deafened || server_deafened`).
     pub is_deafened: bool,
+    /// `true` when the participant deafened themselves.
+    pub self_deafened: bool,
+    /// `true` when an admin/owner deafened this participant for everyone.
+    pub server_deafened: bool,
     /// Whether the participant currently has an active webcam stream.
     pub has_camera: bool,
     /// Whether the participant is sharing their screen.
@@ -2081,6 +2089,14 @@ pub struct EchoUiState {
     pub mic_volume_pct: f32,
     /// Whether intelligent neural microphone noise suppression (RNNoise GRU) is enabled.
     pub noise_suppression_enabled: bool,
+    /// Whether microphone input sensitivity is automatic (Discord-style Auto mode).
+    pub input_sensitivity_auto: bool,
+    /// Manual microphone input sensitivity threshold in dBFS (`-100.0..=0.0`).
+    pub input_sensitivity_db: f32,
+    /// Live smoothed microphone level in dBFS (`-100.0..=0.0`) polled while Profile Settings is open.
+    pub live_mic_db: f32,
+    /// Whether the live microphone signal currently exceeds the active input sensitivity threshold.
+    pub live_mic_gate_open: bool,
     /// Native `cpal` audio engine (harmonic ringtone + real mic + 2D/3D HRTF mixer).
     pub audio_engine: AudioEngineHandle,
     /// Active direct E2EE P2P UDP media transport session during an active call.
@@ -2220,6 +2236,10 @@ pub struct EchoUiState {
     pub status_banner: Option<String>,
     /// Atomic GitHub Releases self-updater state machine.
     pub update_state: AppUpdateState,
+    /// Startup multi-server STUN NAT diagnostic result (0 open router ports, 0 bytes on server).
+    pub startup_nat_diagnosis: Option<echo_net::p2p::LocalNatDiagnosis>,
+    /// `true` once the user clicks "Entendido" / closes the startup conflicting-NAT alert dialog.
+    pub nat_conflict_banner_dismissed: bool,
     /// Monotonic instant when the current call became connected (drives the live call duration counter).
     pub call_started_at: Option<Instant>,
     /// Monotonic instant when the local user started dialing an outgoing call (drives 45 s unanswered timeout).
@@ -2424,6 +2444,8 @@ impl EchoUiState {
         let audio_prefs = prewarmed.audio_prefs;
         let mic_volume_pct = audio_prefs.mic_volume_pct.clamp(0.0, 200.0);
         let noise_suppression_enabled = audio_prefs.noise_suppression_enabled;
+        let input_sensitivity_auto = audio_prefs.input_sensitivity_auto;
+        let input_sensitivity_db = audio_prefs.input_sensitivity_db.clamp(-100.0, 0.0);
         let peer_audio_prefs = audio_prefs.peer_prefs;
         let app_sounds_muted = audio_prefs.app_sounds_muted;
         let windows_notifications_enabled = audio_prefs.windows_notifications_enabled;
@@ -2431,6 +2453,7 @@ impl EchoUiState {
         let audio_engine = AudioEngineHandle::start();
         audio_engine.set_mic_gain_pct(mic_volume_pct);
         audio_engine.set_noise_suppression_enabled(noise_suppression_enabled);
+        audio_engine.set_input_sensitivity(input_sensitivity_auto, input_sensitivity_db);
         audio_engine.set_app_sounds_muted(app_sounds_muted);
         if !custom_sound_paths.is_empty() {
             let engine_bg = audio_engine.clone();
@@ -2641,6 +2664,10 @@ impl EchoUiState {
             pre_deafen_muted: false,
             mic_volume_pct,
             noise_suppression_enabled,
+            input_sensitivity_auto,
+            input_sensitivity_db,
+            live_mic_db: -100.0,
+            live_mic_gate_open: false,
             audio_engine,
             p2p: None,
             available_webcams,
@@ -2714,6 +2741,8 @@ impl EchoUiState {
                 format!("Echo se ha actualizado correctamente de v{prev} a v{CURRENT_VERSION}.")
             }),
             update_state: AppUpdateState::Idle,
+            startup_nat_diagnosis: None,
+            nat_conflict_banner_dismissed: false,
             call_started_at: None,
             outgoing_ring_started_at: None,
             outgoing_last_invite_at: None,
@@ -3315,15 +3344,11 @@ impl EchoUiState {
         self.is_deafened = false;
         self.pre_deafen_muted = false;
         self.remote_video_decoder.set_pli_sink(None);
-        if let Some(ref ws) = self.ws {
-            ws.set_binary_rx_sink(None);
-        }
         if let Some(p2p) = self.p2p.take() {
             p2p.set_screen_frame_rx_sink(None);
             p2p.set_screen_pli_sink(None);
             p2p.set_audio_rx_sink(None);
             p2p.set_screen_audio_rx_sink(None);
-            p2p.set_relay_context(String::new(), None);
             p2p.stop();
         }
         if let Some(cam) = self.webcam_capture.take() {
@@ -3406,6 +3431,8 @@ impl EchoUiState {
         save_audio_prefs_async(AudioPrefs {
             mic_volume_pct: self.mic_volume_pct,
             noise_suppression_enabled: self.noise_suppression_enabled,
+            input_sensitivity_auto: self.input_sensitivity_auto,
+            input_sensitivity_db: self.input_sensitivity_db,
             peer_prefs: self.peer_audio_prefs.clone(),
             app_sounds_muted: self.app_sounds_muted,
             windows_notifications_enabled: self.windows_notifications_enabled,
@@ -3532,7 +3559,11 @@ impl EchoUiState {
                 position: Position3D::ORIGIN,
                 orientation: ListenerOrientation::default(),
                 is_muted: false,
+                self_muted: false,
+                server_muted: false,
                 is_deafened: self.is_deafened,
+                self_deafened: self.is_deafened,
+                server_deafened: false,
                 has_camera: self.selected_webcam.is_some(),
                 is_sharing_screen: self.screen_capture.is_some(),
                 volume_pct: self.mic_volume_pct,
@@ -3590,7 +3621,11 @@ impl EchoUiState {
                 },
                 orientation: ListenerOrientation::default(),
                 is_muted: false,
+                self_muted: false,
+                server_muted: false,
                 is_deafened: false,
+                self_deafened: false,
+                server_deafened: false,
                 has_camera: false,
                 is_sharing_screen: false,
                 volume_pct: saved.voice_volume_pct.clamp(0.0, 200.0),

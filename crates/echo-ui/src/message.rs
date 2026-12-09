@@ -385,6 +385,12 @@ pub enum EchoUiMessage {
     ToggleLocalDeafen,
     /// Toggles intelligent neural microphone noise suppression ON/OFF (persisted locally).
     ToggleNoiseSuppression,
+    /// Toggles Discord-style automatic microphone input sensitivity ON/OFF (persisted locally).
+    ToggleInputSensitivityAuto,
+    /// Updates manual microphone input sensitivity threshold in dBFS (`-100.0..=0.0`) and switches to manual mode.
+    InputSensitivityDbChanged(f32),
+    /// Periodic 30 FPS tick polling live microphone level dB while the Profile Settings modal is open.
+    MicMeterTick,
 
     /// Toggles the local user's `AV1` screen share stream.
     ToggleLocalScreenShare,
@@ -940,4 +946,8 @@ pub enum EchoUiMessage {
     AttachmentSavedResult(Result<String, String>),
     /// Cleanly restarts the Echo application when the user presses `Ctrl+R` while the app window is focused.
     RestartApplication,
+    /// Startup multi-server STUN NAT diagnostic completed asynchronously on a background thread.
+    StartupNatDiagnosed(echo_net::p2p::LocalNatDiagnosis),
+    /// Dismisses the startup conflicting-NAT warning modal for the current session.
+    DismissNatConflictAlert,
 }

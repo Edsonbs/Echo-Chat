@@ -80,8 +80,8 @@ use crate::views::media_overlay::{
     render_call_fullscreen_overlay, render_chat_autoscroll_overlay, render_image_lightbox,
 };
 use crate::views::modals::{
-    render_active_modal, render_context_menu_overlay, render_nested_user_modal,
-    render_update_overlay,
+    render_active_modal, render_context_menu_overlay, render_nat_conflict_overlay,
+    render_nested_user_modal, render_update_overlay,
 };
 use crate::views::sidebar::{render_sidebar, render_top_nav_island};
 use crate::views::spatial_room::{
@@ -189,6 +189,24 @@ impl EchoApp {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             },
             |()| EchoUiMessage::CheckForUpdates { manual: false },
+        ));
+
+        // Non-blocking startup 2-STUN NAT check (0 open router ports, 0 bytes on Echo server)
+        // so users behind Symmetric NAT / CGNAT are notified immediately at launch.
+        tasks.push(Task::perform(
+            async {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                tokio::task::spawn_blocking(echo_net::p2p::detect_local_nat_diagnosis)
+                    .await
+                    .ok()
+            },
+            |opt| {
+                if let Some(diag) = opt {
+                    EchoUiMessage::StartupNatDiagnosed(diag)
+                } else {
+                    EchoUiMessage::ModalSurfaceClicked
+                }
+            },
         ));
         (Self { state }, Task::batch(tasks))
     }
@@ -478,6 +496,19 @@ impl EchoApp {
                 }
                 _ => {}
             },
+            EchoUiMessage::StartupNatDiagnosed(diag) => {
+                if diag.is_conflicting() {
+                    info!(
+                        behavior = ?diag.behavior,
+                        has_ipv6 = diag.has_ipv6,
+                        "Startup NAT check detected conflicting Symmetric NAT / CGNAT (0 open ports)"
+                    );
+                }
+                self.state.startup_nat_diagnosis = Some(diag);
+            }
+            EchoUiMessage::DismissNatConflictAlert => {
+                self.state.nat_conflict_banner_dismissed = true;
+            }
             EchoUiMessage::PaneSlideBoundsReady(seq, rect_opt) => {
                 if let Some(ref mut pending) = self.state.pending_pane_slide {
                     if pending.seq == seq {
@@ -2303,6 +2334,12 @@ impl EchoApp {
             subs.push(window::frames().map(EchoUiMessage::ChatAutoScrollTick));
         }
 
+        if matches!(self.state.active_modal, ActiveModal::MyProfile) {
+            subs.push(
+                iced::time::every(Duration::from_millis(33)).map(|_| EchoUiMessage::MicMeterTick),
+            );
+        }
+
         // Live 1-second UI tick for call duration, timeout countdowns, 2FA code timer,
         // and real-time midnight calendar rollover (`23:59 -> 00:00`).
         if self.state.auth_challenge.is_some()
@@ -2395,6 +2432,9 @@ impl EchoApp {
             let mut auth_layers = vec![render_auth_screen(&self.state)];
             if let Some(update_ov) = render_update_overlay(&self.state) {
                 auth_layers.push(update_ov);
+            }
+            if let Some(nat_ov) = render_nat_conflict_overlay(&self.state) {
+                auth_layers.push(nat_ov);
             }
             return stack(auth_layers)
                 .width(Length::Fill)
@@ -2547,6 +2587,9 @@ impl EchoApp {
         }
         if let Some(update_ov) = render_update_overlay(&self.state) {
             layers.push(update_ov);
+        }
+        if let Some(nat_ov) = render_nat_conflict_overlay(&self.state) {
+            layers.push(nat_ov);
         }
 
         // Always return a `Stack` root (even when `layers.len() == 1`) so Iced's `Tree::diff`
@@ -3516,10 +3559,7 @@ impl EchoApp {
                                 }
                             }
                         }
-                        CallSessionPhase::OutgoingRinging { call_id, .. } => {
-                            if let Some(p2p) = self.state.p2p.clone() {
-                                self.attach_p2p_relay(&p2p, &call_id);
-                            }
+                        CallSessionPhase::OutgoingRinging { .. } => {
                             self.send_outgoing_call_invite();
                         }
                         CallSessionPhase::Active {
@@ -3527,9 +3567,6 @@ impl EchoApp {
                             conversacion_id,
                             ..
                         } => {
-                            if let Some(p2p) = self.state.p2p.clone() {
-                                self.attach_p2p_relay(&p2p, &call_id);
-                            }
                             if let Some(ref ws) = self.state.ws {
                                 ws.send(WsPacket::CallJoin {
                                     call_id: call_id.clone(),
@@ -4259,9 +4296,6 @@ impl EchoApp {
                                         conversacion_id: conversacion_id.clone(),
                                         title: target_title,
                                     };
-                                    if let Some(p2p) = self.state.p2p.clone() {
-                                        self.attach_p2p_relay(&p2p, &r.call_id);
-                                    }
                                     self.reconcile_active_call_roster(&r);
                                     self.broadcast_local_call_state();
                                 }
@@ -4280,9 +4314,6 @@ impl EchoApp {
                                             conversacion_id: conversacion_id.clone(),
                                             title,
                                         };
-                                        if let Some(p2p) = self.state.p2p.clone() {
-                                            self.attach_p2p_relay(&p2p, &r.call_id);
-                                        }
                                     }
                                     self.reconcile_active_call_roster(&r);
                                 }
@@ -4333,9 +4364,6 @@ impl EchoApp {
                             conversacion_id: conversacion_id.clone(),
                             title: target_title,
                         };
-                        if let Some(p2p) = self.state.p2p.clone() {
-                            self.attach_p2p_relay(&p2p, &call_id);
-                        }
                     }
                     self.state.solo_active_since = None;
                     self.state.ensure_local_call_participant();
@@ -4449,6 +4477,7 @@ impl EchoApp {
                 to_user_id,
                 public_addr,
                 local_addr,
+                ipv6_addr,
                 x25519_pubkey_hex,
             } => {
                 if to_user_id != self.state.local_user.id || from_user_id == self.state.local_user.id
@@ -4465,10 +4494,11 @@ impl EchoApp {
                     let mut key_new_or_rotated = false;
                     let mut peer_connected = false;
                     if let Some(ref p2p) = self.state.p2p {
-                        key_new_or_rotated = p2p.register_peer(
+                        key_new_or_rotated = p2p.register_peer_full(
                             &from_user_id,
                             public_addr.as_deref(),
                             local_addr.as_deref(),
+                            ipv6_addr.as_deref(),
                             &x25519_pubkey_hex,
                         );
                         peer_connected = p2p.has_connected_peer(&from_user_id);
@@ -4541,7 +4571,11 @@ impl EchoApp {
                 x,
                 z,
                 is_muted,
+                self_muted,
+                server_muted,
                 is_deafened,
+                self_deafened,
+                server_deafened,
                 has_camera,
                 is_sharing_screen,
                 ..
@@ -4561,8 +4595,25 @@ impl EchoApp {
                         if let Ok(pos) = Position3D::try_new(room_id, x, 0.0, z) {
                             peer.position = pos;
                         }
-                        peer.is_muted = is_muted;
-                        peer.is_deafened = is_deafened;
+                        // Backwards-compatible privacy default: if a legacy client sets `is_muted = true`
+                        // without populating `self_muted`/`server_muted`, treat it as `self_muted` so nobody
+                        // can ever force-unmute their microphone!
+                        let eff_self_muted = if is_muted && !self_muted && !server_muted {
+                            true
+                        } else {
+                            self_muted
+                        };
+                        let eff_self_deafened = if is_deafened && !self_deafened && !server_deafened {
+                            true
+                        } else {
+                            self_deafened
+                        };
+                        peer.self_muted = eff_self_muted;
+                        peer.server_muted = server_muted;
+                        peer.is_muted = is_muted || eff_self_muted || server_muted;
+                        peer.self_deafened = eff_self_deafened;
+                        peer.server_deafened = server_deafened;
+                        peer.is_deafened = is_deafened || eff_self_deafened || server_deafened;
                         peer.has_camera = has_camera;
                         peer.is_sharing_screen = is_sharing_screen;
                     }
@@ -4682,6 +4733,8 @@ impl EchoApp {
                                 .iter_mut()
                                 .find(|p| p.user_id == self.state.local_user.id)
                             {
+                                // Server/admin mute NEVER overwrites `self_muted`!
+                                local.server_muted = true;
                                 local.is_muted = true;
                             }
                             self.state.audio_engine.set_mic_muted(true);
@@ -4695,16 +4748,25 @@ impl EchoApp {
                             );
                         }
                         "unmute" => {
-                            if !self.state.is_deafened {
-                                if let Some(local) = self
-                                    .state
-                                    .spatial_avatars
-                                    .iter_mut()
-                                    .find(|p| p.user_id == self.state.local_user.id)
-                                {
-                                    local.is_muted = false;
+                            // STRICT PRIVACY INVARIANT: Remote "unmute" may ONLY lift an admin `server_muted`
+                            // flag and MUST NEVER unmute a user who muted themselves (`self_muted == true`)!
+                            let mut lifted_server_mute = false;
+                            let mut still_muted = self.state.is_deafened;
+                            if let Some(local) = self
+                                .state
+                                .spatial_avatars
+                                .iter_mut()
+                                .find(|p| p.user_id == self.state.local_user.id)
+                            {
+                                if local.server_muted {
+                                    local.server_muted = false;
+                                    lifted_server_mute = true;
                                 }
-                                self.state.audio_engine.set_mic_muted(false);
+                                still_muted = local.self_muted || local.server_muted || self.state.is_deafened;
+                                local.is_muted = still_muted;
+                            }
+                            if lifted_server_mute {
+                                self.state.audio_engine.set_mic_muted(still_muted);
                                 self.state
                                     .audio_engine
                                     .play_app_sound(AppSoundKind::MuteToggle);
@@ -4719,7 +4781,8 @@ impl EchoApp {
                                 .iter_mut()
                                 .find(|p| p.user_id == self.state.local_user.id)
                             {
-                                self.state.pre_deafen_muted = local.is_muted;
+                                local.server_deafened = true;
+                                local.server_muted = true;
                                 local.is_deafened = true;
                                 local.is_muted = true;
                             }
@@ -4735,23 +4798,36 @@ impl EchoApp {
                             );
                         }
                         "undeafen" => {
-                            self.state.is_deafened = false;
-                            let restored_muted = self.state.pre_deafen_muted;
+                            // STRICT PRIVACY INVARIANT: Remote "undeafen" ONLY lifts `server_deafened`/`server_muted`,
+                            // NEVER overriding `self_deafened` or `self_muted`!
+                            let mut lifted = false;
+                            let mut still_deafened = false;
+                            let mut still_muted = false;
                             if let Some(local) = self
                                 .state
                                 .spatial_avatars
                                 .iter_mut()
                                 .find(|p| p.user_id == self.state.local_user.id)
                             {
-                                local.is_deafened = false;
-                                local.is_muted = restored_muted;
+                                if local.server_deafened {
+                                    local.server_deafened = false;
+                                    local.server_muted = false;
+                                    lifted = true;
+                                }
+                                still_deafened = local.self_deafened || local.server_deafened;
+                                still_muted = local.self_muted || local.server_muted || still_deafened;
+                                local.is_deafened = still_deafened;
+                                local.is_muted = still_muted;
                             }
-                            self.state.audio_engine.set_deafened(false);
-                            self.state.audio_engine.set_mic_muted(restored_muted);
-                            self.state
-                                .audio_engine
-                                .play_app_sound(AppSoundKind::DeafenToggle);
-                            self.broadcast_local_call_state();
+                            if lifted {
+                                self.state.is_deafened = still_deafened;
+                                self.state.audio_engine.set_deafened(still_deafened);
+                                self.state.audio_engine.set_mic_muted(still_muted);
+                                self.state
+                                    .audio_engine
+                                    .play_app_sound(AppSoundKind::DeafenToggle);
+                                self.broadcast_local_call_state();
+                            }
                         }
                         _ => {}
                     }
@@ -4837,8 +4913,6 @@ impl EchoApp {
                     return false;
                 }
             }
-        } else if let Some(p2p) = self.state.p2p.clone() {
-            self.attach_p2p_relay(&p2p, &call_id);
         }
 
         if audio_mode == "2D" || audio_mode == "3D" {
@@ -5366,6 +5440,7 @@ impl EchoApp {
             to_user_id: to_user_id.to_owned(),
             public_addr: p2p.public_addr.clone(),
             local_addr: p2p.local_addr.clone(),
+            ipv6_addr: p2p.ipv6_addr.clone(),
             x25519_pubkey_hex: p2p.public_key_hex.clone(),
         });
     }
@@ -5387,10 +5462,24 @@ impl EchoApp {
             .spatial_avatars
             .iter()
             .find(|p| p.user_id == self.state.local_user.id);
-        let (x, z, is_muted, has_camera, is_sharing_screen) = local.map_or(
+        let (
+            x,
+            z,
+            is_muted,
+            self_muted,
+            server_muted,
+            self_deafened,
+            server_deafened,
+            has_camera,
+            is_sharing_screen,
+        ) = local.map_or(
             (
                 0.0,
                 0.0,
+                false,
+                false,
+                false,
+                self.state.is_deafened,
                 false,
                 self.state.selected_webcam.is_some(),
                 self.state.screen_capture.is_some(),
@@ -5400,6 +5489,10 @@ impl EchoApp {
                     p.position.x,
                     p.position.z,
                     p.is_muted,
+                    p.self_muted,
+                    p.server_muted,
+                    p.self_deafened,
+                    p.server_deafened,
                     p.has_camera,
                     p.is_sharing_screen,
                 )
@@ -5412,7 +5505,11 @@ impl EchoApp {
             x,
             z,
             is_muted,
+            self_muted,
+            server_muted,
             is_deafened: self.state.is_deafened,
+            self_deafened,
+            server_deafened,
             has_camera,
             is_sharing_screen,
         });
@@ -5547,6 +5644,7 @@ impl EchoApp {
                     .unwrap_or_else(|| "#6366F1".to_owned());
                 self.state.profile_avatar_uploading = false;
                 self.state.profile_avatar_feedback = None;
+                self.state.audio_engine.set_mic_monitor_active(true);
                 let origin = self.clicked_origin(
                     self.state.window_width * 0.5 - 64.0,
                     34.0,
@@ -6679,6 +6777,29 @@ impl EchoApp {
                     .set_noise_suppression_enabled(self.state.noise_suppression_enabled);
                 self.state.persist_audio_prefs();
             }
+            EchoUiMessage::ToggleInputSensitivityAuto => {
+                self.state.input_sensitivity_auto = !self.state.input_sensitivity_auto;
+                self.state.audio_engine.set_input_sensitivity(
+                    self.state.input_sensitivity_auto,
+                    self.state.input_sensitivity_db,
+                );
+                self.state.persist_audio_prefs();
+            }
+            EchoUiMessage::InputSensitivityDbChanged(db) => {
+                let clamped = db.clamp(-100.0, 0.0);
+                self.state.input_sensitivity_auto = false;
+                self.state.input_sensitivity_db = clamped;
+                self.state.audio_engine.set_input_sensitivity(false, clamped);
+                self.state.persist_audio_prefs();
+            }
+            EchoUiMessage::MicMeterTick => {
+                if matches!(self.state.active_modal, ActiveModal::MyProfile) {
+                    self.state.live_mic_db = self.state.audio_engine.live_mic_level_db();
+                    self.state.live_mic_gate_open = self.state.audio_engine.live_mic_gate_open();
+                } else {
+                    self.state.audio_engine.set_mic_monitor_active(false);
+                }
+            }
             EchoUiMessage::MoveSpatialAvatarTo { x, z } => {
                 self.state.ensure_local_call_participant();
                 self.set_local_avatar_position(x, z);
@@ -6721,10 +6842,21 @@ impl EchoApp {
                         // Unmuting while deafened automatically undeafens too (Discord convention)
                         self.state.is_deafened = false;
                         self.state.audio_engine.set_deafened(false);
+                        p.self_deafened = false;
+                        p.server_deafened = false;
                         p.is_deafened = false;
+                        p.self_muted = false;
+                        p.server_muted = false;
+                        p.is_muted = false;
+                    } else if p.is_muted {
+                        // Clear whichever mute(s) are active so user regains mic immediately
+                        p.self_muted = false;
+                        p.server_muted = false;
                         p.is_muted = false;
                     } else {
-                        p.is_muted = !p.is_muted;
+                        // User explicitly mutes themselves -> strictly private `self_muted`!
+                        p.self_muted = true;
+                        p.is_muted = true;
                     }
                     new_muted = p.is_muted;
                 }
@@ -6745,12 +6877,18 @@ impl EchoApp {
                     .iter_mut()
                     .find(|a| a.user_id == self.state.local_user.id)
                 {
-                    p.is_deafened = new_deafened;
                     if new_deafened {
-                        self.state.pre_deafen_muted = p.is_muted;
+                        self.state.pre_deafen_muted = p.self_muted;
+                        p.self_deafened = true;
+                        p.is_deafened = true;
+                        p.self_muted = true;
                         p.is_muted = true;
                     } else {
-                        p.is_muted = self.state.pre_deafen_muted;
+                        p.self_deafened = false;
+                        p.server_deafened = false;
+                        p.is_deafened = false;
+                        p.self_muted = self.state.pre_deafen_muted;
+                        p.is_muted = p.self_muted || p.server_muted;
                     }
                     new_muted = p.is_muted;
                 }
@@ -6789,10 +6927,33 @@ impl EchoApp {
             }
             EchoUiMessage::RemoteMuteCallParticipant { user_id, muted } => {
                 self.close_context_menu_animated();
+                // Strict privacy guard: NEVER send "unmute" unless the target is actually `server_muted`!
+                if !muted {
+                    let is_server_muted = self
+                        .state
+                        .spatial_avatars
+                        .iter()
+                        .find(|p| p.user_id == user_id)
+                        .is_some_and(|p| p.server_muted);
+                    if !is_server_muted {
+                        return Task::none();
+                    }
+                }
                 self.send_call_moderation_ws(&user_id, if muted { "mute" } else { "unmute" });
             }
             EchoUiMessage::RemoteDeafenCallParticipant { user_id, deafened } => {
                 self.close_context_menu_animated();
+                if !deafened {
+                    let is_server_deafened = self
+                        .state
+                        .spatial_avatars
+                        .iter()
+                        .find(|p| p.user_id == user_id)
+                        .is_some_and(|p| p.server_deafened);
+                    if !is_server_deafened {
+                        return Task::none();
+                    }
+                }
                 self.send_call_moderation_ws(
                     &user_id,
                     if deafened { "deafen" } else { "undeafen" },
@@ -7315,12 +7476,11 @@ impl EchoApp {
         }
     }
 
-    fn configure_p2p_session(&self, session: &Arc<P2pMediaSession>, call_id: &str) {
+    fn configure_p2p_session(&self, session: &Arc<P2pMediaSession>, _call_id: &str) {
         // Advertise real hardware decoder capabilities (e.g. RTX 2060 -> H264|HEVC, RX 7800/7900 -> H264|HEVC|AV1)
         session.set_local_decoder_caps(local_decoder_capability_mask());
 
-        // Zero-hop RX callback: decrypted voice (both direct P2P UDP & E2EE relay!) goes straight
-        // to `echo-audio-cpal` without waiting for the 33 ms UI poll loop (zero stutter while gaming!).
+        // Zero-hop RX callback: decrypted 100% Pure-P2P voice goes straight to `echo-audio-cpal`!
         let audio_rx = self.state.audio_engine.clone();
         session.set_audio_rx_sink(Some(Arc::new(
             move |uid: &str, sample_rate_hz: u32, samples: &[f32]| {
@@ -7340,34 +7500,13 @@ impl EchoApp {
             decoder_rx.submit_packet(uid, true, wire_bytes);
         })));
 
-        // Zero-hop PLI callback: decoder requests immediate IDR / codec step-down straight over UDP!
+        // Zero-hop PLI callback: decoder requests immediate IDR / codec step-down straight over P2P UDP!
         let p2p_pli = Arc::clone(session);
         self.state
             .remote_video_decoder
             .set_pli_sink(Some(Arc::new(move |uid: &str, failed_codec: u8| {
                 p2p_pli.send_screen_pli(uid, failed_codec);
             })));
-
-        // Automatic zero-knowledge E2EE binary relay fallback for Symmetric NAT / CGNAT peers
-        self.attach_p2p_relay(session, call_id);
-    }
-
-    /// Binds bidirectional zero-knowledge E2EE binary relay between `P2pMediaSession` and `/ws`
-    /// for `call_id` (used strictly as automatic fallback when direct UDP hole punching is blocked).
-    fn attach_p2p_relay(&self, session: &Arc<P2pMediaSession>, call_id: &str) {
-        if let Some(ref ws) = self.state.ws {
-            let ws_tx = ws.clone();
-            session.set_relay_context(
-                call_id.to_owned(),
-                Some(Arc::new(move |bytes: Vec<u8>| {
-                    ws_tx.send_binary(bytes);
-                })),
-            );
-            let p2p_rx = Arc::clone(session);
-            ws.set_binary_rx_sink(Some(Arc::new(move |bytes: &[u8]| {
-                p2p_rx.ingest_relayed_frame(bytes);
-            })));
-        }
     }
 
     fn attach_p2p_to_screen_capture(&self) {
@@ -7748,6 +7887,11 @@ impl EchoApp {
             self.state.active_friend_morph = None;
         }
         if !matches!(self.state.active_modal, ActiveModal::None) {
+            if matches!(self.state.active_modal, ActiveModal::MyProfile) {
+                self.state.audio_engine.set_mic_monitor_active(false);
+                self.state.live_mic_db = -100.0;
+                self.state.live_mic_gate_open = false;
+            }
             self.state.modal_closing = true;
             self.state.modal_spring.set_target(0.0);
             self.state.last_animation_instant = None;
@@ -7773,6 +7917,11 @@ impl EchoApp {
             self.state.active_friend_morph = None;
         }
         if !matches!(self.state.active_modal, ActiveModal::None) {
+            if matches!(self.state.active_modal, ActiveModal::MyProfile) {
+                self.state.audio_engine.set_mic_monitor_active(false);
+                self.state.live_mic_db = -100.0;
+                self.state.live_mic_gate_open = false;
+            }
             self.state.modal_closing = true;
             self.state.modal_spring.set_target(0.0);
             self.state.last_animation_instant = None;

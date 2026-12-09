@@ -127,6 +127,12 @@ pub struct AudioPrefs {
     /// Whether intelligent neural noise suppression (RNNoise GRU) is enabled (`true` by default).
     #[serde(default = "default_noise_suppression_enabled")]
     pub noise_suppression_enabled: bool,
+    /// Whether microphone input sensitivity is determined automatically (`true` by default, Discord-style).
+    #[serde(default = "default_input_sensitivity_auto")]
+    pub input_sensitivity_auto: bool,
+    /// Manual microphone input sensitivity threshold in dBFS (`-100.0..=0.0`, default `-60.0`).
+    #[serde(default = "default_input_sensitivity_db")]
+    pub input_sensitivity_db: f32,
     /// Saved per-user call voice & screen-share audio settings (`user_id -> PeerAudioPref`).
     #[serde(default)]
     pub peer_prefs: HashMap<String, PeerAudioPref>,
@@ -150,6 +156,14 @@ const fn default_noise_suppression_enabled() -> bool {
     true
 }
 
+const fn default_input_sensitivity_auto() -> bool {
+    true
+}
+
+const fn default_input_sensitivity_db() -> f32 {
+    -60.0
+}
+
 const fn default_windows_notifications_enabled() -> bool {
     true
 }
@@ -159,6 +173,8 @@ impl Default for AudioPrefs {
         Self {
             mic_volume_pct: default_mic_volume_pct(),
             noise_suppression_enabled: default_noise_suppression_enabled(),
+            input_sensitivity_auto: default_input_sensitivity_auto(),
+            input_sensitivity_db: default_input_sensitivity_db(),
             peer_prefs: HashMap::new(),
             app_sounds_muted: false,
             windows_notifications_enabled: default_windows_notifications_enabled(),

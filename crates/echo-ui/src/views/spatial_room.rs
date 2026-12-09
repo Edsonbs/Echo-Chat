@@ -12,7 +12,7 @@ use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text as CanvasText};
 use iced::widget::{
     column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable, slider,
-    stack, text, text_input, Space,
+    stack, text, text_input, tooltip, Space,
 };
 use crate::tactile_button::button;
 use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Theme};
@@ -735,6 +735,7 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
             state.local_user.url_foto_perfil.as_deref(),
             true,
             false,
+            false,
             state.is_deafened,
             false,
             state.local_webcam_frame.as_ref(),
@@ -792,7 +793,8 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
                 clean_name,
                 avatar_ref,
                 is_local,
-                peer.is_muted,
+                peer.self_muted || (peer.is_muted && !peer.server_muted),
+                peer.server_muted,
                 is_deafened,
                 is_locally_muted,
                 cam_frame,
@@ -886,7 +888,8 @@ fn build_participant_tile<'a>(
     display_name: &str,
     avatar_ref: Option<&str>,
     _is_local: bool,
-    is_muted: bool,
+    self_muted: bool,
+    server_muted: bool,
     is_deafened: bool,
     is_locally_muted: bool,
     webcam_frame: Option<&'a LiveVideoFrame>,
@@ -894,6 +897,7 @@ fn build_participant_tile<'a>(
     anim: CallTileAnimState,
     total_tiles: usize,
 ) -> Element<'a, EchoUiMessage> {
+    let is_muted = self_muted || server_muted;
     let speaking_t = anim.speaking.value().clamp(0.0, 1.0);
     let right_click_msg = (!user_id.is_empty()).then(|| {
         EchoUiMessage::OpenContextMenu(ContextMenuTarget::CallParticipant {
@@ -917,14 +921,17 @@ fn build_participant_tile<'a>(
         let mut name_items = row![text(display_name.to_owned()).size(12).color(Color::WHITE)]
             .spacing(6)
             .align_y(Alignment::Center);
-        if is_muted {
+        if is_locally_muted {
+            name_items = name_items.push(Icon::VolumeOff.view(12.0, UNREAD_PURPLE_BRIGHT));
+        }
+        if self_muted {
             name_items = name_items.push(Icon::MicOff.view(12.0, ACCENT_HARMONIC_AMBER));
+        }
+        if server_muted {
+            name_items = name_items.push(Icon::ServerMicOff.view(12.0, ACCENT_CRIMSON));
         }
         if is_deafened {
             name_items = name_items.push(Icon::HeadphonesOff.view(12.0, ACCENT_CRIMSON));
-        }
-        if is_locally_muted {
-            name_items = name_items.push(Icon::VolumeOff.view(12.0, UNREAD_PURPLE_BRIGHT));
         }
 
         let bottom_name_pill = container(name_items)
@@ -997,36 +1004,53 @@ fn build_participant_tile<'a>(
     .width(Length::Fill)
     .height(Length::Fill);
 
-    // Distinct status badges inside the participant tile:
-    // - MicOff (amber): muted (visible to all)
-    // - HeadphonesOff (crimson): deafened (visible to all)
-    // - VolumeOff (purple): locally muted ("Silenciado para mí", visible ONLY to you!)
+    // 3 strictly distinct mute badges + deafen badge with clear hover tooltips:
+    // - VolumeOff (purple): locally muted ("Silenciado solo para mí", visible ONLY to you!)
+    // - MicOff (amber): self-muted ("Se silenció él mismo" — private, cannot be remotely unmuted)
+    // - ServerMicOff (crimson shield-slash): server/admin-muted ("Silenciado para todos por un administrador")
+    // - HeadphonesOff (crimson): deafened ("Ensordecido")
+    let badge_tip = |icon_el: Element<'a, EchoUiMessage>, label: &'static str| -> Element<'a, EchoUiMessage> {
+        let pill = container(icon_el)
+            .padding([5, 7])
+            .clip(true)
+            .style(call_tile_name_pill_style);
+        tooltip(
+            pill,
+            container(text(label).size(11).color(TEXT_PRIMARY))
+                .padding([4, 8])
+                .style(call_tile_name_pill_style),
+            tooltip::Position::Bottom,
+        )
+        .gap(5)
+        .into()
+    };
+
     let mut top_badges = row![Space::with_width(Length::Fill)]
         .spacing(6)
         .padding([10, 12]);
     if is_locally_muted {
-        top_badges = top_badges.push(
-            container(Icon::VolumeOff.view(13.0, UNREAD_PURPLE_BRIGHT))
-                .padding([5, 7])
-                .clip(true)
-                .style(call_tile_name_pill_style),
-        );
+        top_badges = top_badges.push(badge_tip(
+            Icon::VolumeOff.view(13.0, UNREAD_PURPLE_BRIGHT),
+            "Silenciado solo para mí",
+        ));
     }
-    if is_muted {
-        top_badges = top_badges.push(
-            container(Icon::MicOff.view(13.0, ACCENT_HARMONIC_AMBER))
-                .padding([5, 7])
-                .clip(true)
-                .style(call_tile_name_pill_style),
-        );
+    if self_muted {
+        top_badges = top_badges.push(badge_tip(
+            Icon::MicOff.view(13.0, ACCENT_HARMONIC_AMBER),
+            "Silenciado por sí mismo",
+        ));
+    }
+    if server_muted {
+        top_badges = top_badges.push(badge_tip(
+            Icon::ServerMicOff.view(13.0, ACCENT_CRIMSON),
+            "Silenciado para todos por un administrador",
+        ));
     }
     if is_deafened {
-        top_badges = top_badges.push(
-            container(Icon::HeadphonesOff.view(13.0, ACCENT_CRIMSON))
-                .padding([5, 7])
-                .clip(true)
-                .style(call_tile_name_pill_style),
-        );
+        top_badges = top_badges.push(badge_tip(
+            Icon::HeadphonesOff.view(13.0, ACCENT_CRIMSON),
+            "Ensordecido",
+        ));
     }
 
     let overlay_col = column![top_badges, Space::with_height(Length::Fill)]
@@ -3350,7 +3374,7 @@ pub fn render_stream_stats_overlay<'a>(
             .and_then(|(uid, _)| all_dec.get(uid).map(|d| (uid.clone(), d.clone())))
     };
 
-    if let Some((_uid, dec)) = active_remote_entry {
+    if let Some((uid, dec)) = active_remote_entry {
         let loss_color = if net.packet_loss_pct < 0.5 {
             ACCENT_EMERALD_SYNC
         } else if net.packet_loss_pct < 2.5 {
@@ -3368,9 +3392,24 @@ pub fn render_stream_stats_overlay<'a>(
         } else {
             ACCENT_HARMONIC_AMBER
         };
+        let route_status = state
+            .p2p
+            .as_ref()
+            .map(|p| p.peer_transport_status(&uid))
+            .unwrap_or(echo_net::p2p::PeerTransportStatus::Connecting);
+        let route_color = match route_status {
+            echo_net::p2p::PeerTransportStatus::DirectIpv6
+            | echo_net::p2p::PeerTransportStatus::DirectIpv4 => ACCENT_EMERALD_SYNC,
+            echo_net::p2p::PeerTransportStatus::Connecting => ACCENT_HARMONIC_AMBER,
+        };
         body = body
             .push(Space::with_height(4))
             .push(text("RECEPCIÓN (STREAM REMOTO)").size(10).color(INDIGO_400))
+            .push(stat_line(
+                "Ruta P2P",
+                route_status.display_label().to_owned(),
+                route_color,
+            ))
             .push(stat_line(
                 "Códec / Resolución",
                 format!("{} • {}×{}", dec.codec_name, dec.width, dec.height),
@@ -3430,6 +3469,18 @@ pub fn render_stream_stats_overlay<'a>(
                 "Inicia o abre un directo para ver métricas".to_owned(),
                 TEXT_MUTED,
             ));
+    }
+
+    if let Some(ref p2p) = state.p2p {
+        let nat_label = p2p.local_nat_summary();
+        let nat_color = if p2p.ipv6_addr.is_some() || !p2p.symmetric_nat {
+            ACCENT_EMERALD_SYNC
+        } else {
+            ACCENT_HARMONIC_AMBER
+        };
+        body = body
+            .push(Space::with_height(2))
+            .push(stat_line("Red P2P local", nat_label, nat_color));
     }
 
     // 100% opaque obsidian surface + pre-composited crisp border (zero alpha-mismatch aliasing

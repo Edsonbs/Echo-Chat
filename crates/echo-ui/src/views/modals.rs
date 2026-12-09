@@ -8,11 +8,11 @@
 use chrono::{Datelike, NaiveDate};
 use echo_storage::models::{RolGrupoNivel, UsuarioRecord};
 use iced::widget::{
-    column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable, slider,
-    stack, text, text_input, Space,
+    canvas, column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable,
+    slider, stack, text, text_input, Canvas, Space,
 };
 use crate::tactile_button::button;
-use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
+use iced::{Alignment, Color, ContentFit, Element, Length, Padding, Point, Rectangle, Size};
 
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
@@ -1554,11 +1554,14 @@ fn render_call_participant_context_menu<'a>(
         peer_opt.map_or(100.0, |p| p.volume_pct)
     };
     let peer_is_muted = peer_opt.is_some_and(|p| p.is_muted);
+    let peer_self_muted = peer_opt.is_some_and(|p| p.self_muted);
+    let peer_server_muted = peer_opt.is_some_and(|p| p.server_muted);
     let peer_is_deafened = if is_self {
         state.is_deafened
     } else {
         peer_opt.is_some_and(|p| p.is_deafened)
     };
+    let peer_server_deafened = peer_opt.is_some_and(|p| p.server_deafened);
     let is_locally_muted = state.locally_muted_peers.contains(user_id);
 
     if is_self {
@@ -1793,50 +1796,66 @@ fn render_call_participant_context_menu<'a>(
         }
     }
 
-    // 4. Remote Mute & Remote Deafen (Admin & Owner ONLY — admins CAN mutually mute/deafen each other!)
+    // 4. Remote Mute & Remote Deafen (Admin & Owner ONLY — STRICT PRIVACY: NEVER offer unmute/undeafen
+    //    for a user who muted/deafened themselves! Only allow lifting an active server/admin mute!)
     if is_group && is_admin_or_owner {
-        col = col.push(context_menu_item(
-            if peer_is_muted {
-                Icon::Mic
-            } else {
-                Icon::MicOff
-            },
-            if peer_is_muted {
-                ACCENT_EMERALD_SYNC
-            } else {
-                ACCENT_HARMONIC_AMBER
-            },
-            if peer_is_muted {
-                "Quitar silencio de micrófono"
-            } else {
-                "Silenciar micrófono (para todos)"
-            },
-            EchoUiMessage::RemoteMuteCallParticipant {
-                user_id: user_id.to_owned(),
-                muted: !peer_is_muted,
-            },
-        ));
-        col = col.push(context_menu_item(
-            if peer_is_deafened {
-                Icon::Headphones
-            } else {
-                Icon::HeadphonesOff
-            },
-            if peer_is_deafened {
-                ACCENT_EMERALD_SYNC
-            } else {
-                ACCENT_CRIMSON
-            },
-            if peer_is_deafened {
-                "Quitar ensordecimiento"
-            } else {
-                "Ensordecer usuario"
-            },
-            EchoUiMessage::RemoteDeafenCallParticipant {
-                user_id: user_id.to_owned(),
-                deafened: !peer_is_deafened,
-            },
-        ));
+        if peer_server_muted {
+            col = col.push(context_menu_item(
+                Icon::Mic,
+                ACCENT_EMERALD_SYNC,
+                "Quitar silencio (para todos)",
+                EchoUiMessage::RemoteMuteCallParticipant {
+                    user_id: user_id.to_owned(),
+                    muted: false,
+                },
+            ));
+        } else {
+            col = col.push(context_menu_item(
+                Icon::ServerMicOff,
+                ACCENT_CRIMSON,
+                "Silenciar micrófono (para todos)",
+                EchoUiMessage::RemoteMuteCallParticipant {
+                    user_id: user_id.to_owned(),
+                    muted: true,
+                },
+            ));
+            if peer_self_muted {
+                col = col.push(
+                    container(
+                        row![
+                            Icon::MicOff.view(11.0, ACCENT_HARMONIC_AMBER),
+                            Space::with_width(6),
+                            text("Se silenció él mismo (privado)")
+                                .size(10)
+                                .color(TEXT_MUTED),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([2, 9]),
+                );
+            }
+        }
+        if peer_server_deafened {
+            col = col.push(context_menu_item(
+                Icon::Headphones,
+                ACCENT_EMERALD_SYNC,
+                "Quitar ensordecimiento (servidor)",
+                EchoUiMessage::RemoteDeafenCallParticipant {
+                    user_id: user_id.to_owned(),
+                    deafened: false,
+                },
+            ));
+        } else {
+            col = col.push(context_menu_item(
+                Icon::HeadphonesOff,
+                ACCENT_CRIMSON,
+                "Ensordecer usuario",
+                EchoUiMessage::RemoteDeafenCallParticipant {
+                    user_id: user_id.to_owned(),
+                    deafened: true,
+                },
+            ));
+        }
     }
 
     // 5. Temporary Timeout 10-Level Slider (Owner -> anyone; Admin -> Members ONLY!)
@@ -1979,6 +1998,279 @@ fn context_menu_item<'a>(
 }
 
 #[allow(clippy::too_many_lines)]
+/// Live Discord-style microphone input sensitivity bar showing:
+/// - Below-threshold amber zone (left of threshold) and active emerald green zone (right)
+/// - Real-time animated microphone waveform level shadow extending from `-100 dB` to `0 dB`
+/// - Crisp white threshold marker line when manual sensitivity is active.
+struct MicSensitivityMeterCanvas {
+    level_db: f32,
+    threshold_db: f32,
+    auto_mode: bool,
+    gate_open: bool,
+}
+
+impl canvas::Program<EchoUiMessage> for MicSensitivityMeterCanvas {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width.max(1.0);
+        let h = bounds.height.max(1.0);
+        let r = (h * 0.5).min(8.0);
+
+        let level_t = ((self.level_db + 100.0) / 100.0).clamp(0.0, 1.0);
+        let thresh_t = ((self.threshold_db + 100.0) / 100.0).clamp(0.0, 1.0);
+
+        let make_rounded = |x: f32, y: f32, rw: f32, rh: f32, rad: f32| -> canvas::Path {
+            let rad = rad.min(rw * 0.5).min(rh * 0.5).max(0.0);
+            canvas::Path::new(|b| {
+                b.move_to(Point::new(x + rad, y));
+                b.line_to(Point::new(x + rw - rad, y));
+                b.quadratic_curve_to(Point::new(x + rw, y), Point::new(x + rw, y + rad));
+                b.line_to(Point::new(x + rw, y + rh - rad));
+                b.quadratic_curve_to(Point::new(x + rw, y + rh), Point::new(x + rw - rad, y + rh));
+                b.line_to(Point::new(x + rad, y + rh));
+                b.quadratic_curve_to(Point::new(x, y + rh), Point::new(x, y + rh - rad));
+                b.line_to(Point::new(x, y + rad));
+                b.quadratic_curve_to(Point::new(x, y), Point::new(x + rad, y));
+                b.close();
+            })
+        };
+
+        // 1. Base track (dark obsidian surface)
+        frame.fill(
+            &make_rounded(0.0, 0.0, w, h, r),
+            Color::from_rgb(0.060, 0.064, 0.084),
+        );
+
+        // 2. Subtle Discord-style zones: muted amber left of threshold, deep emerald right of threshold
+        if !self.auto_mode {
+            let tx = (w * thresh_t).clamp(0.0, w);
+            if tx > 2.0 {
+                frame.fill(
+                    &make_rounded(1.0, 1.0, (tx - 1.0).max(0.0), (h - 2.0).max(1.0), r),
+                    Color::from_rgba(0.96, 0.62, 0.04, 0.16),
+                );
+            }
+            if w - tx > 2.0 {
+                frame.fill(
+                    &make_rounded(tx, 1.0, (w - tx - 1.0).max(0.0), (h - 2.0).max(1.0), r),
+                    Color::from_rgba(0.06, 0.73, 0.51, 0.16),
+                );
+            }
+        } else {
+            frame.fill(
+                &make_rounded(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(1.0), r),
+                Color::from_rgba(0.06, 0.73, 0.51, 0.10),
+            );
+        }
+
+        // 3. Real-time live microphone waveform shadow bar (shows exact live mic reach!)
+        let fill_w = (w * level_t).clamp(0.0, w);
+        if fill_w > 1.5 {
+            let shadow_col = if self.gate_open {
+                Color::from_rgba(0.063, 0.725, 0.506, 0.78) // bright emerald green when voice triggers
+            } else {
+                Color::from_rgba(0.961, 0.620, 0.043, 0.68) // warm amber while below threshold
+            };
+            frame.fill(
+                &make_rounded(1.0, 1.0, (fill_w - 1.0).max(1.0), (h - 2.0).max(1.0), r),
+                shadow_col,
+            );
+            // Soft bright leading-edge wave highlight
+            let tip_x = (fill_w - 4.0).max(1.0);
+            let tip_w = (fill_w - tip_x).min(4.0).max(1.0);
+            let tip_col = if self.gate_open {
+                Color::from_rgba(0.55, 0.98, 0.80, 0.90)
+            } else {
+                Color::from_rgba(0.99, 0.82, 0.35, 0.85)
+            };
+            frame.fill(
+                &canvas::Path::rectangle(
+                    Point::new(tip_x, 2.0),
+                    Size::new(tip_w, (h - 4.0).max(1.0)),
+                ),
+                tip_col,
+            );
+        }
+
+        // 4. Crisp threshold indicator notch in manual mode
+        if !self.auto_mode {
+            let tx = (w * thresh_t).clamp(2.0, (w - 2.0).max(2.0));
+            frame.fill(
+                &canvas::Path::rectangle(Point::new(tx - 1.5, 0.0), Size::new(3.0, h)),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.92),
+            );
+        }
+
+        // 5. Crisp outer capsule border
+        frame.stroke(
+            &make_rounded(0.5, 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), r),
+            canvas::Stroke::default()
+                .with_width(1.0)
+                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
+        );
+
+        vec![frame.into_geometry()]
+    }
+}
+
+fn render_profile_voice_and_mic_section(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
+    let ns_on = state.noise_suppression_enabled;
+    let auto_on = state.input_sensitivity_auto;
+    let thresh_db = state.input_sensitivity_db.clamp(-100.0, 0.0);
+    let live_db = state.live_mic_db.clamp(-100.0, 0.0);
+    let gate_open = state.live_mic_gate_open;
+
+    let ns_row = row![
+        column![
+            text("Supresión de ruido inteligente")
+                .size(12)
+                .color(TEXT_PRIMARY),
+            text("Filtra teclado y ventiladores sin cortar tu voz (RNNoise)")
+                .size(10)
+                .color(TEXT_MUTED),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        button(
+            row![
+                Icon::Shield.view(12.0, if ns_on { ACCENT_EMERALD_SYNC } else { TEXT_MUTED }),
+                Space::with_width(5),
+                text(if ns_on { "Activada" } else { "Desactivada" })
+                    .size(11)
+                    .color(if ns_on { ACCENT_EMERALD_SYNC } else { TEXT_MUTED }),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 10])
+        .style(move |theme, status| {
+            if ns_on {
+                emerald_pill_button_style(theme, status)
+            } else {
+                subtle_pill_button_style(false)(theme, status)
+            }
+        })
+        .on_press(EchoUiMessage::ToggleNoiseSuppression),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let auto_row = row![
+        column![
+            text("Sensibilidad de entrada automática")
+                .size(12)
+                .color(TEXT_PRIMARY),
+            text(if auto_on {
+                "Ajuste automático inteligente. Mueve el deslizador para fijar un umbral manual."
+            } else {
+                "Umbral manual activo: solo se transmite cuando la onda supera la marca blanca."
+            })
+            .size(10)
+            .color(TEXT_MUTED),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        button(
+            text(if auto_on { "Automático" } else { "Manual" })
+                .size(11)
+                .color(if auto_on {
+                    ACCENT_RESONANCE_CYAN
+                } else {
+                    ACCENT_HARMONIC_AMBER
+                }),
+        )
+        .padding([5, 10])
+        .style(subtle_pill_button_style(auto_on))
+        .on_press(EchoUiMessage::ToggleInputSensitivityAuto),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let meter_canvas = Canvas::new(MicSensitivityMeterCanvas {
+        level_db: live_db,
+        threshold_db: thresh_db,
+        auto_mode: auto_on,
+        gate_open,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(16.0));
+
+    let status_label = if gate_open {
+        "Detectando voz"
+    } else if live_db > -95.0 {
+        "Por debajo del umbral"
+    } else {
+        "Habla para probar tu micrófono"
+    };
+
+    let meter_header = row![
+        Icon::Mic.view(
+            12.0,
+            if gate_open {
+                ACCENT_EMERALD_SYNC
+            } else {
+                TEXT_MUTED
+            },
+        ),
+        Space::with_width(6),
+        text(status_label).size(11).color(if gate_open {
+            ACCENT_EMERALD_SYNC
+        } else {
+            TEXT_MUTED
+        }),
+        Space::with_width(Length::Fill),
+        text(if auto_on {
+            format!("Nivel: {live_db:.0} dB")
+        } else {
+            format!("Umbral: {thresh_db:.0} dB  •  Nivel: {live_db:.0} dB")
+        })
+        .size(10)
+        .color(ACCENT_RESONANCE_CYAN),
+    ]
+    .align_y(Alignment::Center);
+
+    let sensitivity_slider = slider(-100.0..=0.0, thresh_db, EchoUiMessage::InputSensitivityDbChanged)
+        .step(1.0_f32);
+
+    let scale_row = row![
+        text("-100 dB (más sensible)").size(9).color(TEXT_ZINC_500),
+        Space::with_width(Length::Fill),
+        text("-50 dB").size(9).color(TEXT_ZINC_500),
+        Space::with_width(Length::Fill),
+        text("0 dB (estricto)").size(9).color(TEXT_ZINC_500),
+    ];
+
+    let card_col = column![
+        text("VOZ Y MICRÓFONO")
+            .size(10)
+            .color(ACCENT_RESONANCE_CYAN),
+        ns_row,
+        horizontal_rule(1).style(subtle_rule_style),
+        auto_row,
+        meter_header,
+        meter_canvas,
+        sensitivity_slider,
+        scale_row,
+    ]
+    .spacing(7)
+    .width(Length::Fill);
+
+    container(card_col)
+        .padding([10, 12])
+        .width(Length::Fill)
+        .clip(true)
+        .style(resonance_card_style)
+        .into()
+}
+
 fn render_profile_sounds_and_notifications_section(
     state: &EchoUiState,
 ) -> Element<'_, EchoUiMessage> {
@@ -2310,6 +2602,8 @@ fn render_my_profile_modal(
             .padding([9, 12])
             .size(13)
             .style(floating_input_style),
+        Space::with_height(4),
+        render_profile_voice_and_mic_section(state),
         Space::with_height(4),
         render_profile_sounds_and_notifications_section(state),
     ]
@@ -4080,6 +4374,121 @@ pub fn render_update_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMe
             .align_x(Alignment::End)
             .align_y(Alignment::End)
             .into(),
+    )
+}
+
+/// Renders the startup conflicting-NAT warning modal when multi-server STUN detected
+/// Symmetric NAT / CGNAT (random external ports per destination) without global IPv6.
+#[must_use]
+pub fn render_nat_conflict_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMessage>> {
+    if state.nat_conflict_banner_dismissed {
+        return None;
+    }
+    let diag = state.startup_nat_diagnosis.as_ref()?;
+    if !diag.is_conflicting() {
+        return None;
+    }
+    let (port_a, port_b) = match diag.behavior {
+        echo_net::p2p::NatBehaviorKind::SymmetricNat { port_a, port_b } => (port_a, port_b),
+        _ => return None,
+    };
+
+    let card_w = state.responsive().modal_width(472.0);
+
+    let header = row![
+        container(Icon::AlertTriangle.view(18.0, ACCENT_HARMONIC_AMBER))
+            .width(Length::Fixed(36.0))
+            .height(Length::Fixed(36.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .clip(true)
+            .style(|_t| {
+                let bg = composite_over(ZINC_900, ACCENT_HARMONIC_AMBER, 0.22);
+                container::Style {
+                    background: Some(iced::Background::Color(bg)),
+                    border: iced::Border {
+                        color: composite_over(bg, ACCENT_HARMONIC_AMBER, 0.48),
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..container::Style::default()
+                }
+            }),
+        Space::with_width(12),
+        column![
+            text("Red conflictiva detectada (NAT simétrico)")
+                .size(15)
+                .color(TEXT_PRIMARY),
+            text(format!(
+                "Puertos aleatorios detectados ({port_a} → {port_b}) • Sin IPv6"
+            ))
+            .size(11)
+            .color(ACCENT_HARMONIC_AMBER),
+        ]
+        .spacing(2),
+        Space::with_width(Length::Fill),
+        button(Icon::Close.view(14.0, TEXT_MUTED))
+            .padding([5, 7])
+            .style(ghost_text_button_style)
+            .on_press(EchoUiMessage::DismissNatConflictAlert),
+    ]
+    .align_y(Alignment::Center);
+
+    let body = column![
+        header,
+        text("Echo Chat conecta todas las llamadas y retransmisiones en P2P directo (sin pasar tráfico por el servidor ni abrir puertos automáticamente). Tu router o tu operadora cambia de puerto aleatoriamente en cada conexión, lo que puede impedir que las llamadas y directos conecten con otros usuarios.")
+            .size(12)
+            .color(TEXT_MUTED),
+        container(
+            column![
+                text("Cómo solucionarlo en tu red:")
+                    .size(12)
+                    .color(TEXT_PRIMARY),
+                text("1. Activa IPv6 en tu router (recomendado: evita el CGNAT sin abrir puertos).")
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                text("2. En tu router, cambia el filtrado NAT de Estricto/Simétrico a Normal (Cone), o activa UPnP si lo prefieres.")
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                text("3. Si el aviso persiste tras esto, tu operadora aplica CGNAT y tendrás que pedirles que lo desactiven.")
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            ]
+            .spacing(6),
+        )
+        .padding([11, 13])
+        .width(Length::Fill)
+        .clip(true)
+        .style(resonance_card_style),
+        row![
+            Space::with_width(Length::Fill),
+            button(text("Entendido").size(12))
+                .padding([8, 20])
+                .style(amber_pill_button_style)
+                .on_press(EchoUiMessage::DismissNatConflictAlert),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+
+    let card = container(body)
+        .padding(18)
+        .width(Length::Fixed(card_w))
+        .clip(true)
+        .style(modal_card_style);
+
+    Some(
+        mouse_area(
+            container(mouse_area(card).on_press(EchoUiMessage::ModalSurfaceClicked))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(20)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(modal_dim_30pct_style(1.0)),
+        )
+        .on_press(EchoUiMessage::DismissNatConflictAlert)
+        .into(),
     )
 }
 

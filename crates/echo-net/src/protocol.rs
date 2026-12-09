@@ -450,10 +450,13 @@ pub enum WsPacket {
         from_user_id: String,
         /// Target user ID.
         to_user_id: String,
-        /// STUN-discovered public `ip:port`.
+        /// STUN-discovered public IPv4 `ip:port`.
         public_addr: Option<String>,
-        /// Local LAN `ip:port`.
+        /// Local LAN IPv4 `ip:port`.
         local_addr: Option<String>,
+        /// Global routable IPv6 `[ipv6]:port` (bypasses IPv4 CGNAT with 0 open ports).
+        #[serde(default)]
+        ipv6_addr: Option<String>,
         /// Ephemeral X25519 public key (64 hex chars).
         x25519_pubkey_hex: String,
     },
@@ -469,11 +472,23 @@ pub enum WsPacket {
         x: f32,
         /// 3D Z coordinate in meters.
         z: f32,
-        /// Microphone muted flag.
+        /// Microphone muted flag (`self_muted || server_muted`).
         is_muted: bool,
-        /// Audio deafened flag.
+        /// `true` when the user muted their own microphone (private — cannot be remotely unmuted!).
+        #[serde(default)]
+        self_muted: bool,
+        /// `true` when an admin/owner muted this participant for everyone in the call.
+        #[serde(default)]
+        server_muted: bool,
+        /// Audio deafened flag (`self_deafened || server_deafened`).
         #[serde(default)]
         is_deafened: bool,
+        /// `true` when the user deafened themselves.
+        #[serde(default)]
+        self_deafened: bool,
+        /// `true` when an admin/owner deafened this participant.
+        #[serde(default)]
+        server_deafened: bool,
         /// Camera active flag.
         has_camera: bool,
         /// Screen share active flag.

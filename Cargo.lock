@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "echo-application"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "echo-domain",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "echo-domain"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "bitflags 2.13.2",
  "chrono",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "echo-hwcodec"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "tracing",
  "windows 0.58.0",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "echo-media"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "cpal",
  "echo-domain",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "echo-net"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "chacha20poly1305",
  "futures-util",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "echo-storage"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "echo-domain",
@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "echo-ui"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "echo-unfurl"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "echo-domain",
  "image 0.25.10",

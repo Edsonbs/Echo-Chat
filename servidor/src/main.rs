@@ -1741,7 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn ws_hub_single_call_invariant_rejoin_and_e2ee_relay_auth() {
+    fn ws_hub_single_call_invariant_rejoin_and_p2p_signaling_auth() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -1823,7 +1823,7 @@ mod tests {
                 other => panic!("A must converge into call_1, got {other:?}"),
             }
 
-            // 5. E2EE binary relay zero-trust check: A & B (both in `call_1`) authorized; D (not in call) denied!
+            // 5. Strict P2P signaling zero-trust check: A & B (both in `call_1`) authorized; D (not in call) denied!
             assert!(
                 hub.are_peers_in_same_call(Some("conv_grp"), "call_1", "u_a", "u_b")
                     .await
@@ -1832,13 +1832,6 @@ mod tests {
                 !hub.are_peers_in_same_call(Some("conv_grp"), "call_1", "u_a", "u_d")
                     .await
             );
-            let dummy_cipher = vec![0xAB_u8; 48];
-            let wire = ws::build_e2ee_relay_frame("u_b", "call_1", &dummy_cipher).expect("build");
-            let (parsed_to, parsed_call, parsed_payload) =
-                ws::parse_e2ee_relay_frame(&wire).expect("parse");
-            assert_eq!(parsed_to, "u_b");
-            assert_eq!(parsed_call, "call_1");
-            assert_eq!(parsed_payload, dummy_cipher.as_slice());
 
             // 6. 1-to-1 survivor test: B and C leave, leaving only A -> room STILL alive so B can click "Unirse"!
             let _ = hub.record_call_leave("conv_grp", "u_b").await;

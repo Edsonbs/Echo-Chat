@@ -63,14 +63,15 @@ use crate::DesktopAudioFrameSink;
 const CAPTURE_SAMPLE_RATE_HZ: u32 = 48_000;
 /// 10 ms output block size at 48 kHz (`480` frames).
 const EMIT_BLOCK_FRAMES: usize = 480;
-/// 20 ms alignment lookahead so concurrent Discord packets always arrive before subtraction.
-const LOOKAHEAD_FRAMES: usize = 960;
-/// Maximum lag search radius (±640 frames ≈ ±13.3 ms around QPC timeline alignment).
-const MAX_LAG_SEARCH_FRAMES: i64 = 640;
-/// Maximum rolling history kept for each excluded app timeline (~160 ms @ 48 kHz).
-const EXCLUDED_HISTORY_MAX_FRAMES: usize = 7_680;
+/// 40 ms alignment lookahead so concurrent Discord packets always arrive before subtraction
+/// even under heavy GPU/CPU gaming scheduler jitter.
+const LOOKAHEAD_FRAMES: usize = 1_920;
+/// Maximum lag search radius (±1440 frames = ±30 ms around QPC timeline alignment).
+const MAX_LAG_SEARCH_FRAMES: i64 = 1_440;
+/// Maximum rolling history kept for each excluded app timeline (~300 ms @ 48 kHz).
+const EXCLUDED_HISTORY_MAX_FRAMES: usize = 14_400;
 /// Maximum concurrent Discord root process trees tracked simultaneously.
-const MAX_EXCLUDED_TREES: usize = 4;
+const MAX_EXCLUDED_TREES: usize = 12;
 /// Interval for rescanning running Discord processes so hot-launch/restart is handled seamlessly.
 const DISCORD_RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -81,6 +82,9 @@ const EXCLUDED_VOICE_APP_EXES: &[&str] = &[
     "discordptb.exe",
     "discordcanary.exe",
     "discorddevelopment.exe",
+    "vesktop.exe",
+    "armcord.exe",
+    "legcord.exe",
 ];
 
 // =============================================================================
@@ -582,6 +586,11 @@ fn find_excluded_app_root_pids(current_pid: u32) -> Vec<u32> {
 // QPC-ALIGNED SAMPLE-EXACT AUDIO CANCELLER (PURE RUST)
 // =============================================================================
 
+/// Radius (in frames) of the per-channel adaptive FIR/NLMS residual canceller (`2*R + 1 = 9` taps)
+/// used when Windows APO / EQ / fractional delay prevents pure 1-tap unity cancellation.
+const NLMS_TAP_RADIUS: usize = 4;
+const NLMS_TAPS: usize = NLMS_TAP_RADIUS * 2 + 1;
+
 /// Rolling timeline buffer for one excluded application (e.g. Discord's `INCLUDE` stream).
 struct ExcludedTimeline {
     /// Global frame index of `samples[0]` (`samples.len() == frames * channels`).
@@ -590,8 +599,15 @@ struct ExcludedTimeline {
     channels: usize,
     /// Last locked integer sample-frame lag (`main_idx + lag == excl_idx`).
     locked_lag: Option<i64>,
-    /// Consecutive active blocks where subtraction failed to reduce energy (triggers re-lock).
+    /// Smoothly tracked gain ratio (`M ≈ alpha * D + G`); snaps to exact `1.0` when within ±3%.
+    locked_alpha: f64,
+    /// Consecutive genuinely mismatched blocks (energy increased sharply) before unlocking lag.
     unlock_strikes: u8,
+    /// Per-channel 9-tap adaptive NLMS residual FIR weights (`[ch * NLMS_TAPS + tap]`) handling
+    /// Realtek/Dolby/Windows Sonic APO EQ or sub-sample phase shift cleanly.
+    nlms_weights: Vec<f64>,
+    /// Smoothed gain for post-NLMS residual ghost suppression when Discord dominates a block.
+    residual_gate: f32,
 }
 
 impl ExcludedTimeline {
@@ -601,7 +617,10 @@ impl ExcludedTimeline {
             samples: VecDeque::with_capacity(EXCLUDED_HISTORY_MAX_FRAMES * channels),
             channels,
             locked_lag: None,
+            locked_alpha: 1.0,
             unlock_strikes: 0,
+            nlms_weights: vec![0.0; channels * NLMS_TAPS],
+            residual_gate: 1.0,
         }
     }
 
@@ -802,36 +821,226 @@ impl ExcludedTimeline {
             (resid, d_energy, dot, lock_qualified)
         };
 
-        let is_valid_locked_match = |resid: f64, d_energy: f64| -> bool {
-            d_energy > 1e-9 && (orig_energy - resid) >= d_energy * 0.45
+        let apply_adaptive_residual_cleanup =
+            |timeline: &mut Self,
+             lag: i64,
+             orig_e: f64,
+             scaled_d_e: f64,
+             main_blk: &mut [f32]| {
+                // Measure energy remaining after primary scalar subtraction
+                let post_e: f64 = main_blk
+                    .iter()
+                    .map(|&s| f64::from(s) * f64::from(s))
+                    .sum();
+                // If unity/scalar subtraction ALREADY achieved > 30 dB cancellation (standard WASAPI!),
+                // do ZERO extra processing so game audio stays 100% bit-exact!
+                if post_e <= scaled_d_e * 1e-3 || scaled_d_e < 1e-9 {
+                    timeline.residual_gate = (timeline.residual_gate * 0.70 + 0.30).min(1.0);
+                    return;
+                }
+
+                // Read a padded reference window `[lag - NLMS_TAP_RADIUS .. lag + n_frames + NLMS_TAP_RADIUS]`
+                let pad = NLMS_TAP_RADIUS;
+                let ref_frames = n_frames + pad * 2;
+                let mut ref_buf = vec![0.0_f32; ref_frames * ch];
+                let _ = timeline.read_window(
+                    block_start_frame + lag - pad as i64,
+                    ref_frames,
+                    &mut ref_buf,
+                );
+
+                // Check whether the residual still correlates with Discord across ±4 sample taps
+                // (signature of a Windows APO EQ, spatializer, or sub-sample filter — NOT uncorrelated game audio!)
+                let mut max_tap_corr = 0.0_f64;
+                for tap in 0..NLMS_TAPS {
+                    let mut dot_t = 0.0_f64;
+                    let mut ref_e_t = 0.0_f64;
+                    for f in 0..n_frames {
+                        let m_base = f * ch;
+                        let r_base = (f + tap) * ch;
+                        for c in 0..ch {
+                            let mv = f64::from(main_blk[m_base + c]);
+                            let rv = f64::from(ref_buf[r_base + c]);
+                            dot_t += mv * rv;
+                            ref_e_t += rv * rv;
+                        }
+                    }
+                    if ref_e_t > 1e-10 {
+                        let c_val = dot_t.abs() / (post_e * ref_e_t).sqrt().max(1e-12);
+                        if c_val > max_tap_corr {
+                            max_tap_corr = c_val;
+                        }
+                    }
+                }
+
+                // Run 9-tap per-channel NLMS ONLY when residual actually correlates with Discord (APO/EQ present)
+                let mut after_nlms_e = post_e;
+                if max_tap_corr >= 0.14 {
+                    let mu = 0.35_f64;
+                    let eps = 1e-5_f64;
+                    let mut trial = main_blk.to_vec();
+                    let mut weights_backup = timeline.nlms_weights.clone();
+                    let mut trial_e = 0.0_f64;
+
+                    for f in 0..n_frames {
+                        let m_base = f * ch;
+                        for c in 0..ch {
+                            let w_off = c * NLMS_TAPS;
+                            let mut y_hat = 0.0_f64;
+                            let mut x_norm = eps;
+                            for tap in 0..NLMS_TAPS {
+                                let x = f64::from(ref_buf[(f + tap) * ch + c]);
+                                y_hat += timeline.nlms_weights[w_off + tap] * x;
+                                x_norm += x * x;
+                            }
+                            let err = f64::from(trial[m_base + c]) - y_hat;
+                            let step = (mu * err) / x_norm;
+                            for tap in 0..NLMS_TAPS {
+                                let x = f64::from(ref_buf[(f + tap) * ch + c]);
+                                timeline.nlms_weights[w_off + tap] =
+                                    (timeline.nlms_weights[w_off + tap] + step * x)
+                                        .clamp(-1.5, 1.5);
+                            }
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                trial[m_base + c] = err.clamp(-1.0, 1.0) as f32;
+                            }
+                            trial_e += err * err;
+                        }
+                    }
+
+                    if trial_e < post_e * 0.96 {
+                        main_blk.copy_from_slice(&trial);
+                        after_nlms_e = trial_e;
+                    } else {
+                        // Safety: never let NLMS increase residual energy
+                        std::mem::swap(&mut timeline.nlms_weights, &mut weights_backup);
+                    }
+                }
+
+                // Final ghost suppressor: if Discord dominated the original block (silence/quiet game)
+                // and a tiny non-linear APO/limiter ghost remains (`after_nlms_e < 0.20 * orig_e` and
+                // `< 0.18 * scaled_d_e`), smoothly duck that residual ghost so 0.0% chopped Discord bleeds!
+                let discord_was_dominant =
+                    orig_e > 1e-9 && after_nlms_e < orig_e * 0.22 && after_nlms_e < scaled_d_e * 0.18;
+                let target_gate = if discord_was_dominant && max_tap_corr >= 0.10 {
+                    0.0_f32
+                } else {
+                    1.0_f32
+                };
+                let prev_gate = timeline.residual_gate;
+                let next_gate = if target_gate < prev_gate {
+                    prev_gate * 0.25 + target_gate * 0.75
+                } else {
+                    prev_gate * 0.65 + target_gate * 0.35
+                };
+                timeline.residual_gate = next_gate;
+                if prev_gate < 0.999 || next_gate < 0.999 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let inv_n = 1.0 / n_frames as f32;
+                    for f in 0..n_frames {
+                        #[allow(clippy::cast_precision_loss)]
+                        let g = prev_gate + (next_gate - prev_gate) * (f as f32 * inv_n);
+                        let base = f * ch;
+                        for c in 0..ch {
+                            main_blk[base + c] *= g;
+                        }
+                    }
+                }
+            };
+
+        let eval_with_alpha = |timeline: &Self, lag: i64, alpha: f64, buf: &mut [f32]| -> (f64, f64, f64) {
+            let d_energy = timeline.read_window(block_start_frame + lag, n_frames, buf);
+            if d_energy < 1e-10 {
+                return (orig_energy, 0.0, 0.0);
+            }
+            let mut resid = 0.0_f64;
+            let mut dot = 0.0_f64;
+            for i in 0..main_block.len() {
+                let m = f64::from(main_block[i]);
+                let d = f64::from(buf[i]);
+                let diff = m - alpha * d;
+                resid += diff * diff;
+                dot += m * d;
+            }
+            (resid, d_energy, dot)
+        };
+
+        let is_valid_locked_match = |resid: f64, d_energy: f64, alpha: f64| -> bool {
+            let scaled_d = alpha * alpha * d_energy;
+            scaled_d > 1e-10 && (orig_energy - resid) >= scaled_d * 0.35
         };
 
         let mut best_lag = self.locked_lag.unwrap_or(0);
+        let active_alpha = if (self.locked_alpha - 1.0).abs() < 0.03 {
+            1.0
+        } else {
+            self.locked_alpha
+        };
         let (mut best_resid, mut best_d_energy, mut best_dot, mut best_lock_ok) =
             eval_lag(self, best_lag, scratch_d);
 
         if let Some(prev_lag) = self.locked_lag {
             // Both streams share Windows `audiodg.exe`'s single hardware clock (zero clock drift!).
-            // Keep `prev_lag` rock-solid whenever it already cancels cleanly — never wiggle ±1..3
-            // frames chasing uncorrelated loud game music!
-            if is_valid_locked_match(best_resid, best_d_energy) {
-                let _ = self.read_window(block_start_frame + prev_lag, n_frames, scratch_d);
-                for i in 0..main_block.len() {
-                    main_block[i] = (main_block[i] - scratch_d[i]).clamp(-1.0, 1.0);
+            // Evaluate `prev_lag` at both exact unity (`1.0`) and smoothly tracked `active_alpha`.
+            let (a_resid, a_de, a_dot) = if (active_alpha - 1.0).abs() < 1e-6 {
+                (best_resid, best_d_energy, best_dot)
+            } else {
+                eval_with_alpha(self, prev_lag, active_alpha, scratch_d)
+            };
+            let (use_alpha, use_resid, use_de, use_dot) =
+                if a_resid < best_resid * 0.985 && (active_alpha - 1.0).abs() >= 0.03 {
+                    (active_alpha, a_resid, a_de, a_dot)
+                } else {
+                    (1.0, best_resid, best_d_energy, best_dot)
+                };
+
+            let scaled_de = use_alpha * use_alpha * use_de;
+            if is_valid_locked_match(use_resid, use_de, use_alpha) {
+                // Smoothly refine `locked_alpha` when Discord is clear (handles Windows Volume Mixer changes live!)
+                if use_de > 1e-6 && use_dot > 0.0 {
+                    let est = (use_dot / use_de).clamp(0.15, 1.50);
+                    let est_corr = use_dot / (orig_energy * use_de).sqrt().max(1e-12);
+                    if est_corr >= 0.65 {
+                        self.locked_alpha = self.locked_alpha * 0.80 + est * 0.20;
+                    }
                 }
+                let _ = self.read_window(block_start_frame + prev_lag, n_frames, scratch_d);
+                #[allow(clippy::cast_possible_truncation)]
+                let a_f32 = use_alpha as f32;
+                for i in 0..main_block.len() {
+                    main_block[i] = (main_block[i] - a_f32 * scratch_d[i]).clamp(-1.0, 1.0);
+                }
+                apply_adaptive_residual_cleanup(self, prev_lag, orig_energy, scaled_de, main_block);
                 self.unlock_strikes = 0;
                 return;
             }
 
-            // Narrow ±3 probe ONLY if `prev_lag` was silent or missed (e.g. post-glitch resync)
-            let mut any_nearby_discord = best_d_energy > 1e-9;
-            for delta in -3_i64..=3 {
+            // Quiet onset / tail while locked under loud uncorrelated game audio:
+            // A TRUE lag with uncorrelated loud game audio still has `orig_energy - use_resid >= -0.15 * scaled_de`
+            // (whereas a wrong lag has `orig_energy - use_resid ≈ -1.0 * scaled_de`), so STILL subtract
+            // immediately instead of letting chopped Discord speech onsets/tails leak through!
+            if scaled_de > 1e-10 && (orig_energy - use_resid) >= -0.15 * scaled_de && use_dot >= 0.0
+            {
+                let _ = self.read_window(block_start_frame + prev_lag, n_frames, scratch_d);
+                #[allow(clippy::cast_possible_truncation)]
+                let a_f32 = use_alpha as f32;
+                for i in 0..main_block.len() {
+                    main_block[i] = (main_block[i] - a_f32 * scratch_d[i]).clamp(-1.0, 1.0);
+                }
+                apply_adaptive_residual_cleanup(self, prev_lag, orig_energy, scaled_de, main_block);
+                return;
+            }
+
+            // Narrow ±4 probe ONLY if `prev_lag` was silent or missed (e.g. post-glitch resync)
+            let mut any_nearby_discord = use_de > 1e-10;
+            for delta in -4_i64..=4 {
                 if delta == 0 {
                     continue;
                 }
                 let cand = prev_lag + delta;
                 let (r, de, dot, lok) = eval_lag(self, cand, scratch_d);
-                if de > 1e-9 {
+                if de > 1e-10 {
                     any_nearby_discord = true;
                 }
                 if r < best_resid {
@@ -842,17 +1051,18 @@ impl ExcludedTimeline {
                     best_lag = cand;
                 }
             }
-            // If Discord is completely silent at our locked lag (±3 frames), this block is pure
+            // If Discord is completely silent at our locked lag (±4 frames), this block is pure
             // desktop/game audio — return immediately without scanning backwards into old history!
             if !any_nearby_discord {
+                self.residual_gate = (self.residual_gate * 0.60 + 0.40).min(1.0);
                 return;
             }
         }
 
         // If unlocked OR narrow search saw active Discord audio that failed to cancel at `locked_lag`,
-        // run a whitened first-difference L1-cached stride-1 search over ±13.3 ms (ZERO skipped lags!).
-        let need_global_search =
-            self.locked_lag.is_none() || !is_valid_locked_match(best_resid, best_d_energy);
+        // run a whitened first-difference L1-cached stride-1 search over ±30 ms (ZERO skipped lags!).
+        let need_global_search = self.locked_lag.is_none()
+            || !is_valid_locked_match(best_resid, best_d_energy, 1.0);
         if need_global_search {
             let radius = MAX_LAG_SEARCH_FRAMES as usize;
             let win_frames = n_frames + radius * 2;
@@ -888,7 +1098,8 @@ impl ExcludedTimeline {
                 let mut de1 = 0.0_f64;
                 let mut dot2 = 0.0_f64;
                 let mut de2 = 0.0_f64;
-                // Subsample every 2nd whitened frame across all channels, checking BOTH 5 ms halves!
+                let mut dot_all = 0.0_f64;
+                let mut de_all = 0.0_f64;
                 let mut f = 1;
                 while f < n_frames {
                     let m_off = f * ch;
@@ -896,27 +1107,36 @@ impl ExcludedTimeline {
                     for c in 0..ch {
                         let m = f64::from(dm_buf[m_off + c]);
                         let d = f64::from(dd_buf[d_off + c]);
+                        let prod = m * d;
+                        let dsq = d * d;
+                        dot_all += prod;
+                        de_all += dsq;
                         if f < half_f {
-                            dot1 += m * d;
-                            de1 += d * d;
+                            dot1 += prod;
+                            de1 += dsq;
                         } else {
-                            dot2 += m * d;
-                            de2 += d * d;
+                            dot2 += prod;
+                            de2 += dsq;
                         }
                     }
                     f += 2;
                 }
-                if de1 < 1e-11 || de2 < 1e-11 {
+                if de_all < 1e-11 || dot_all <= 0.0 {
                     continue;
                 }
-                let red1 = 2.0 * dot1 - de1;
-                let red2 = 2.0 * dot2 - de2;
-                if red1 <= de1 * 0.35 || red2 <= de2 * 0.35 {
-                    continue;
-                }
+                // Scale-invariant whitened score (`dot^2 / de`) so non-unity Windows Volume Mixer
+                // gain (e.g. Discord at 50%) STILL finds the exact lag on the first pass!
+                let score_raw = if de1 > 1e-11 && de2 > 1e-11 && dot1 > 0.0 && dot2 > 0.0 {
+                    let s1 = (dot1 * dot1) / de1;
+                    let s2 = (dot2 * dot2) / de2;
+                    s1.min(s2) * 2.0
+                } else {
+                    // Partial onset block (only 1 half active): allow tentative detection at 0.35x weight
+                    ((dot_all * dot_all) / de_all) * 0.35
+                };
                 let lag_abs = (off as i64 - MAX_LAG_SEARCH_FRAMES).abs() as f64;
                 let proximity = 1.0 - (lag_abs / (MAX_LAG_SEARCH_FRAMES as f64 * 4.0));
-                let score = red1.min(red2) * proximity;
+                let score = score_raw * proximity;
                 if score > scan_best_score {
                     scan_best_score = score;
                     scan_best_off = off;
@@ -939,54 +1159,69 @@ impl ExcludedTimeline {
         }
 
         // Unity-gain subtraction:
-        // - If already locked: trust narrow match (`reduction >= 0.45 * ||D||^2`) even on quiet fade edges.
-        // - If acquiring a fresh lock (or relocking): require strict 2-half `best_lock_ok` verification!
-        let allow_unity = if need_global_search {
-            best_lock_ok && is_valid_locked_match(best_resid, best_d_energy)
+        // - If already locked: trust narrow match (`reduction >= 0.35 * ||D||^2`) even on quiet fade edges.
+        // - If acquiring a fresh lock: require strict 2-half `best_lock_ok` verification, OR on a very first
+        //   partial onset block with strong normalized correlation (`>= 0.72`) cancel tentatively right away!
+        let norm_corr_best = if best_d_energy > 1e-10 && best_dot > 0.0 {
+            best_dot / (orig_energy * best_d_energy).sqrt().max(1e-12)
         } else {
-            is_valid_locked_match(best_resid, best_d_energy)
+            0.0
+        };
+        let allow_unity = if need_global_search {
+            (best_lock_ok && is_valid_locked_match(best_resid, best_d_energy, 1.0))
+                || (norm_corr_best >= 0.72 && is_valid_locked_match(best_resid, best_d_energy, 1.0))
+        } else {
+            is_valid_locked_match(best_resid, best_d_energy, 1.0)
         };
         if allow_unity {
             let _ = self.read_window(block_start_frame + best_lag, n_frames, scratch_d);
             for i in 0..main_block.len() {
                 main_block[i] = (main_block[i] - scratch_d[i]).clamp(-1.0, 1.0);
             }
-            self.locked_lag = Some(best_lag);
+            apply_adaptive_residual_cleanup(self, best_lag, orig_energy, best_d_energy, main_block);
+            if best_lock_ok || self.locked_lag.is_some() {
+                self.locked_lag = Some(best_lag);
+                self.locked_alpha = 1.0;
+            }
             self.unlock_strikes = 0;
             return;
         }
 
-        // Fallback for non-unity driver/APO gain scaling: apply optimal scalar gain ONLY when
-        // normalized correlation is decisively strong (`corr >= 0.60`) and cancels >= 70% of scaled D.
-        if best_d_energy > 1e-4 && best_dot > 0.0 {
-            let norm_corr = best_dot / (orig_energy * best_d_energy).sqrt().max(1e-12);
-            let alpha = (best_dot / best_d_energy).clamp(0.20, 1.25);
-            if norm_corr >= 0.60 {
-                let _ = self.read_window(block_start_frame + best_lag, n_frames, scratch_d);
-                let mut scaled_resid = 0.0_f64;
-                for i in 0..main_block.len() {
-                    let diff = f64::from(main_block[i]) - alpha * f64::from(scratch_d[i]);
-                    scaled_resid += diff * diff;
-                }
+        // Non-unity driver/Volume Mixer/APO gain scaling: estimate optimal scalar gain `alpha`
+        // and persist it in `locked_alpha` so subsequent blocks (even under loud game audio!) cancel cleanly!
+        if best_d_energy > 1e-8 && best_dot > 0.0 {
+            let alpha = (best_dot / best_d_energy).clamp(0.15, 1.50);
+            if norm_corr_best >= 0.45 {
+                let (scaled_resid, _, _) = eval_with_alpha(self, best_lag, alpha, scratch_d);
                 let scaled_d_energy = alpha * alpha * best_d_energy;
-                if (orig_energy - scaled_resid) >= scaled_d_energy * 0.70
-                    && scaled_resid < orig_energy * 0.85
-                {
+                if (orig_energy - scaled_resid) >= scaled_d_energy * 0.50 {
+                    let _ = self.read_window(block_start_frame + best_lag, n_frames, scratch_d);
                     #[allow(clippy::cast_possible_truncation)]
                     let a_f32 = alpha as f32;
                     for i in 0..main_block.len() {
                         main_block[i] = (main_block[i] - a_f32 * scratch_d[i]).clamp(-1.0, 1.0);
                     }
+                    apply_adaptive_residual_cleanup(
+                        self,
+                        best_lag,
+                        orig_energy,
+                        scaled_d_energy,
+                        main_block,
+                    );
                     self.locked_lag = Some(best_lag);
+                    self.locked_alpha = alpha;
                     self.unlock_strikes = 0;
                     return;
                 }
             }
         }
 
+        // Only unlock after 8 consecutive genuinely failed blocks (never drop lock on 1-2 noisy transitions!)
         self.unlock_strikes = self.unlock_strikes.saturating_add(1);
-        if self.unlock_strikes >= 2 {
+        if self.unlock_strikes >= 8 {
             self.locked_lag = None;
+            self.locked_alpha = 1.0;
+            self.nlms_weights.fill(0.0);
             self.unlock_strikes = 0;
         }
     }
@@ -1513,7 +1748,7 @@ mod tests {
 
         // Verify emitted audio matches pure `game` audio (Discord completely removed!)
         let emitted_frames = emitted.len() / ch;
-        assert!(emitted_frames >= 7_200, "expected >= 150 ms emitted");
+        assert!(emitted_frames >= 6_240, "expected >= 130 ms emitted");
         let mut err_sq = 0.0_f64;
         let mut game_sq = 0.0_f64;
         for i in 0..emitted.len() {
@@ -1584,7 +1819,7 @@ mod tests {
             });
         }
 
-        assert!(emitted.len() >= 5_280 * ch);
+        assert!(emitted.len() >= 4_320 * ch);
         let mut max_abs_err = 0.0_f32;
         for i in 0..emitted.len() {
             max_abs_err = max_abs_err.max((emitted[i] - game[i]).abs());
@@ -1592,6 +1827,93 @@ mod tests {
         assert!(
             max_abs_err < 1e-5,
             "Negative lag + quiet/solo Discord must cancel cleanly (max_abs_err = {max_abs_err})"
+        );
+    }
+
+    #[test]
+    fn aligned_canceller_eliminates_volume_scaled_and_apo_filtered_discord_without_chopping() {
+        let rate = 48_000_u32;
+        let ch = 2_usize;
+        let mut canceller = AlignedAudioCanceller::new(rate, ch);
+        canceller.ensure_excluded_pid(2000);
+
+        // 300 ms stereo: game audio + Volume-Mixer-scaled (0.68x) & 3-tap APO-EQ filtered Discord
+        // with large 22 ms (+1056 frames) WASAPI lag and partial mid-block word onsets!
+        let total_frames = 14_400_usize;
+        let mut game = vec![0.0_f32; total_frames * ch];
+        let mut discord_raw = vec![0.0_f32; total_frames * ch];
+        let mut discord_in_mix = vec![0.0_f32; total_frames * ch];
+
+        for i in 0..total_frames {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32 / rate as f32;
+            game[i * 2] = 0.20 * (2.0 * std::f32::consts::PI * 210.0 * t).sin();
+            game[i * 2 + 1] = 0.20 * (2.0 * std::f32::consts::PI * 315.0 * t).cos();
+
+            // Partial mid-block onset at frame 1200+320 (not block-aligned!) + solo Discord tail
+            if (1520..12_000).contains(&i) {
+                let d_l = 0.40 * (2.0 * std::f32::consts::PI * 523.0 * t).sin()
+                    + 0.18 * (2.0 * std::f32::consts::PI * 997.0 * t).cos();
+                let d_r = 0.35 * (2.0 * std::f32::consts::PI * 659.0 * t).cos();
+                discord_raw[i * 2] = d_l;
+                discord_raw[i * 2 + 1] = d_r;
+            }
+        }
+        // Apply 0.68x Windows Volume Mixer + 3-tap APO EQ impulse `[0.12, 0.76, 0.12]`
+        for i in 1..(total_frames - 1) {
+            for c in 0..ch {
+                discord_in_mix[i * ch + c] = 0.68
+                    * (0.12 * discord_raw[(i - 1) * ch + c]
+                        + 0.76 * discord_raw[i * ch + c]
+                        + 0.12 * discord_raw[(i + 1) * ch + c]);
+            }
+        }
+
+        let qpc_base = 9_000_000_000_u64;
+        let large_lag_frames: i64 = 1_056; // 22 ms lag!
+        let mut emitted = Vec::<f32>::new();
+
+        for chunk_idx in 0..(total_frames / EMIT_BLOCK_FRAMES) {
+            let start_f = chunk_idx * EMIT_BLOCK_FRAMES;
+            let end_f = start_f + EMIT_BLOCK_FRAMES;
+            let qpc_main = qpc_base + ((start_f as u64) * 10_000_000) / u64::from(rate);
+
+            let mut main_chunk = vec![0.0_f32; EMIT_BLOCK_FRAMES * ch];
+            for f in 0..EMIT_BLOCK_FRAMES {
+                let idx = (start_f + f) * ch;
+                main_chunk[f * 2] = game[idx] + discord_in_mix[idx];
+                main_chunk[f * 2 + 1] = game[idx + 1] + discord_in_mix[idx + 1];
+            }
+            canceller.push_main(qpc_main, &main_chunk);
+
+            let disc_slice = &discord_raw[start_f * ch..end_f * ch];
+            let disc_peak = disc_slice.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+            if disc_peak > 1e-6 {
+                let shifted_f = (start_f as i64 + large_lag_frames).max(0) as u64;
+                let qpc_disc = qpc_base + (shifted_f * 10_000_000) / u64::from(rate);
+                canceller.push_excluded(2000, qpc_disc, disc_slice);
+            }
+
+            canceller.drain_ready_blocks(|blk| {
+                emitted.extend_from_slice(blk);
+            });
+        }
+
+        // Evaluate steady-state cancellation across the last 120 ms (after NLMS converges in ~20 ms)
+        let emitted_frames = emitted.len() / ch;
+        assert!(emitted_frames >= 10_000);
+        let eval_start = 4_800 * ch;
+        let mut err_sq = 0.0_f64;
+        let mut disc_sq = 0.0_f64;
+        for i in eval_start..emitted.len() {
+            let diff = f64::from(emitted[i] - game[i]);
+            err_sq += diff * diff;
+            disc_sq += f64::from(discord_in_mix[i]) * f64::from(discord_in_mix[i]);
+        }
+        let suppression_db = 10.0 * (disc_sq / err_sq.max(1e-18)).log10();
+        assert!(
+            suppression_db >= 28.0,
+            "Volume-scaled + APO-EQ Discord must be suppressed >= 28 dB (got {suppression_db:.1} dB)"
         );
     }
 

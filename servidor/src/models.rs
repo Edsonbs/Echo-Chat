@@ -376,6 +376,8 @@ pub enum WsPacket {
         to_user_id: String,
         public_addr: Option<String>,
         local_addr: Option<String>,
+        #[serde(default)]
+        ipv6_addr: Option<String>,
         x25519_pubkey_hex: String,
     },
     /// Client <-> Server: live 3D room coordinate & mute/deafen/camera/screen state sync.
@@ -387,7 +389,15 @@ pub enum WsPacket {
         z: f32,
         is_muted: bool,
         #[serde(default)]
+        self_muted: bool,
+        #[serde(default)]
+        server_muted: bool,
+        #[serde(default)]
         is_deafened: bool,
+        #[serde(default)]
+        self_deafened: bool,
+        #[serde(default)]
+        server_deafened: bool,
         has_camera: bool,
         is_sharing_screen: bool,
     },

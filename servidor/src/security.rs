@@ -18,7 +18,7 @@ pub const MAX_MESSAGE_LEN: usize = 4_096;
 pub const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum uploaded chat attachment bytes (15 MB).
 pub const MAX_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
-/// Maximum WebSocket frame payload bytes (64 KB).
+/// Maximum WebSocket JSON text frame payload bytes (64 KB — server carries ZERO call audio/video!).
 pub const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Session lifetime in days before re-authentication is required.
 pub const SESSION_LIFETIME_DAYS: i64 = 30;
