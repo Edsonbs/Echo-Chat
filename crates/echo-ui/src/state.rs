@@ -2366,7 +2366,7 @@ impl EchoUiState {
             device_config.bitrate_mbps,
             6 | 8 | 12 | 18 | 25 | 32 | 50 | 60 | 80 | 100
         ) {
-            device_config.bitrate_mbps = device_config.bitrate_mbps.clamp(6, 100);
+            device_config.bitrate_mbps = device_config.bitrate_mbps.clamp(6, 120);
         }
         let (
             available_codecs,

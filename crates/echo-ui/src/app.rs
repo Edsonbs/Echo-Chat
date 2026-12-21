@@ -7303,7 +7303,7 @@ impl EchoApp {
                 self.restart_screen_share_if_active();
             }
             EchoUiMessage::SelectCaptureBitrateMbps(br) => {
-                self.state.device_config.bitrate_mbps = br.clamp(6, 100);
+                self.state.device_config.bitrate_mbps = br.clamp(6, 120);
                 self.close_call_dropdown_animated();
                 let _ = self
                     .state

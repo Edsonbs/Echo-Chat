@@ -2267,7 +2267,8 @@ impl LoopbackPacketizer {
             }
         }
 
-        let block_samples = 480 * ch; // 10 ms @ 48 kHz (~800 B UDP datagram at ~640 kbps!)
+        let pkt_frames = crate::spatial_codec::recommended_packet_frames(ch);
+        let block_samples = pkt_frames * ch; // MTU-safe packet: 480f (2ch=787 B), 192f (5.1=943 B), 128f (7.1=839 B)
         while self.accum.len() >= block_samples {
             let chunk = &self.accum[..block_samples];
             let peak = chunk.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));

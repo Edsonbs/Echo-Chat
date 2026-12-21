@@ -28,7 +28,7 @@ mod win_notify;
 pub type DesktopAudioFrameSink = Box<dyn FnMut(&[f32], usize, u32) + Send>;
 
 /// Maximum supported video streaming bitrate in Mbps (`100 Mbps` studio/cinema tier).
-pub const MAX_STREAM_BITRATE_MBPS: u32 = 100;
+pub const MAX_STREAM_BITRATE_MBPS: u32 = 120;
 
 /// Maps target streaming framerate (`24..=120 FPS`) to an optimal Windows Media Foundation
 /// `CODECAPI_AVEncCommonQualityVsSpeed` value (`0 = max speed`, `100 = max quality`):

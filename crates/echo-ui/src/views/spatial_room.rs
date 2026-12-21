@@ -2165,6 +2165,7 @@ pub fn render_active_call_dropdown_overlay(
                     (60, "Ultra · 60 Mbps (fibra)"),
                     (80, "Estudio · 80 Mbps (fibra)"),
                     (100, "Máximo · 100 Mbps (sin pérdida)"),
+                    (120, "Extremo · 120 Mbps (fibra 10G/1G)"),
                 ] {
                     col = col.push(dropdown_option_row(
                         &format!("{br} Mbps"),
