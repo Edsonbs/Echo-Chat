@@ -12,12 +12,12 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> iced::Result {
-    // Unlock native high-refresh-rate presentation (60 / 144 / 240 / 360 / 500+ Hz) across all
-    // GPUs and backends (Vulkan, DirectX 12, Metal) via `AutoNoVsync` (`Immediate -> Mailbox -> Fifo`
-    // automatic fallback — never panics on drivers lacking `Mailbox`, tear-free under desktop DWM
-    // compositing, and 0% GPU/CPU at idle because frames are only requested during animations).
+    // Native monitor-synchronized presentation (`AutoVsync`: tear-free DWM-synced 60 / 120 / 144 /
+    // 240 / 360 Hz matching the monitor's exact refresh rate!). Avoids DX12 `Immediate` (`no_vsync`)
+    // multi-monitor / FreeSync / MPO swapchain flicker when Echo sits unfocused on a secondary
+    // monitor while speaking indicators animate.
     if std::env::var_os("ICED_PRESENT_MODE").is_none() {
-        std::env::set_var("ICED_PRESENT_MODE", "no_vsync");
+        std::env::set_var("ICED_PRESENT_MODE", "auto_vsync");
     }
 
     // Record any unexpected panic cleanly to `%LOCALAPPDATA%/EchoChat/crash.log` alongside stderr.

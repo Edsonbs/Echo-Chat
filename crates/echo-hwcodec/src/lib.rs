@@ -33,10 +33,10 @@ pub const MAX_STREAM_BITRATE_MBPS: u32 = 120;
 /// Maps target streaming framerate (`24..=120 FPS`) to an optimal Windows Media Foundation
 /// `CODECAPI_AVEncCommonQualityVsSpeed` value (`0 = max speed`, `100 = max quality`):
 /// - **120 FPS**: `5` — ultra-fast real-time ASIC preset (zero frame drops, minimum GPU overhead)
-/// - **90 FPS**: `18` — fast preset with extra motion-estimation budget
-/// - **60 FPS**: `32` — balanced-quality real-time preset (crisp text & gameplay, >200 FPS headroom)
-/// - **30 FPS**: `58` — slower high-quality RDO preset (generous 33.3 ms frame budget)
-/// - **24 FPS**: `78` — cinema maximum-quality preset (generous 41.6 ms frame budget)
+/// - **90 FPS**: `16` — fast preset with extra motion-estimation budget
+/// - **60 FPS**: `28` — balanced-quality real-time preset (crisp text & gameplay, >200 FPS headroom)
+/// - **30 FPS**: `50` — high-quality real-time RDO preset (fits cleanly inside 33.3 ms @ 3440×1440)
+/// - **24 FPS**: `70` — cinema high-quality preset (fits cleanly inside 41.6 ms @ 3440×1440)
 #[must_use]
 pub const fn quality_vs_speed_for_fps(fps: u32) -> u32 {
     if fps >= 110 {
@@ -46,9 +46,9 @@ pub const fn quality_vs_speed_for_fps(fps: u32) -> u32 {
     } else if fps >= 50 {
         28
     } else if fps >= 28 {
-        58
+        50
     } else {
-        78
+        70
     }
 }
 

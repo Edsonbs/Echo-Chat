@@ -412,7 +412,7 @@ impl SpatialStreamDecoderState {
                             self.delay_l[idx_f] * 0.20 + self.delay_l[idx_s] * 0.14 + self.delay_l[idx_r] * 0.12;
                         self.delay_cursor = (self.delay_cursor + 1) & 63;
 
-                        let center_and_lfe = fc * 0.7071 + lfe * 0.55;
+                        let center_and_lfe = fc * 0.76 + lfe * 0.55;
                         let raw_l = fl * 0.88 + sl * 0.82 + self.rear_lp_l * 0.72 + center_and_lfe + cross_r_to_l;
                         let raw_r = fr * 0.88 + sr_s * 0.82 + self.rear_lp_r * 0.72 + center_and_lfe + cross_l_to_r;
 
@@ -436,11 +436,21 @@ impl SpatialStreamDecoderState {
                         interleaved[base + 2] = planes[2][f]; // FC
                         interleaved[base + 3] = planes[3][f]; // LFE
                         if src_ch == 8 {
-                            // Cleanly fold 7.1 BL+SL / BR+SR into 5.1 surrounds
-                            interleaved[base + 4] =
-                                (0.7071 * (planes[4][f] + planes[6][f])).clamp(-1.0, 1.0);
-                            interleaved[base + 5] =
-                                (0.7071 * (planes[5][f] + planes[7][f])).clamp(-1.0, 1.0);
+                            // Cleanly fold 7.1 BL+SL / BR+SR into 5.1 surrounds.
+                            // 5.1 AC3/EAC3 movies captured inside an 8ch 7.1 WASAPI tap populate
+                            // either BL/BR OR SL/SR (leaving the other pair silent), so summing
+                            // with a transparent C¹ soft-knee preserves unity surround loudness!
+                            let fold = |a: f32, b: f32| -> f32 {
+                                let sum = a + b;
+                                if sum.abs() <= 0.88 {
+                                    sum
+                                } else {
+                                    sum.signum()
+                                        * (0.88 + 0.11 * ((sum.abs() - 0.88) / 0.11).tanh())
+                                }
+                            };
+                            interleaved[base + 4] = fold(planes[4][f], planes[6][f]);
+                            interleaved[base + 5] = fold(planes[5][f], planes[7][f]);
                         } else {
                             interleaved[base + 4] = planes[4][f]; // SL/BL
                             interleaved[base + 5] = planes[5][f]; // SR/BR
@@ -696,5 +706,55 @@ mod tests {
         let sl_rms: f32 = out_71.interleaved.iter().skip(6).step_by(8).map(|x| x * x).sum();
         let sr_rms: f32 = out_71.interleaved.iter().skip(7).step_by(8).map(|x| x * x).sum();
         assert!(sl_rms > 10.0 && sr_rms == 0.0, "Discrete 7.1 SL must be isolated cleanly");
+    }
+
+    #[test]
+    fn ac3_51_dialogue_inside_8ch_tap_remains_loud_on_stereo_51_and_71_viewers() {
+        // Simulates MPV.net playing a 5.1 AC3/EAC3 Marvel MKV captured through an 8ch 7.1 WASAPI tap:
+        // FL/FR carry music, FC carries spoken dialogue, LFE carries bass, SL/SR carry surround FX,
+        // and BL/BR are 0.0.
+        let sr = STREAM_AUDIO_SAMPLE_RATE_HZ;
+        let frames = recommended_packet_frames(8);
+        let mut src = vec![0.0_f32; frames * 8];
+        for i in 0..frames {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32 / sr as f32;
+            src[i * 8 + 2] = 0.70 * (TAU * 350.0 * t).sin(); // FC dialogue only
+            src[i * 8 + 6] = 0.55 * (TAU * 900.0 * t).sin(); // SL surround effect
+        }
+        let pkt = encode_spatial_640kbps(&src, 8, sr);
+        assert_eq!(pkt[0], MODE_DISCRETE_71_6BIT_BFP);
+
+        // 1. Stereo 2.0 headphones viewer must hear loud, clear FC dialogue + directional SL!
+        let mut dec2 = SpatialStreamDecoderState::default();
+        let out2 = dec2.decode(&pkt, 2).expect("decode 2.0");
+        let l_rms: f32 = out2.interleaved.iter().step_by(2).map(|x| x * x).sum();
+        let r_rms: f32 = out2.interleaved.iter().skip(1).step_by(2).map(|x| x * x).sum();
+        assert!(
+            l_rms > 10.0 && r_rms > 8.0,
+            "Stereo viewer must receive loud FC dialogue on both ears (L={l_rms:.2}, R={r_rms:.2})"
+        );
+        assert!(
+            l_rms > r_rms * 1.15,
+            "SL surround effect must still localize to the left ear (L={l_rms:.2}, R={r_rms:.2})"
+        );
+
+        // 2. 5.1 speaker viewer must get unity FC dialogue AND unity SL surround (no -3 dB drop)!
+        let mut dec51 = SpatialStreamDecoderState::default();
+        let out51 = dec51.decode(&pkt, 6).expect("decode 5.1");
+        let fc_peak = out51
+            .interleaved
+            .iter()
+            .skip(2)
+            .step_by(6)
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        let sl_peak = out51
+            .interleaved
+            .iter()
+            .skip(4)
+            .step_by(6)
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(fc_peak > 0.65, "5.1 FC dialogue peak must stay at unity (got {fc_peak:.3})");
+        assert!(sl_peak > 0.50, "5.1 SL surround peak must stay at unity (got {sl_peak:.3})");
     }
 }

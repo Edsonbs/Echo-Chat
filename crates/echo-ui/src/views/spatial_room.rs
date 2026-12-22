@@ -821,7 +821,13 @@ fn render_animated_participant_mosaic(state: &EchoUiState) -> Element<'_, EchoUi
         let label = format!("Tu pantalla · {} FPS", live_fps);
         items.push((
             anim.current_rect(),
-            build_screen_share_mosaic_tile(scr_frame, &label, CallFullscreenTarget::LocalScreen),
+            build_screen_share_mosaic_tile(
+                scr_frame,
+                &label,
+                CallFullscreenTarget::LocalScreen,
+                !state.window_is_focused,
+                state.local_screen_blur_levels.as_ref(),
+            ),
         ));
     }
 
@@ -1072,12 +1078,18 @@ fn build_screen_share_mosaic_tile<'a>(
     frame: &'a LiveVideoFrame,
     label: &str,
     target: CallFullscreenTarget,
+    is_unfocused_paused: bool,
+    blur_levels: Option<&'a [iced::widget::image::Handle; 4]>,
 ) -> Element<'a, EchoUiMessage> {
     let screen_canvas = rounded_video_tile_layer(
         Some(frame),
-        None,
-        1.0,
-        0.0,
+        if is_unfocused_paused {
+            blur_levels
+        } else {
+            None
+        },
+        if is_unfocused_paused { 0.0 } else { 1.0 },
+        if is_unfocused_paused { 1.0 } else { 0.0 },
         true,
         0.0,
         20.0,
@@ -1107,13 +1119,78 @@ fn build_screen_share_mosaic_tile<'a>(
     .clip(true)
     .style(call_tile_name_pill_style);
 
-    let overlay_chrome = column![
-        row![Space::with_width(Length::Fill), expand_pill].padding([10, 10]),
-        Space::with_height(Length::Fill),
-        row![live_pill, Space::with_width(Length::Fill)].padding([10, 12]),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let overlay_chrome: Element<'a, EchoUiMessage> = if is_unfocused_paused {
+        let pause_badge = container(
+            column![
+                container(Icon::EyeOff.view(20.0, ACCENT_RESONANCE_CYAN))
+                    .width(Length::Fixed(42.0))
+                    .height(Length::Fixed(42.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(|_| container::Style {
+                        background: Some(iced::Background::Color(Color::from_rgba(
+                            0.14, 0.72, 0.96, 0.16,
+                        ))),
+                        border: iced::Border {
+                            radius: 21.0.into(),
+                            width: 1.0,
+                            color: Color::from_rgba(0.22, 0.78, 0.98, 0.42),
+                        },
+                        ..Default::default()
+                    }),
+                text("Previsualización en pausa")
+                    .size(13)
+                    .color(Color::WHITE),
+                text("En segundo plano para ahorrar recursos · Sigues retransmitiendo")
+                    .size(11)
+                    .color(Color::from_rgba(0.84, 0.88, 0.95, 0.88))
+                    .align_x(Alignment::Center),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .padding([14, 18])
+        .max_width(340.0)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(Color::from_rgba(
+                0.055, 0.068, 0.11, 0.86,
+            ))),
+            border: iced::Border {
+                radius: 16.0.into(),
+                width: 1.0,
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+            },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.50),
+                offset: iced::Vector::new(0.0, 8.0),
+                blur_radius: 20.0,
+            },
+            ..Default::default()
+        });
+
+        column![
+            row![Space::with_width(Length::Fill), expand_pill].padding([10, 10]),
+            container(pause_badge)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .padding([0, 16]),
+            row![live_pill, Space::with_width(Length::Fill)].padding([10, 12]),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        column![
+            row![Space::with_width(Length::Fill), expand_pill].padding([10, 10]),
+            Space::with_height(Length::Fill),
+            row![live_pill, Space::with_width(Length::Fill)].padding([10, 12]),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    };
 
     mouse_area(
         stack![screen_canvas, overlay_chrome]

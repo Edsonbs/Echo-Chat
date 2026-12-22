@@ -63,13 +63,13 @@ use crate::DesktopAudioFrameSink;
 const CAPTURE_SAMPLE_RATE_HZ: u32 = 48_000;
 /// 10 ms output block size at 48 kHz (`480` frames).
 const EMIT_BLOCK_FRAMES: usize = 480;
-/// 40 ms alignment lookahead so concurrent Discord packets always arrive before subtraction
-/// even under heavy GPU/CPU gaming scheduler jitter.
-const LOOKAHEAD_FRAMES: usize = 1_920;
-/// Maximum lag search radius (±1440 frames = ±30 ms around QPC timeline alignment).
-const MAX_LAG_SEARCH_FRAMES: i64 = 1_440;
-/// Maximum rolling history kept for each excluded app timeline (~300 ms @ 48 kHz).
-const EXCLUDED_HISTORY_MAX_FRAMES: usize = 14_400;
+/// 50 ms alignment lookahead (2.5× the 20 ms WASAPI shared buffer) so concurrent Discord packets
+/// ALWAYS arrive before subtraction even under heavy GPU/CPU gaming scheduler jitter.
+const LOOKAHEAD_FRAMES: usize = 2_400;
+/// Maximum lag search radius (±2400 frames = ±50 ms around QPC timeline alignment).
+const MAX_LAG_SEARCH_FRAMES: i64 = 2_400;
+/// Maximum rolling history kept for each excluded app timeline (~400 ms @ 48 kHz).
+const EXCLUDED_HISTORY_MAX_FRAMES: usize = 19_200;
 /// Maximum concurrent Discord root process trees tracked simultaneously.
 const MAX_EXCLUDED_TREES: usize = 12;
 /// Interval for rescanning running Discord processes so hot-launch/restart is handled seamlessly.
@@ -406,7 +406,7 @@ fn init_and_start_loopback_client(
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             flags,
-            400_000, // 40 ms shared buffer (extra headroom against gaming/video CPU spikes -> zero dropouts!)
+            200_000, // 20 ms shared buffer -> crisp 10 ms delivery well inside our 50 ms lookahead!
             0,
             (&wf.Format) as *const WAVEFORMATEX,
             None,
@@ -426,33 +426,41 @@ fn init_and_start_loopback_client(
     Ok(capture)
 }
 
-/// Opens the primary `EXCLUDE_TARGET_PROCESS_TREE(current_pid)` stream, preserving native 4.0 / 5.1 / 7.1
-/// surround channel count & exact Windows speaker mask before falling back to 2-channel stereo.
+/// Opens the primary `EXCLUDE_TARGET_PROCESS_TREE(current_pid)` stream.
+///
+/// Always tries discrete multichannel surround (native endpoint surround -> 7.1 `0x63F` ->
+/// 5.1 `0x60F` / `0x3F`) BEFORE falling back to 2-channel stereo! On Windows 10/11,
+/// `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` initialized at 2 channels truncates channels `2..7`
+/// (`FC` dialogue, `LFE`, surrounds) from 5.1/7.1 apps like MPV.net playing AC3/EAC3 MKVs;
+/// capturing at 7.1/5.1 preserves ALL discrete channels (including voices/dialogue!) even on
+/// stereo/Spatial-Sound PCs, while stereo apps land cleanly on `FL/FR` (`ch 0..1`).
 fn open_primary_excluded_stream(
     current_pid: u32,
     ready_event: HANDLE,
 ) -> Result<(IAudioClient, IAudioCaptureClient, usize, Option<u32>), String> {
     let (preferred_ch, preferred_mask) = probe_default_render_format();
-    let mut candidates: Vec<(u16, Option<u32>)> = Vec::with_capacity(4);
-    if preferred_ch > 2 {
-        candidates.push((preferred_ch, preferred_mask));
-        if preferred_ch == 6 {
-            let surround_mask = SPEAKER_FRONT_LEFT
-                | SPEAKER_FRONT_RIGHT
-                | SPEAKER_FRONT_CENTER
-                | SPEAKER_LOW_FREQUENCY
-                | SPEAKER_SIDE_LEFT
-                | SPEAKER_SIDE_RIGHT;
-            let back_mask = default_channel_mask_for(6);
-            if preferred_mask != Some(surround_mask) {
-                candidates.push((6, Some(surround_mask)));
-            }
-            if preferred_mask != Some(back_mask) {
-                candidates.push((6, Some(back_mask)));
-            }
+    let surround_51_mask = SPEAKER_FRONT_LEFT
+        | SPEAKER_FRONT_RIGHT
+        | SPEAKER_FRONT_CENTER
+        | SPEAKER_LOW_FREQUENCY
+        | SPEAKER_SIDE_LEFT
+        | SPEAKER_SIDE_RIGHT;
+    let back_51_mask = default_channel_mask_for(6);
+    let mask_71 = default_channel_mask_for(8);
+
+    let mut candidates: Vec<(u16, Option<u32>)> = Vec::with_capacity(6);
+    let mut push_unique = |cand: (u16, Option<u32>)| {
+        if !candidates.contains(&cand) {
+            candidates.push(cand);
         }
+    };
+    if preferred_ch > 2 {
+        push_unique((preferred_ch, preferred_mask));
     }
-    candidates.push((2, None));
+    push_unique((8, Some(mask_71)));
+    push_unique((6, Some(surround_51_mask)));
+    push_unique((6, Some(back_51_mask)));
+    push_unique((2, None));
 
     let mut last_err = String::new();
     for (ch, mask) in candidates {
@@ -904,7 +912,7 @@ impl ExcludedTimeline {
                     }
                 }
             }
-            let min_active = (n_frames * active_ch_count) / 2;
+            let min_active = (n_frames * active_ch_count) / 3;
             let lock_qualified = active_samples >= min_active
                 && d1_e > 1e-9
                 && d2_e > 1e-9
@@ -1482,18 +1490,32 @@ impl AlignedAudioCanceller {
             let expected_end = self.main_end_frame();
             if self.main_samples.is_empty() {
                 self.main_start_frame = qpc_frame;
-            } else if (qpc_frame - expected_end).abs() > 9_600 {
-                // Re-anchor cleanly ONLY after a genuine >200 ms OS sleep / clock jump
-                // (never drop 40 ms of live game/movie audio on normal 5-20 ms scheduler jitter!).
-                self.main_samples.clear();
-                self.main_start_frame = qpc_frame;
+            } else {
+                let gap = qpc_frame - expected_end;
+                if gap > 4_800 {
+                    // Genuine >100 ms silence pause / OS sleep: cleanly re-anchor to QPC
+                    // so `main` NEVER drifts outside Discord's QPC alignment window!
+                    self.main_samples.clear();
+                    self.main_start_frame = qpc_frame;
+                } else if gap > 24 {
+                    // Short WASAPI silence skip (0.5 ms..100 ms): zero-fill the exact silence gap
+                    // so `main_end_frame()` stays permanently locked 1:1 to Windows QPC without
+                    // dropping a single buffered sample!
+                    let fill_samples = (gap as usize).saturating_mul(ch);
+                    self.main_samples
+                        .resize(self.main_samples.len() + fill_samples, 0.0);
+                } else if gap < -48 {
+                    // Negative QPC discontinuity: realign frame anchor cleanly without dropping samples
+                    self.main_start_frame =
+                        qpc_frame - (self.main_samples.len() / ch) as i64;
+                }
             }
         }
 
         self.main_samples.extend(interleaved.iter().copied());
 
-        // Cap main backlog to <= 120 ms so latency can never grow unbounded
-        let max_samples = (EMIT_BLOCK_FRAMES * 12) * ch;
+        // Cap main backlog to <= 160 ms so latency can never grow unbounded
+        let max_samples = (EMIT_BLOCK_FRAMES * 16) * ch;
         if self.main_samples.len() > max_samples {
             let excess_frames = (self.main_samples.len() - max_samples) / ch;
             self.main_samples.drain(..excess_frames * ch);
@@ -2274,6 +2296,72 @@ mod tests {
         assert!(
             snr_db > 100.0,
             "Stereo Discord on FL/FR must cancel cleanly in 5.1 mode (got SNR = {snr_db:.1} dB)"
+        );
+    }
+
+    #[test]
+    fn aligned_canceller_stays_locked_after_main_silence_gap() {
+        // Regression test for v1.8.1: when Windows WASAPI skips 65 ms of silent packets on `main`,
+        // `push_main` MUST zero-fill / keep `main_end_frame()` locked to QPC so Discord spoken
+        // AFTER the silence gap is STILL cancelled >100 dB!
+        let rate = 48_000_u32;
+        let ch = 2_usize;
+        let mut canceller = AlignedAudioCanceller::new(rate, ch);
+        canceller.ensure_excluded_pid(2000);
+
+        let qpc_base = 8_000_000_000_u64;
+        // 1. Emit 1 initial block at t = 0 ms, then simulate a 65 ms (3120 frames) WASAPI silence gap!
+        let zeros = vec![0.0_f32; EMIT_BLOCK_FRAMES * ch];
+        canceller.push_main(qpc_base, &zeros);
+
+        let gap_frames: usize = 3_120; // 65 ms gap (> ±30 ms old search window!)
+        let active_blocks: usize = 20; // 200 ms of movie + Discord after the gap
+        let total_post = active_blocks * EMIT_BLOCK_FRAMES;
+        let mut movie = vec![0.0_f32; total_post * ch];
+        let mut discord = vec![0.0_f32; total_post * ch];
+        for i in 0..total_post {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32 / rate as f32;
+            movie[i * 2] = 0.14 * (2.0 * std::f32::consts::PI * 240.0 * t).sin();
+            movie[i * 2 + 1] = 0.14 * (2.0 * std::f32::consts::PI * 360.0 * t).cos();
+            discord[i * 2] = 0.35 * (2.0 * std::f32::consts::PI * 587.0 * t).sin();
+            discord[i * 2 + 1] = 0.35 * (2.0 * std::f32::consts::PI * 587.0 * t).sin();
+        }
+
+        let mut emitted = Vec::<f32>::new();
+        for b in 0..active_blocks {
+            let local_f = b * EMIT_BLOCK_FRAMES;
+            let global_f = EMIT_BLOCK_FRAMES + gap_frames + local_f;
+            let qpc_main = qpc_base + ((global_f as u64) * 10_000_000) / u64::from(rate);
+            let mut main_chunk = vec![0.0_f32; EMIT_BLOCK_FRAMES * ch];
+            for s in 0..(EMIT_BLOCK_FRAMES * ch) {
+                main_chunk[s] = movie[local_f * ch + s] + discord[local_f * ch + s];
+            }
+            canceller.push_main(qpc_main, &main_chunk);
+
+            let disc_slice = &discord[local_f * ch..(local_f + EMIT_BLOCK_FRAMES) * ch];
+            let qpc_disc = qpc_base + (((global_f + 35) as u64) * 10_000_000) / u64::from(rate);
+            canceller.push_excluded(2000, qpc_disc, disc_slice);
+
+            canceller.drain_ready_blocks(|blk| emitted.extend_from_slice(blk));
+        }
+
+        // Skip the initial zero-filled silence frames and verify post-gap movie matches bit-exactly!
+        let skip_samples = (EMIT_BLOCK_FRAMES + gap_frames) * ch;
+        assert!(emitted.len() > skip_samples + 4_800 * ch);
+        let post_out = &emitted[skip_samples..];
+        let mut sig_sq = 0.0_f64;
+        let mut err_sq = 0.0_f64;
+        for (i, &out_s) in post_out.iter().enumerate() {
+            let m = f64::from(movie[i]);
+            let d = f64::from(out_s) - m;
+            sig_sq += m * m;
+            err_sq += d * d;
+        }
+        let snr_db = 10.0 * (sig_sq / err_sq.max(1e-18)).log10();
+        assert!(
+            snr_db > 100.0,
+            "Discord MUST remain cancelled >100 dB after a 65 ms main silence gap (got SNR = {snr_db:.1} dB)"
         );
     }
 

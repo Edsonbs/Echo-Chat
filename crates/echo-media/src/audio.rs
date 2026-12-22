@@ -2193,7 +2193,14 @@ fn open_output_stream(
 }
 
 /// Accumulates WASAPI loopback frames across 1..8 channels, resamples cleanly to 48 kHz if needed,
-/// and emits universal ~640 kbps positional spatial audio packets every 10 ms (480 frames).
+/// and emits universal studio spatial audio packets:
+/// - **2.0 Stereo / Binaural** (`MODE_STEREO_6BIT_BFP`, 480f = 787 B, ~630 kbps) whenever channels
+///   `2..ch` are silent (saves ~70% bandwidth on normal stereo desktop/YouTube/games even when
+///   WASAPI captures 8ch 7.1 to avoid Windows dropping surround channels!).
+/// - **TRUE Discrete 5.1 / 7.1** (`MODE_DISCRETE_51_6BIT_BFP` 192f = 943 B / `MODE_DISCRETE_71_6BIT_BFP`
+///   128f = 839 B) the instant any center/LFE/surround channel (`2..ch`) has energy (e.g. MPV.net
+///   playing an AC3/EAC3 5.1/7.1 MKV movie or a discrete surround game), holding discrete mode for
+///   3 seconds of quiet surround tails so dialogue (`FC`) and effects are NEVER cut off!
 struct LoopbackPacketizer {
     in_rate: u32,
     out_rate: u32,
@@ -2202,6 +2209,8 @@ struct LoopbackPacketizer {
     prev_frame: [f32; 8],
     has_prev: bool,
     accum: Vec<f32>,
+    surround_active_until: Option<Instant>,
+    stereo_scratch: Vec<f32>,
 }
 
 impl LoopbackPacketizer {
@@ -2215,6 +2224,8 @@ impl LoopbackPacketizer {
             prev_frame: [0.0; 8],
             has_prev: false,
             accum: Vec::with_capacity(480 * ch * 2),
+            surround_active_until: None,
+            stereo_scratch: Vec::with_capacity(480 * 2),
         }
     }
 
@@ -2235,6 +2246,7 @@ impl LoopbackPacketizer {
 
         let ch = self.channels;
         let stride = raw_channels.max(1);
+        let prev_len = self.accum.len();
         if self.in_rate == self.out_rate {
             for frame in data.chunks(stride) {
                 for c in 0..ch {
@@ -2267,18 +2279,62 @@ impl LoopbackPacketizer {
             }
         }
 
-        let pkt_frames = crate::spatial_codec::recommended_packet_frames(ch);
-        let block_samples = pkt_frames * ch; // MTU-safe packet: 480f (2ch=787 B), 192f (5.1=943 B), 128f (7.1=839 B)
-        while self.accum.len() >= block_samples {
-            let chunk = &self.accum[..block_samples];
-            let peak = chunk.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
-            if peak >= 0.000_04 {
-                let pkt = crate::spatial_codec::encode_spatial_640kbps(chunk, ch, self.out_rate);
-                if !pkt.is_empty() {
-                    sink(&pkt);
-                }
+        // Detect live discrete surround / dialogue channels (`FC`, `LFE`, `BL/BR`, `SL/SR`)
+        // across newly ingested frames so AC3/EAC3 5.1/7.1 sources switch instantaneously!
+        let now = Instant::now();
+        if ch > 2 {
+            let has_surround = self.accum[prev_len..].chunks_exact(ch).any(|frame| {
+                frame[2..].iter().any(|&s| s.abs() > 1.0e-4)
+            });
+            if has_surround {
+                self.surround_active_until = Some(now + Duration::from_secs(3));
             }
-            self.accum.drain(..block_samples);
+        }
+        let send_discrete_surround = ch > 2
+            && self
+                .surround_active_until
+                .is_some_and(|until| now < until);
+
+        if ch > 2 && !send_discrete_surround {
+            // Pure 2.0 stereo/binaural audio riding inside an 8ch/6ch WASAPI tap -> pack compact 2.0!
+            let pkt_frames = crate::spatial_codec::recommended_packet_frames(2);
+            let block_samples = pkt_frames * ch;
+            while self.accum.len() >= block_samples {
+                self.stereo_scratch.clear();
+                let mut peak = 0.0_f32;
+                for frame in self.accum[..block_samples].chunks_exact(ch) {
+                    let l = frame[0];
+                    let r = frame[1];
+                    peak = peak.max(l.abs()).max(r.abs());
+                    self.stereo_scratch.push(l);
+                    self.stereo_scratch.push(r);
+                }
+                if peak >= 0.000_04 {
+                    let pkt = crate::spatial_codec::encode_spatial_640kbps(
+                        &self.stereo_scratch,
+                        2,
+                        self.out_rate,
+                    );
+                    if !pkt.is_empty() {
+                        sink(&pkt);
+                    }
+                }
+                self.accum.drain(..block_samples);
+            }
+        } else {
+            let pkt_frames = crate::spatial_codec::recommended_packet_frames(ch);
+            let block_samples = pkt_frames * ch; // MTU-safe packet: 480f (2ch=787 B), 192f (5.1=943 B), 128f (7.1=839 B)
+            while self.accum.len() >= block_samples {
+                let chunk = &self.accum[..block_samples];
+                let peak = chunk.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+                if peak >= 0.000_04 {
+                    let pkt = crate::spatial_codec::encode_spatial_640kbps(chunk, ch, self.out_rate);
+                    if !pkt.is_empty() {
+                        sink(&pkt);
+                    }
+                }
+                self.accum.drain(..block_samples);
+            }
         }
     }
 }

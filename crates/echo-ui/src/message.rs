@@ -765,6 +765,14 @@ pub enum EchoUiMessage {
     WindowFocused,
     /// Fired when the main window loses focus (e.g. gaming in fullscreen — pauses local preview readback for 0% game overhead).
     WindowUnfocused,
+    /// Delivers off-thread Gaussian-blurred preview levels for the user's own paused screen-share
+    /// tile while the window is unfocused (so the tile shows a smooth blurred snapshot + notice).
+    LocalScreenPreviewBlurReady {
+        /// Monotonic generation sequence preventing stale blur frames after refocusing.
+        seq: u64,
+        /// 4 progressive Gaussian blur mip levels computed off the UI thread.
+        levels: Option<[iced::widget::image::Handle; 4]>,
+    },
     /// Captures Unicode emoji text delivered by OS input (`Windows + .` panel) even if focus shifted or multi-codepoint.
     OsEmojiKeyCommitted(String),
     /// Captures the first printable character typed in an active chat when no input widget was focused yet,

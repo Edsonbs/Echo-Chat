@@ -2236,8 +2236,9 @@ impl MfEncoderInstance {
         if self.is_async {
             self.pending_need_input = self.pending_need_input.saturating_sub(1);
         }
-        // Drain completed packets right away (up to 2 ms low-latency wait)
-        self.drain_output_after_input(out_packets, 2);
+        // Drain completed packets right away (more headroom for slower 24/30 FPS high-quality presets)
+        let drain_wait_ms = if self.fps <= 30 { 6 } else { 2 };
+        self.drain_output_after_input(out_packets, drain_wait_ms);
         let elapsed_ms = enc_t0.elapsed().as_secs_f32() * 1000.0;
         self.avg_encode_ms = if self.avg_encode_ms <= 0.001 {
             elapsed_ms
@@ -2441,6 +2442,7 @@ pub struct WinHwScreenPipeline {
     ring_cursor: usize,
     blt_frame_idx: u32,
     last_encode_at: Instant,
+    last_desktop_update_at: Instant,
 }
 
 impl Drop for WinHwScreenPipeline {
@@ -2587,6 +2589,7 @@ impl WinHwScreenPipeline {
             ring_cursor: 0,
             blt_frame_idx: 0,
             last_encode_at: Instant::now() - Duration::from_secs(1),
+            last_desktop_update_at: Instant::now(),
         })
     }
 
@@ -2887,6 +2890,10 @@ impl WinHwScreenPipeline {
             }
         }
 
+        if out.desktop_updated {
+            self.last_desktop_update_at = Instant::now();
+        }
+
         if !self.has_desktop_frame {
             return Ok(out);
         }
@@ -2894,23 +2901,33 @@ impl WinHwScreenPipeline {
         let want_preview = !matches!(preview_req, PreviewRequest::Off);
 
         // 2. Strictly Zero-Copy GPU Encode:
-        //    - When screen or cursor changed, encode at full target FPS (60/90/120 FPS).
-        //    - When desktop is completely static, send a light keepalive frame every ~125 ms
-        //      (saving GPU/CPU/network while waking instantaneously on any motion or PLI!).
+        //    - While the desktop has updated within the last 500 ms (video playback, games,
+        //      scrolling, cursor movement — especially 24/30 FPS cinema content whose frames can
+        //      land slightly after an AcquireNextFrame poll), keep encoding steadily at the exact
+        //      configured FPS instead of dropping into the 125 ms static heartbeat!
+        //    - Only after >500 ms of a truly static desktop drop to the 125 ms keepalive.
         let mut composited = false;
+        let recent_motion = self.last_desktop_update_at.elapsed() < Duration::from_millis(500);
         let should_encode_this_tick = encode_now
             && self.encoder.as_ref().is_some_and(|enc| {
                 out.desktop_updated
+                    || recent_motion
                     || enc.force_keyframe_next
                     || enc.frame_idx < 3
                     || self.last_encode_at.elapsed() >= Duration::from_millis(125)
             });
 
         if should_encode_this_tick {
-            let input_ready = self
-                .encoder
-                .as_mut()
-                .is_some_and(|enc| enc.wait_until_input_ready(&mut out.encoded_packets, 6));
+            let input_wait_ms = if self.fps <= 30 {
+                18
+            } else if self.fps <= 60 {
+                10
+            } else {
+                6
+            };
+            let input_ready = self.encoder.as_mut().is_some_and(|enc| {
+                enc.wait_until_input_ready(&mut out.encoded_packets, input_wait_ms)
+            });
             if input_ready && !self.nv12_ring.is_empty() {
                 self.composite_cursor_gpu();
                 composited = true;

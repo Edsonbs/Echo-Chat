@@ -69,7 +69,7 @@ curl https://echo.tudominio.com/health
 Respuesta esperada:
 
 ```json
-{"db":"postgresql","service":"echo-server","status":"ok","version":"1.8.1"}
+{"db":"postgresql","service":"echo-server","status":"ok","version":"1.8.2"}
 ```
 
 ---

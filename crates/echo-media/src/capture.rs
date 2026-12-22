@@ -913,7 +913,15 @@ fn run_screen_share_worker(
 
             // Brief DXGI wait keeps fresh desktop updates snappy while exact frame pacing below
             // strictly enforces 24 / 30 / 60 / 90 / 120 FPS to ±0.5 FPS!
-            let wait_ms = if cfg.fps >= 90 { 1 } else { 2 };
+            // At 24/30 FPS (33–42 ms frame budget), a slightly longer 6 ms wait catches fresh
+            // cinema/video presents cleanly without risking an entire missed frame period.
+            let wait_ms = if cfg.fps <= 30 {
+                6
+            } else if cfg.fps >= 90 {
+                1
+            } else {
+                2
+            };
 
             match hw_pipe.capture_and_encode_step(wait_ms, encode_now, preview_req) {
                 Ok(step) => {
@@ -977,7 +985,7 @@ fn run_screen_share_worker(
 
             if fps_window.elapsed() >= Duration::from_secs(1) {
                 let reported = if encode_now {
-                    if active_motion_ticks >= 10 {
+                    if active_motion_ticks >= 4 {
                         frames_this_sec
                     } else {
                         // Static desktop power-saving heartbeat active

@@ -1601,6 +1601,9 @@ impl EchoApp {
             }
             EchoUiMessage::WindowFocused => {
                 self.state.window_is_focused = true;
+                self.state.local_screen_blur_seq =
+                    self.state.local_screen_blur_seq.wrapping_add(1);
+                self.state.local_screen_blur_levels = None;
                 self.state.sync_screen_share_preview_mode();
                 let mut tasks = Vec::new();
                 if let Some(raw_hwnd) = self.state.native_window_raw_id {
@@ -1623,6 +1626,19 @@ impl EchoApp {
             EchoUiMessage::WindowUnfocused => {
                 self.state.window_is_focused = false;
                 self.state.sync_screen_share_preview_mode();
+                if self.state.screen_capture.is_some() {
+                    if let Some((w, h, rgba)) = self.state.local_screen_last_rgba.clone() {
+                        self.state.local_screen_blur_seq =
+                            self.state.local_screen_blur_seq.wrapping_add(1);
+                        let seq = self.state.local_screen_blur_seq;
+                        return Task::perform(
+                            async move {
+                                crate::state::build_screen_preview_blur_levels(&rgba, w, h)
+                            },
+                            move |levels| EchoUiMessage::LocalScreenPreviewBlurReady { seq, levels },
+                        );
+                    }
+                }
             }
             EchoUiMessage::OsEmojiKeyCommitted(txt) => {
                 if self.can_accept_composer_text() && !txt.is_empty() {
@@ -2360,6 +2376,11 @@ impl EchoApp {
                     }
                 }
             }
+            EchoUiMessage::LocalScreenPreviewBlurReady { seq, levels } => {
+                if self.state.local_screen_blur_seq == seq && !self.state.window_is_focused {
+                    self.state.local_screen_blur_levels = levels;
+                }
+            }
             other => {
                 return self.update_workspace_actions(other);
             }
@@ -2461,7 +2482,17 @@ impl EchoApp {
         }
 
         if self.state.any_spring_active() {
-            subs.push(window::frames().map(EchoUiMessage::AnimationFrame));
+            if self.state.window_is_focused {
+                subs.push(window::frames().map(EchoUiMessage::AnimationFrame));
+            } else {
+                // While unfocused (e.g. Echo visible on a 2nd monitor during a call), drive
+                // spring updates at a calm 30 Hz instead of rapidly toggling `window::frames()`
+                // on/off whenever speaking indicators animate — eliminating DWM/FreeSync flicker!
+                subs.push(
+                    iced::time::every(Duration::from_millis(33))
+                        .map(EchoUiMessage::AnimationFrame),
+                );
+            }
         }
 
         if self.state.chat_autoscroll_active {
@@ -3877,6 +3908,15 @@ impl EchoApp {
         if let Some(ref scr) = self.state.screen_capture {
             if let Some((w, h, rgba)) = scr.take_latest_preview() {
                 let was_none = self.state.local_screen_frame.is_none();
+                let need_snapshot = self.state.local_screen_last_rgba.is_none()
+                    || self
+                        .state
+                        .local_screen_last_rgba_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+                if need_snapshot {
+                    self.state.local_screen_last_rgba = Some((w, h, rgba.clone()));
+                    self.state.local_screen_last_rgba_at = Some(Instant::now());
+                }
                 self.state.local_screen_frame = Some(LiveVideoFrame::from_rgba(w, h, rgba));
                 if was_none {
                     self.state.sync_mosaic_tile_targets();
@@ -7181,6 +7221,11 @@ impl EchoApp {
                         p2p.clear_screen_watchers();
                     }
                     self.state.local_screen_frame = None;
+                    self.state.local_screen_last_rgba = None;
+                    self.state.local_screen_last_rgba_at = None;
+                    self.state.local_screen_blur_levels = None;
+                    self.state.local_screen_blur_seq =
+                        self.state.local_screen_blur_seq.wrapping_add(1);
                     self.state.sync_mosaic_tile_targets();
                 }
                 if let Some(p) = self

@@ -2244,6 +2244,15 @@ pub struct EchoUiState {
     pub local_webcam_frame: Option<LiveVideoFrame>,
     /// Latest local screen share GPU texture handle for zero-copy preview.
     pub local_screen_frame: Option<LiveVideoFrame>,
+    /// Cached raw RGBA snapshot of the latest local screen preview (refreshed <= 4 Hz) so losing
+    /// window focus immediately generates a blurred paused preview with zero GPU readback cost.
+    pub local_screen_last_rgba: Option<(u32, u32, Vec<u8>)>,
+    /// Timestamp of the last `local_screen_last_rgba` snapshot capture (throttles CPU copies).
+    pub local_screen_last_rgba_at: Option<Instant>,
+    /// Progressive Gaussian blur mip levels shown on the local screen-share tile while unfocused.
+    pub local_screen_blur_levels: Option<[iced::widget::image::Handle; 4]>,
+    /// Monotonic sequence guarding async `LocalScreenPreviewBlurReady` completions.
+    pub local_screen_blur_seq: u64,
     /// Latest remote peers' webcam GPU texture handles (`user_id -> LiveVideoFrame`).
     pub remote_webcam_frames: HashMap<String, LiveVideoFrame>,
     /// Latest remote peers' live screen-share GPU texture handles (`user_id -> LiveVideoFrame`).
@@ -2760,6 +2769,10 @@ impl EchoUiState {
             pending_screen_reconfig_at: None,
             local_webcam_frame: None,
             local_screen_frame: None,
+            local_screen_last_rgba: None,
+            local_screen_last_rgba_at: None,
+            local_screen_blur_levels: None,
+            local_screen_blur_seq: 0,
             remote_webcam_frames: HashMap::new(),
             remote_screen_frames: HashMap::new(),
             remote_screen_tiles: HashMap::new(),
@@ -3408,6 +3421,10 @@ impl EchoUiState {
         self.speaking_levels.clear();
         self.local_webcam_frame = None;
         self.local_screen_frame = None;
+        self.local_screen_last_rgba = None;
+        self.local_screen_last_rgba_at = None;
+        self.local_screen_blur_levels = None;
+        self.local_screen_blur_seq = self.local_screen_blur_seq.wrapping_add(1);
         self.remote_webcam_frames.clear();
         self.remote_screen_frames.clear();
         self.remote_screen_tiles.clear();
