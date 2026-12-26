@@ -9,9 +9,10 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::protocol::{
-    AuthChallengeResponse, AuthResponse, AuthStepResponse, CheckAttachmentHashResponse,
-    DeleteMessageResponse, MensajeDto, ParticipanteDto, UploadAttachmentResponse,
-    UploadAvatarResponse, UsuarioDto, WorkspaceSnapshotDto,
+    AccountBackupKeyResponse, AckMessagesResponse, AuthChallengeResponse, AuthResponse,
+    AuthStepResponse, CheckAttachmentHashResponse, DeleteMessageResponse, MensajeDto,
+    ParticipanteDto, UploadAttachmentResponse, UploadAvatarResponse, UsuarioDto,
+    WorkspaceSnapshotDto,
 };
 
 static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -378,6 +379,25 @@ impl EchoApiClient {
         reply_to: Option<&str>,
         tipo: &str,
     ) -> Result<MensajeDto, String> {
+        self.send_message_with_reply_hint(conv_id, contenido, reply_to, tipo, None, None)
+            .await
+    }
+
+    /// Sends a message with optional local reply author/preview snapshots so replying to locally
+    /// archived messages whose parent was already purged from the server still displays cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on network or validation failure.
+    pub async fn send_message_with_reply_hint(
+        &self,
+        conv_id: &str,
+        contenido: &str,
+        reply_to: Option<&str>,
+        tipo: &str,
+        reply_author_hint: Option<&str>,
+        reply_preview_hint: Option<&str>,
+    ) -> Result<MensajeDto, String> {
         let auth = self.auth_header()?;
         let url = format!("{}/api/v1/conversations/{conv_id}/messages", self.base_url);
         let resp = self
@@ -388,10 +408,79 @@ impl EchoApiClient {
                 "contenido": contenido,
                 "id_mensaje_respondido": reply_to,
                 "id_tipo_mensaje": tipo,
+                "reply_author_hint": reply_author_hint,
+                "reply_preview_hint": reply_preview_hint,
             }))
             .send()
             .await
             .map_err(|e| format!("Error enviando mensaje: {e}"))?;
+        Self::parse_json_response(resp).await
+    }
+
+    /// Confirms to `echo-server` that `message_ids` (and any inline media) are durably stored in
+    /// the local vault so the server immediately purges delivered transient copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the request fails.
+    pub async fn ack_messages(&self, message_ids: &[String]) -> Result<AckMessagesResponse, String> {
+        if message_ids.is_empty() {
+            return Ok(AckMessagesResponse {
+                acknowledged: 0,
+                purged_messages: 0,
+                purged_files: 0,
+            });
+        }
+        let auth = self.auth_header()?;
+        let url = format!("{}/api/v1/messages/ack", self.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .header("Authorization", auth)
+            .json(&json!({ "message_ids": message_ids }))
+            .send()
+            .await
+            .map_err(|e| format!("Error confirmando entrega: {e}"))?;
+        Self::parse_json_response(resp).await
+    }
+
+    /// Acknowledges and clears 30-day delivery expiration notices once recorded in the local vault.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on failure.
+    pub async fn ack_delivery_failures(&self, failure_ids: &[String]) -> Result<(), String> {
+        if failure_ids.is_empty() {
+            return Ok(());
+        }
+        let auth = self.auth_header()?;
+        let url = format!("{}/api/v1/messages/delivery-failures/ack", self.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .header("Authorization", auth)
+            .json(&json!({ "failure_ids": failure_ids }))
+            .send()
+            .await
+            .map_err(|e| format!("Error confirmando avisos de expiración: {e}"))?;
+        Self::expect_ok(resp).await
+    }
+
+    /// Retrieves the authenticated account's 256-bit backup secret for account-bound `.echobackup` encryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on network or auth failure.
+    pub async fn fetch_account_backup_key(&self) -> Result<AccountBackupKeyResponse, String> {
+        let auth = self.auth_header()?;
+        let url = format!("{}/api/v1/account/backup-key", self.base_url);
+        let resp = self
+            .http
+            .get(url)
+            .header("Authorization", auth)
+            .send()
+            .await
+            .map_err(|e| format!("Error obteniendo clave de copia de seguridad: {e}"))?;
         Self::parse_json_response(resp).await
     }
 

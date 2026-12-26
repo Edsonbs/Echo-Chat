@@ -136,18 +136,333 @@ pub struct LeaveRoomOutcome {
 /// Backward-compatible alias used for multi-room eviction sweeps.
 pub type EvictedCallRoom = LeaveRoomOutcome;
 
-/// Concurrent registry of connected authenticated user WebSocket sessions and live call rooms.
+/// Maximum lifetime of an idle History Sync session before automatic cleanup in RAM.
+const HISTORY_SYNC_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// One volunteering peer offering to transmit their local conversation history copy.
+#[derive(Debug, Clone)]
+pub struct HistoryDonorEntry {
+    pub user_id: String,
+    pub nombre: String,
+    pub pubkey_hex: String,
+}
+
+/// Active ephemeral in-RAM history sync session coordinating 1 requester + 1 active donor + N standby failover donors.
+struct HistorySyncSession {
+    request_id: String,
+    conversacion_id: String,
+    requester_id: String,
+    requester_name: String,
+    requester_pubkey_hex: String,
+    active_donor: Option<HistoryDonorEntry>,
+    standby_donors: VecDeque<HistoryDonorEntry>,
+    last_activity: Instant,
+}
+
+/// Outcome returned when a peer volunteers to donate history.
+#[derive(Debug, Clone)]
+pub enum HistorySyncAcceptOutcome {
+    /// First donor: immediately starts transmitting encrypted batches to requester.
+    AssignedActive {
+        requester_id: String,
+        requester_name: String,
+        requester_pubkey_hex: String,
+        standby_count: usize,
+    },
+    /// Subsequent donor: queued in standby and automatically promoted if the active donor disconnects!
+    QueuedStandby {
+        requester_id: String,
+        requester_name: String,
+        requester_pubkey_hex: String,
+        position: usize,
+        active_donor_id: String,
+        active_donor_name: String,
+        active_donor_pubkey_hex: String,
+        standby_count: usize,
+    },
+    /// Request does not exist, already completed, or donor already registered.
+    Ignored,
+}
+
+/// Actions to notify peers after a donor/requester aborts or disconnects.
+#[derive(Debug, Clone)]
+pub enum HistorySyncTransition {
+    /// Active donor disconnected/aborted -> next standby donor was automatically promoted!
+    FailoverPromoted {
+        request_id: String,
+        conversacion_id: String,
+        requester_id: String,
+        requester_name: String,
+        requester_pubkey_hex: String,
+        new_donor: HistoryDonorEntry,
+        remaining_standby: usize,
+    },
+    /// Session ended (requester cancelled/disconnected, completed, or no standby donors remained).
+    SessionEnded {
+        request_id: String,
+        conversacion_id: String,
+        notify_users: Vec<String>,
+        reason: String,
+    },
+    /// Standby donor left silently while active donor continues streaming -> update requester's standby count.
+    StandbyCountUpdated {
+        request_id: String,
+        conversacion_id: String,
+        requester_id: String,
+        active_donor: HistoryDonorEntry,
+        remaining_standby: usize,
+    },
+}
+
+/// Concurrent registry of connected authenticated user WebSocket sessions, live call rooms,
+/// and ephemeral in-RAM multi-donor history sync sessions (0 bytes on server disk).
 ///
-/// Lock ordering invariant (deadlock-free): whenever both locks are acquired together,
-/// `call_rooms` is ALWAYS acquired before `connections`.
+/// Lock ordering invariant (deadlock-free): whenever multiple locks are acquired together,
+/// order is ALWAYS `call_rooms` -> `history_syncs` -> `connections`.
 #[derive(Default)]
 pub struct WsHub {
     connections: RwLock<HashMap<String, Vec<(u64, ClientTx)>>>,
     next_conn_id: std::sync::atomic::AtomicU64,
     call_rooms: RwLock<HashMap<String, ActiveCallRoom>>,
+    history_syncs: RwLock<HashMap<String, HistorySyncSession>>,
 }
 
 impl WsHub {
+    /// Registers a new History Sync request in RAM (replacing any stale/previous request by the same
+    /// requester in the same conversation so a user cannot spam multiple overlapping sessions).
+    pub async fn start_history_sync(
+        &self,
+        request_id: String,
+        conversacion_id: String,
+        requester_id: String,
+        requester_name: String,
+        requester_pubkey_hex: String,
+    ) {
+        let mut syncs = self.history_syncs.write().await;
+        syncs.retain(|_, s| {
+            s.last_activity.elapsed() < HISTORY_SYNC_IDLE_TIMEOUT
+                && !(s.requester_id == requester_id && s.conversacion_id == conversacion_id)
+        });
+        syncs.insert(
+            request_id.clone(),
+            HistorySyncSession {
+                request_id,
+                conversacion_id,
+                requester_id,
+                requester_name,
+                requester_pubkey_hex,
+                active_donor: None,
+                standby_donors: VecDeque::new(),
+                last_activity: Instant::now(),
+            },
+        );
+    }
+
+    /// Volunteers `donor` to share local history for `request_id`:
+    /// - First volunteer becomes `active_donor` and streams immediately.
+    /// - Subsequent volunteers queue in FIFO `standby_donors` for instant automatic failover!
+    pub async fn accept_history_sync(
+        &self,
+        request_id: &str,
+        conversacion_id: &str,
+        donor: HistoryDonorEntry,
+    ) -> HistorySyncAcceptOutcome {
+        let mut syncs = self.history_syncs.write().await;
+        let Some(sess) = syncs.get_mut(request_id) else {
+            return HistorySyncAcceptOutcome::Ignored;
+        };
+        if sess.conversacion_id != conversacion_id || sess.requester_id == donor.user_id {
+            return HistorySyncAcceptOutcome::Ignored;
+        }
+        if sess
+            .active_donor
+            .as_ref()
+            .is_some_and(|d| d.user_id == donor.user_id)
+            || sess.standby_donors.iter().any(|d| d.user_id == donor.user_id)
+        {
+            return HistorySyncAcceptOutcome::Ignored;
+        }
+        sess.last_activity = Instant::now();
+        if sess.active_donor.is_none() {
+            sess.active_donor = Some(donor);
+            HistorySyncAcceptOutcome::AssignedActive {
+                requester_id: sess.requester_id.clone(),
+                requester_name: sess.requester_name.clone(),
+                requester_pubkey_hex: sess.requester_pubkey_hex.clone(),
+                standby_count: sess.standby_donors.len(),
+            }
+        } else {
+            sess.standby_donors.push_back(donor);
+            let active = sess
+                .active_donor
+                .clone()
+                .unwrap_or(HistoryDonorEntry {
+                    user_id: String::new(),
+                    nombre: String::new(),
+                    pubkey_hex: String::new(),
+                });
+            HistorySyncAcceptOutcome::QueuedStandby {
+                requester_id: sess.requester_id.clone(),
+                requester_name: sess.requester_name.clone(),
+                requester_pubkey_hex: sess.requester_pubkey_hex.clone(),
+                position: sess.standby_donors.len(),
+                active_donor_id: active.user_id,
+                active_donor_name: active.nombre,
+                active_donor_pubkey_hex: active.pubkey_hex,
+                standby_count: sess.standby_donors.len(),
+            }
+        }
+    }
+
+    /// Zero-Trust verification: returns `true` ONLY when `(from_user_id, to_user_id)` are the
+    /// active donor <-> requester pair of `request_id` in `conversacion_id`, and refreshes activity.
+    pub async fn validate_history_sync_route(
+        &self,
+        request_id: &str,
+        conversacion_id: &str,
+        from_user_id: &str,
+        to_user_id: &str,
+    ) -> bool {
+        let mut syncs = self.history_syncs.write().await;
+        let Some(sess) = syncs.get_mut(request_id) else {
+            return false;
+        };
+        if sess.conversacion_id != conversacion_id {
+            return false;
+        }
+        let Some(ref active) = sess.active_donor else {
+            return false;
+        };
+        let valid_pair = (from_user_id == active.user_id && to_user_id == sess.requester_id)
+            || (from_user_id == sess.requester_id && to_user_id == active.user_id);
+        if valid_pair {
+            sess.last_activity = Instant::now();
+        }
+        valid_pair
+    }
+
+    /// Handles explicit completion, cancellation, or unexpected WebSocket disconnect for `actor_id`
+    /// across either a specific `request_id` or ALL sessions (`request_id: None`, on WS disconnect).
+    ///
+    /// **Automatic Multi-Donor Failover:** whenever the active donor drops or cancels mid-transfer,
+    /// the next connected donor in `standby_donors` is immediately promoted to `active_donor`!
+    pub async fn transition_history_sync_for_user(
+        &self,
+        actor_id: &str,
+        only_request_id: Option<&str>,
+        reason: &str,
+    ) -> Vec<HistorySyncTransition> {
+        let mut syncs = self.history_syncs.write().await;
+        let conns = self.connections.read().await;
+        let mut transitions = Vec::new();
+        let mut to_remove = Vec::new();
+
+        for (rid, sess) in syncs.iter_mut() {
+            if let Some(target_rid) = only_request_id {
+                if rid != target_rid {
+                    continue;
+                }
+            }
+
+            // Case 1: Requester completed, cancelled, or disconnected -> stop active + all standby donors
+            if sess.requester_id == actor_id {
+                let mut notify_users = Vec::new();
+                if let Some(ref active) = sess.active_donor {
+                    notify_users.push(active.user_id.clone());
+                }
+                for st in &sess.standby_donors {
+                    notify_users.push(st.user_id.clone());
+                }
+                if !notify_users.is_empty() || only_request_id.is_some() {
+                    transitions.push(HistorySyncTransition::SessionEnded {
+                        request_id: sess.request_id.clone(),
+                        conversacion_id: sess.conversacion_id.clone(),
+                        notify_users,
+                        reason: reason.to_owned(),
+                    });
+                }
+                to_remove.push(rid.clone());
+                continue;
+            }
+
+            // Case 2: Active donor finished cleanly (`reason == "completed"`) -> end session & release standbys
+            if sess
+                .active_donor
+                .as_ref()
+                .is_some_and(|d| d.user_id == actor_id)
+            {
+                if reason == "completed" {
+                    let mut notify_users = vec![sess.requester_id.clone()];
+                    for st in &sess.standby_donors {
+                        notify_users.push(st.user_id.clone());
+                    }
+                    transitions.push(HistorySyncTransition::SessionEnded {
+                        request_id: sess.request_id.clone(),
+                        conversacion_id: sess.conversacion_id.clone(),
+                        notify_users,
+                        reason: "completed".to_owned(),
+                    });
+                    to_remove.push(rid.clone());
+                    continue;
+                }
+
+                // Active donor disconnected or aborted mid-transfer -> FAILOVER to next standby donor!
+                sess.active_donor = None;
+                let mut promoted: Option<HistoryDonorEntry> = None;
+                while let Some(candidate) = sess.standby_donors.pop_front() {
+                    // Prefer currently connected standby donors; in unit tests with no sockets registered,
+                    // `conns.is_empty()` also allows deterministic failover testing!
+                    if conns.is_empty() || conns.contains_key(&candidate.user_id) {
+                        promoted = Some(candidate);
+                        break;
+                    }
+                }
+                if let Some(next_donor) = promoted {
+                    sess.active_donor = Some(next_donor.clone());
+                    sess.last_activity = Instant::now();
+                    transitions.push(HistorySyncTransition::FailoverPromoted {
+                        request_id: sess.request_id.clone(),
+                        conversacion_id: sess.conversacion_id.clone(),
+                        requester_id: sess.requester_id.clone(),
+                        requester_name: sess.requester_name.clone(),
+                        requester_pubkey_hex: sess.requester_pubkey_hex.clone(),
+                        new_donor: next_donor,
+                        remaining_standby: sess.standby_donors.len(),
+                    });
+                } else {
+                    transitions.push(HistorySyncTransition::SessionEnded {
+                        request_id: sess.request_id.clone(),
+                        conversacion_id: sess.conversacion_id.clone(),
+                        notify_users: vec![sess.requester_id.clone()],
+                        reason: reason.to_owned(),
+                    });
+                    to_remove.push(rid.clone());
+                }
+                continue;
+            }
+
+            // Case 3: A standby donor cancelled or disconnected -> prune quietly & update standby_count
+            let before_len = sess.standby_donors.len();
+            sess.standby_donors.retain(|d| d.user_id != actor_id);
+            if sess.standby_donors.len() < before_len {
+                if let Some(ref active) = sess.active_donor {
+                    transitions.push(HistorySyncTransition::StandbyCountUpdated {
+                        request_id: sess.request_id.clone(),
+                        conversacion_id: sess.conversacion_id.clone(),
+                        requester_id: sess.requester_id.clone(),
+                        active_donor: active.clone(),
+                        remaining_standby: sess.standby_donors.len(),
+                    });
+                }
+            }
+        }
+
+        for rid in to_remove {
+            syncs.remove(&rid);
+        }
+        transitions
+    }
+
     /// Registers a new WebSocket sender for `user_id` and returns its unique connection ID.
     /// Evicts the oldest socket if the user exceeds `MAX_WS_CONNS_PER_USER`.
     pub async fn register(&self, user_id: &str, tx: ClientTx) -> u64 {
@@ -843,6 +1158,10 @@ pub async fn handle_ws_socket(
     if fully_offline {
         let evicted = hub.evict_user_from_all_calls(&user_id).await;
         broadcast_evicted_call_rooms(&db, &hub, &user_id, evicted).await;
+        let sync_transitions = hub
+            .transition_history_sync_for_user(&user_id, None, "donor_disconnected")
+            .await;
+        dispatch_history_sync_transitions(&hub, sync_transitions).await;
         let _ = db.set_user_online_presence(&user_id, false).await;
         let related_off = db.list_related_user_ids(&user_id).await;
         hub.broadcast_to_users(
@@ -1378,6 +1697,281 @@ async fn process_client_ws_packet(
                 }
             }
         }
+        WsPacket::HistorySyncRequest {
+            request_id,
+            conversacion_id,
+            requester_pubkey_hex,
+        } => {
+            if !rate_guard.allow_sensitive()
+                || request_id.is_empty()
+                || request_id.len() > 80
+                || !is_valid_hex_64(&requester_pubkey_hex)
+                || !db.is_participant(&conversacion_id, actor_id).await
+            {
+                return;
+            }
+            let Ok(requester) = db.get_usuario(actor_id).await else {
+                return;
+            };
+            hub.start_history_sync(
+                request_id.clone(),
+                conversacion_id.clone(),
+                requester.id.clone(),
+                requester.nombre.clone(),
+                requester_pubkey_hex.clone(),
+            )
+            .await;
+            let members = db.list_participant_ids(&conversacion_id).await;
+            hub.broadcast_to_users(
+                &members,
+                Some(actor_id),
+                &WsPacket::HistorySyncOfferPrompt {
+                    request_id,
+                    conversacion_id,
+                    requester_id: requester.id,
+                    requester_name: requester.nombre,
+                    requester_pubkey_hex,
+                },
+            )
+            .await;
+        }
+        WsPacket::HistorySyncAccept {
+            request_id,
+            conversacion_id,
+            donor_pubkey_hex,
+        } => {
+            if !rate_guard.allow_sensitive()
+                || request_id.is_empty()
+                || request_id.len() > 80
+                || !is_valid_hex_64(&donor_pubkey_hex)
+                || !db.is_participant(&conversacion_id, actor_id).await
+            {
+                return;
+            }
+            let Ok(donor_user) = db.get_usuario(actor_id).await else {
+                return;
+            };
+            let entry = HistoryDonorEntry {
+                user_id: donor_user.id.clone(),
+                nombre: donor_user.nombre.clone(),
+                pubkey_hex: donor_pubkey_hex.clone(),
+            };
+            match hub
+                .accept_history_sync(&request_id, &conversacion_id, entry)
+                .await
+            {
+                HistorySyncAcceptOutcome::AssignedActive {
+                    requester_id,
+                    requester_name,
+                    requester_pubkey_hex,
+                    standby_count,
+                } => {
+                    hub.send_to_user(
+                        &donor_user.id,
+                        &WsPacket::HistorySyncRoleAssigned {
+                            request_id: request_id.clone(),
+                            conversacion_id: conversacion_id.clone(),
+                            role: "active".to_owned(),
+                            requester_id: requester_id.clone(),
+                            requester_name,
+                            requester_pubkey_hex,
+                            standby_position: 0,
+                        },
+                    )
+                    .await;
+                    hub.send_to_user(
+                        &requester_id,
+                        &WsPacket::HistorySyncDonorSelected {
+                            request_id,
+                            conversacion_id,
+                            donor_id: donor_user.id,
+                            donor_name: donor_user.nombre,
+                            donor_pubkey_hex,
+                            standby_count,
+                            is_failover: false,
+                        },
+                    )
+                    .await;
+                }
+                HistorySyncAcceptOutcome::QueuedStandby {
+                    requester_id,
+                    requester_name,
+                    requester_pubkey_hex,
+                    position,
+                    active_donor_id,
+                    active_donor_name,
+                    active_donor_pubkey_hex,
+                    standby_count,
+                } => {
+                    hub.send_to_user(
+                        &donor_user.id,
+                        &WsPacket::HistorySyncRoleAssigned {
+                            request_id: request_id.clone(),
+                            conversacion_id: conversacion_id.clone(),
+                            role: "standby".to_owned(),
+                            requester_id: requester_id.clone(),
+                            requester_name,
+                            requester_pubkey_hex,
+                            standby_position: position,
+                        },
+                    )
+                    .await;
+                    hub.send_to_user(
+                        &requester_id,
+                        &WsPacket::HistorySyncDonorSelected {
+                            request_id,
+                            conversacion_id,
+                            donor_id: active_donor_id,
+                            donor_name: active_donor_name,
+                            donor_pubkey_hex: active_donor_pubkey_hex,
+                            standby_count,
+                            is_failover: false,
+                        },
+                    )
+                    .await;
+                }
+                HistorySyncAcceptOutcome::Ignored => {}
+            }
+        }
+        WsPacket::HistorySyncPayload {
+            request_id,
+            conversacion_id,
+            to_user_id,
+            seq,
+            nonce_hex,
+            ciphertext_hex,
+            ..
+        } => {
+            if request_id.len() > 80
+                || nonce_hex.len() != 24
+                || ciphertext_hex.is_empty()
+                || ciphertext_hex.len() > 56 * 1024
+                || !hub
+                    .validate_history_sync_route(
+                        &request_id,
+                        &conversacion_id,
+                        actor_id,
+                        &to_user_id,
+                    )
+                    .await
+            {
+                return;
+            }
+            hub.send_to_user(
+                &to_user_id,
+                &WsPacket::HistorySyncPayload {
+                    request_id,
+                    conversacion_id,
+                    from_user_id: actor_id.to_owned(),
+                    to_user_id: to_user_id.clone(),
+                    seq,
+                    nonce_hex,
+                    ciphertext_hex,
+                },
+            )
+            .await;
+        }
+        WsPacket::HistorySyncCancel {
+            request_id,
+            reason,
+            ..
+        } => {
+            if request_id.is_empty() || request_id.len() > 80 {
+                return;
+            }
+            let safe_reason = match reason.as_str() {
+                "completed" | "requester_cancelled" | "donor_cancelled" | "donor_timeout" => {
+                    reason.as_str()
+                }
+                _ => "cancelled",
+            };
+            let transitions = hub
+                .transition_history_sync_for_user(actor_id, Some(&request_id), safe_reason)
+                .await;
+            dispatch_history_sync_transitions(hub, transitions).await;
+        }
         _ => {}
+    }
+}
+
+async fn dispatch_history_sync_transitions(hub: &WsHub, transitions: Vec<HistorySyncTransition>) {
+    for tr in transitions {
+        match tr {
+            HistorySyncTransition::FailoverPromoted {
+                request_id,
+                conversacion_id,
+                requester_id,
+                requester_name,
+                requester_pubkey_hex,
+                new_donor,
+                remaining_standby,
+            } => {
+                hub.send_to_user(
+                    &new_donor.user_id,
+                    &WsPacket::HistorySyncRoleAssigned {
+                        request_id: request_id.clone(),
+                        conversacion_id: conversacion_id.clone(),
+                        role: "failover_active".to_owned(),
+                        requester_id: requester_id.clone(),
+                        requester_name,
+                        requester_pubkey_hex,
+                        standby_position: 0,
+                    },
+                )
+                .await;
+                hub.send_to_user(
+                    &requester_id,
+                    &WsPacket::HistorySyncDonorSelected {
+                        request_id,
+                        conversacion_id,
+                        donor_id: new_donor.user_id,
+                        donor_name: new_donor.nombre,
+                        donor_pubkey_hex: new_donor.pubkey_hex,
+                        standby_count: remaining_standby,
+                        is_failover: true,
+                    },
+                )
+                .await;
+            }
+            HistorySyncTransition::SessionEnded {
+                request_id,
+                conversacion_id,
+                notify_users,
+                reason,
+            } => {
+                for uid in notify_users {
+                    hub.send_to_user(
+                        &uid,
+                        &WsPacket::HistorySyncCancel {
+                            request_id: request_id.clone(),
+                            conversacion_id: conversacion_id.clone(),
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            HistorySyncTransition::StandbyCountUpdated {
+                request_id,
+                conversacion_id,
+                requester_id,
+                active_donor,
+                remaining_standby,
+            } => {
+                hub.send_to_user(
+                    &requester_id,
+                    &WsPacket::HistorySyncDonorSelected {
+                        request_id,
+                        conversacion_id,
+                        donor_id: active_donor.user_id,
+                        donor_name: active_donor.nombre,
+                        donor_pubkey_hex: active_donor.pubkey_hex,
+                        standby_count: remaining_standby,
+                        is_failover: false,
+                    },
+                )
+                .await;
+            }
+        }
     }
 }

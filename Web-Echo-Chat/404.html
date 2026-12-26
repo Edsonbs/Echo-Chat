@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Página no encontrada — Echo Chat</title>
+  <link rel="icon" type="image/x-icon" href="./assets/echo-icon.ico">
+  <link rel="stylesheet" href="./css/styles.css">
+  <style>
+    .not-found-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem;
+    }
+    .not-found-card {
+      max-width: 520px;
+      width: 100%;
+      background: var(--bg-island);
+      border: 1px solid var(--border-island);
+      border-radius: 26px;
+      padding: 40px 28px;
+      text-align: center;
+      box-shadow: var(--shadow-island);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+    .nf-code {
+      font-family: var(--font-mono);
+      font-size: 0.85rem;
+      color: var(--cyan);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      padding: 4px 12px;
+      border-radius: 999px;
+    }
+    .not-found-card h1 {
+      font-family: var(--font-display);
+      font-size: 1.8rem;
+      margin: 0;
+    }
+    .not-found-card p {
+      margin: 0 0 10px;
+      color: var(--text-secondary);
+      font-size: 0.95rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-indigo"></div>
+    <div class="ambient-orb orb-cyan"></div>
+  </div>
+  <main class="not-found-wrap">
+    <section class="not-found-card">
+      <img src="./assets/echo-icon.png" alt="Echo Chat" width="54" height="54" style="border-radius:14px;">
+      <span class="nf-code">Error 404</span>
+      <h1 id="nfTitle">Esta sala no existe</h1>
+      <p id="nfDesc">La dirección que buscas no está disponible, pero puedes volver al inicio o descargar la última versión de Echo Chat directamente.</p>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;justify-content:center;">
+        <a href="./" class="btn btn-glass btn-sm" id="nfHome">Volver al inicio</a>
+        <a href="https://github.com/Edsonbs/Echo-Chat/releases/latest/download/echo-chat.exe" download="echo-chat.exe" class="btn btn-primary btn-sm" id="nfDl">Descargar Echo Chat (.exe)</a>
+      </div>
+    </section>
+  </main>
+  <script>
+    (function () {
+      var saved = '';
+      try { saved = (localStorage.getItem('echo_web_lang') || '').toLowerCase(); } catch (e) {}
+      var lang = (saved === 'es' || saved === 'en') ? saved : ((navigator.language || 'es').toLowerCase().indexOf('es') === 0 ? 'es' : 'en');
+      if (lang === 'en') {
+        document.documentElement.lang = 'en';
+        document.title = 'Page not found — Echo Chat';
+        document.getElementById('nfTitle').textContent = 'This room does not exist';
+        document.getElementById('nfDesc').textContent = 'The address you requested is unavailable, but you can return home or directly download the latest Echo Chat release.';
+        document.getElementById('nfHome').textContent = 'Back to home';
+        document.getElementById('nfDl').textContent = 'Download Echo Chat (.exe)';
+      }
+    })();
+  </script>
+</body>
+</html>

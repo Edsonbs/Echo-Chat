@@ -32,6 +32,7 @@ use crate::physics_widgets::{
 use crate::responsive::ResponsiveMetrics;
 use crate::slide_transition::{slide_transition, SlideAxis};
 use crate::state::{format_file_size, EchoUiState, ImageLightboxState, ModalSourceKind};
+use crate::vault::LocalDeliveryStatus;
 use crate::theme::{
     avatar_circle_style, composite_over, composer_pill_container_style, danger_pill_button_style,
     dark_scrollable_style, floating_input_style, floating_island_style, ghost_text_button_style,
@@ -77,13 +78,24 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
         let empty_welcome = container(
             column![
                 Icon::Chat.view(34.0, INDIGO_400),
-                text(format!("¡Bienvenido a Echo, {}!", state.local_user.nombre))
-                    .size(20)
-                    .color(TEXT_PRIMARY),
-                text(format!(
-                    "Tu identificador público es @{} — compártelo con tus amigos para que te añadan.",
-                    state.local_user.id_publico
-                ))
+                text(if state.language == crate::i18n::AppLanguage::Es {
+                    format!("¡Bienvenido a Echo, {}!", state.local_user.nombre)
+                } else {
+                    format!("Welcome to Echo, {}!", state.local_user.nombre)
+                })
+                .size(20)
+                .color(TEXT_PRIMARY),
+                text(if state.language == crate::i18n::AppLanguage::Es {
+                    format!(
+                        "Tu identificador público es @{} — compártelo con tus amigos para que te añadan.",
+                        state.local_user.id_publico
+                    )
+                } else {
+                    format!(
+                        "Your public handle is @{} — share it with friends so they can add you.",
+                        state.local_user.id_publico
+                    )
+                })
                 .size(13)
                 .color(TEXT_MUTED),
                 Space::with_height(8),
@@ -92,7 +104,7 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
                         row![
                             Icon::UserPlus.view(14.0, Color::WHITE),
                             Space::with_width(6),
-                            text("Añadir Amigos").size(13),
+                            text(state.tr("Añadir Amigos", "Add Friends")).size(13),
                         ]
                         .align_y(Alignment::Center)
                     )
@@ -105,7 +117,7 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
                         row![
                             Icon::Plus.view(14.0, INDIGO_400),
                             Space::with_width(6),
-                            text("Crear Grupo").size(13),
+                            text(state.tr("Crear Grupo", "Create Group")).size(13),
                         ]
                         .align_y(Alignment::Center)
                     )
@@ -185,17 +197,41 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
     };
 
     if state.mensajes.is_empty() {
+        let req_cid = state.active_conversacion_id.clone();
         messages_col = messages_col.push(
             row![
                 Space::with_width(Length::Fill),
-                container(
-                    text("Aún no hay mensajes. ¡Escribe el primero!")
+                column![
+                    container(
+                        text(state.tr(
+                            "Aún no hay mensajes locales en esta conversación.",
+                            "No local messages in this conversation yet."
+                        ))
                         .size(12)
                         .color(TEXT_MUTED)
-                )
-                .padding([6, 16])
-                .clip(true)
-                .style(today_separator_pill_style),
+                    )
+                    .padding([6, 16])
+                    .clip(true)
+                    .style(today_separator_pill_style),
+                    button(
+                        row![
+                            Icon::Refresh.view(12.0, ACCENT_RESONANCE_CYAN),
+                            Space::with_width(6),
+                            text(state.tr(
+                                "Solicitar historial a los miembros conectados",
+                                "Request history from online members"
+                            ))
+                            .size(11)
+                            .color(TEXT_PRIMARY),
+                        ]
+                        .align_y(Alignment::Center)
+                    )
+                    .padding([6, 14])
+                    .style(subtle_pill_button_style(false))
+                    .on_press(EchoUiMessage::RequestConversationHistory(req_cid)),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
                 Space::with_width(Length::Fill),
             ]
             .padding([16, 0]),
@@ -209,13 +245,14 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
                         Icon::Search.view(13.0, TEXT_MUTED),
                         Space::with_width(6),
                         text(format!(
-                            "No se encontraron mensajes con \"{}\"",
+                            "{} \"{}\"",
+                            state.tr("No se encontraron mensajes con", "No messages found matching"),
                             state.chat_msg_search_query.trim()
                         ))
                         .size(12)
                         .color(TEXT_MUTED),
                         Space::with_width(8),
-                        button(text("Limpiar").size(11).color(INDIGO_400))
+                        button(text(state.tr("Limpiar", "Clear")).size(11).color(INDIGO_400))
                             .padding([2, 8])
                             .style(subtle_pill_button_style(false))
                             .on_press(EchoUiMessage::CloseChatMsgSearch),
@@ -244,7 +281,10 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
             let conv_id_older = state.active_conversacion_id.clone();
             let older_pill: Element<'_, EchoUiMessage> = if is_loading {
                 container(
-                    text("Cargando mensajes anteriores...")
+                    text(state.tr(
+                        "Cargando mensajes anteriores...",
+                        "Loading older messages..."
+                    ))
                         .size(11)
                         .color(TEXT_MUTED),
                 )
@@ -257,7 +297,10 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
                     row![
                         Icon::Clock.view(11.0, ACCENT_RESONANCE_CYAN),
                         Space::with_width(6),
-                        text("Cargar mensajes más antiguos")
+                        text(state.tr(
+                            "Cargar mensajes más antiguos",
+                            "Load older messages"
+                        ))
                             .size(11)
                             .color(TEXT_PRIMARY),
                     ]
@@ -328,27 +371,32 @@ pub fn render_chat_workspace(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
         })
         .width(Length::Fill);
 
-    let feed_and_composer = column![
-        scrollable(feed_content)
-            .id(state.chat_scroll_id.clone())
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(6)
-                    .margin(2)
-                    .scroller_width(5),
-            ))
-            .on_scroll(|vp| {
-                let max_y = (vp.content_bounds().height - vp.bounds().height).max(0.0);
-                EchoUiMessage::ChatFeedScrolled(vp.absolute_offset().y, max_y)
-            })
-            .style(dark_scrollable_style)
-            .width(Length::Fill)
-            .height(Length::Fill),
-        composer_section,
-    ]
-    .spacing(10)
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let mut feed_and_composer_col = column![].spacing(10).width(Length::Fill).height(Length::Fill);
+
+    // Optional in-chat E2EE History Sync banners (Incoming offers, active Requester, active/standby Donor)
+    if let Some(sync_banner) = render_history_sync_banners(state, pad_h) {
+        feed_and_composer_col = feed_and_composer_col.push(sync_banner);
+    }
+
+    let feed_and_composer = feed_and_composer_col
+        .push(
+            scrollable(feed_content)
+                .id(state.chat_scroll_id.clone())
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new()
+                        .width(6)
+                        .margin(2)
+                        .scroller_width(5),
+                ))
+                .on_scroll(|vp| {
+                    let max_y = (vp.content_bounds().height - vp.bounds().height).max(0.0);
+                    EchoUiMessage::ChatFeedScrolled(vp.absolute_offset().y, max_y)
+                })
+                .style(dark_scrollable_style)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .push(composer_section);
 
     let padded_header = container(header)
         .padding(Padding {
@@ -614,7 +662,10 @@ fn render_conversation_header(
         let mut pill_row = row![
             Icon::Search.view(15.0, search_icon_col),
             Space::with_width(6),
-            text_input("Buscar en el chat...", &state.chat_msg_search_query)
+            text_input(
+                state.tr("Buscar en el chat...", "Search in chat..."),
+                &state.chat_msg_search_query,
+            )
                 .id(state.chat_msg_search_input_id.clone())
                 .on_input(EchoUiMessage::ChatMsgSearchChanged)
                 .padding([4, 0])
@@ -711,16 +762,16 @@ fn render_conversation_header(
 
         let label = if already_in_this_call {
             if metrics.ultra_compact_header {
-                "En llamada".to_owned()
+                state.tr("En llamada", "In call").to_owned()
             } else if peer_count >= 2 {
-                format!("En llamada · {peer_count}")
+                format!("{} · {peer_count}", state.tr("En llamada", "In call"))
             } else {
-                "En llamada".to_owned()
+                state.tr("En llamada", "In call").to_owned()
             }
         } else if metrics.ultra_compact_header || peer_count <= 1 {
-            "Unirse".to_owned()
+            state.tr("Unirse", "Join").to_owned()
         } else {
-            format!("Unirse · {peer_count}")
+            format!("{} · {peer_count}", state.tr("Unirse", "Join"))
         };
 
         let icon_color = if already_in_this_call {
@@ -1237,14 +1288,79 @@ fn render_outgoing_own_message<'a>(
     .style(icon_circle_button_style(false))
     .on_press(EchoUiMessage::SetReplyTarget(Some(msg.id.clone())));
 
-    let right_col = column![
+    let delivery_status = if msg.id.starts_with("optimistic_") {
+        Some(&LocalDeliveryStatus::Pending)
+    } else {
+        state.message_delivery_status(&msg.id)
+    };
+
+    let mut meta_row = row![text(format_message_time(&msg.fecha_envio))
+        .size(10)
+        .color(TEXT_ZINC_500)]
+    .spacing(5)
+    .align_y(Alignment::Center);
+
+    let mut expired_badge: Option<Element<'a, EchoUiMessage>> = None;
+    match delivery_status {
+        Some(LocalDeliveryStatus::Pending) => {
+            meta_row = meta_row.push(Icon::Clock.view(10.0, TEXT_ZINC_500));
+        }
+        Some(LocalDeliveryStatus::Delivered) => {
+            meta_row = meta_row.push(Icon::Check.view(11.0, ACCENT_EMERALD_SYNC));
+        }
+        Some(LocalDeliveryStatus::Expired(who)) => {
+            meta_row = meta_row.push(Icon::AlertTriangle.view(11.0, ACCENT_CRIMSON));
+            let err_txt = if state.language == crate::i18n::AppLanguage::En {
+                if who.trim().is_empty() {
+                    "Delivery failed · Expired after 30 days offline".to_owned()
+                } else {
+                    format!("Not delivered to {who} · Expired after 30 days")
+                }
+            } else if who.trim().is_empty() {
+                "Error al entregar · Expiró tras 30 días sin conexión".to_owned()
+            } else {
+                format!("No entregado a {who} · Expiró tras 30 días")
+            };
+            expired_badge = Some(
+                container(
+                    row![
+                        Icon::AlertTriangle.view(11.0, ACCENT_CRIMSON),
+                        Space::with_width(5),
+                        text(err_txt).size(10).color(ACCENT_CRIMSON),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 9])
+                .clip(true)
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(composite_over(
+                        ISLAND_SURFACE,
+                        ACCENT_CRIMSON,
+                        0.16,
+                    ))),
+                    border: iced::Border {
+                        color: composite_over(ISLAND_SURFACE, ACCENT_CRIMSON, 0.45),
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into(),
+            );
+        }
+        Some(LocalDeliveryStatus::Deleted) | None => {}
+    }
+
+    let mut right_col = column![
         row![reply_btn, Space::with_width(6), bubble].align_y(Alignment::Center),
-        text(format_message_time(&msg.fecha_envio))
-            .size(10)
-            .color(TEXT_ZINC_500),
+        meta_row,
     ]
     .spacing(3)
     .align_x(Alignment::End);
+
+    if let Some(badge) = expired_badge {
+        right_col = right_col.push(badge);
+    }
 
     let right_el: Element<'a, EchoUiMessage> = if flight_t.is_some() {
         hidden_layout_proxy(right_col)
@@ -1974,7 +2090,10 @@ pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
     }
 
     let search = text_input(
-        "Buscar emoji (ej. risa, fuego, gaming)...",
+        state.tr(
+            "Buscar emoji (ej. risa, fuego, gaming)...",
+            "Search emoji (e.g. laugh, fire, gaming)...",
+        ),
         &state.emoji_search_query,
     )
     .on_input(EchoUiMessage::EmojiSearchChanged)
@@ -2004,7 +2123,10 @@ pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
     if emojis_to_show.is_empty() {
         rows_col = rows_col.push(
             container(
-                text("Sin coincidencias para esa búsqueda")
+                text(state.tr(
+                    "Sin coincidencias para esa búsqueda",
+                    "No matching emojis found"
+                ))
                     .size(12)
                     .color(TEXT_MUTED),
             )
@@ -2064,7 +2186,10 @@ pub fn render_emoji_picker_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
     let popover_content = container(
         column![
             row![
-                text("Emojis (Win + . o Ctrl+V también funcionan)")
+                text(state.tr(
+                    "Emojis (Win + . o Ctrl+V también funcionan)",
+                    "Emojis (Win + . or Ctrl+V also work)"
+                ))
                     .size(11)
                     .color(TEXT_MUTED),
                 Space::with_width(Length::Fill),
@@ -2129,11 +2254,18 @@ fn render_footer_composer(
                 Icon::Clock.view(16.0, ACCENT_CRIMSON),
                 Space::with_width(10),
                 column![
-                    text("Estás expulsado temporalmente de este grupo")
+                    text(state.tr(
+                        "Estás expulsado temporalmente de este grupo",
+                        "You are temporarily timed out in this group"
+                    ))
                         .size(13)
                         .color(ACCENT_CRIMSON),
                     text(format!(
-                        "No puedes enviar mensajes ni unirte a llamadas · Tiempo restante: {}",
+                        "{}: {}",
+                        state.tr(
+                            "No puedes enviar mensajes ni unirte a llamadas · Tiempo restante",
+                            "You cannot send messages or join calls · Time remaining"
+                        ),
                         EchoUiState::format_countdown(rem_secs)
                     ))
                     .size(11)
@@ -2157,7 +2289,7 @@ fn render_footer_composer(
     let mention_matches = state.matching_mention_users();
     if !mention_matches.is_empty() {
         let mut popup_col = column![
-            text("Mencionar usuario (@)")
+            text(state.tr("Mencionar usuario (@)", "Mention user (@)"))
                 .size(11)
                 .color(TEXT_ZINC_500)
         ]
@@ -2308,7 +2440,10 @@ fn render_footer_composer(
                 row![
                     Icon::Reply.view(13.0, icon_col),
                     Space::with_width(8),
-                    text(format!("Respondiendo a {target_author}: \"{target_snippet}\""))
+                    text(format!(
+                        "{} {target_author}: \"{target_snippet}\"",
+                        state.tr("Respondiendo a", "Replying to")
+                    ))
                         .size(12)
                         .color(text_col)
                         .shaping(text::Shaping::Advanced)
@@ -2486,9 +2621,9 @@ fn render_footer_composer(
         .id(state.emoji_btn_id.clone());
 
         let placeholder = if metrics.ultra_compact_header {
-            "Mensaje..."
+            state.tr("Mensaje...", "Message...")
         } else {
-            "Escribir mensaje..."
+            state.tr("Escribir mensaje...", "Write a message...")
         };
 
         let text_box = container(
@@ -2780,4 +2915,219 @@ impl canvas::Program<EchoUiMessage> for VoiceWaveformCanvas {
 
         vec![frame.into_geometry()]
     }
+}
+
+/// Renders compact in-chat banners for E2EE Conversation History Sync:
+/// 1. Incoming requests from peers asking online members to share their local history copy,
+/// 2. Live Requester sync progress (showing active donor + failover standby queue count),
+/// 3. Live Donor transfer / Standby failover queue status.
+fn render_history_sync_banners(
+    state: &EchoUiState,
+    pad_h: f32,
+) -> Option<Element<'_, EchoUiMessage>> {
+    let active_cid = state.active_conversacion_id.as_str();
+    let mut col = column![].spacing(6).width(Length::Fill);
+    let mut any = false;
+
+    // 1. Incoming sync offers (show active chat's offers + any other group/DM offers with chat title)
+    for offer in &state.incoming_history_sync_offers {
+        any = true;
+        let conv_title = state
+            .conversaciones
+            .iter()
+            .find(|c| c.id == offer.conversacion_id)
+            .map_or("este chat", |c| c.titulo.as_str());
+        let prompt_txt = if state.language == crate::i18n::AppLanguage::En {
+            if offer.conversacion_id == active_cid {
+                format!(
+                    "{} is requesting this chat's history. Share your local E2EE copy?",
+                    offer.requester_name
+                )
+            } else {
+                format!(
+                    "{} is requesting history for \"{conv_title}\". Share your local E2EE copy?",
+                    offer.requester_name
+                )
+            }
+        } else if offer.conversacion_id == active_cid {
+            format!(
+                "{} solicita el historial de esta conversación. ¿Compartir tu copia cifrada?",
+                offer.requester_name
+            )
+        } else {
+            format!(
+                "{} solicita el historial de \"{conv_title}\". ¿Compartir tu copia cifrada?",
+                offer.requester_name
+            )
+        };
+        let req_id_accept = offer.request_id.clone();
+        let req_id_decline = offer.request_id.clone();
+        let banner = container(
+            row![
+                Icon::Refresh.view(15.0, ACCENT_RESONANCE_CYAN),
+                Space::with_width(8),
+                text(prompt_txt)
+                    .size(12)
+                    .color(TEXT_PRIMARY)
+                    .width(Length::Fill),
+                Space::with_width(8),
+                button(
+                    row![
+                        Icon::Check.view(12.0, Color::WHITE),
+                        Space::with_width(5),
+                        text(state.tr("Compartir", "Share"))
+                            .size(11)
+                            .color(Color::WHITE),
+                    ]
+                    .align_y(Alignment::Center)
+                )
+                .padding([5, 11])
+                .style(crate::theme::emerald_pill_button_style)
+                .on_press(EchoUiMessage::AcceptHistorySyncOffer(req_id_accept)),
+                button(
+                    text(state.tr("Ignorar", "Ignore"))
+                        .size(11)
+                        .color(TEXT_MUTED)
+                )
+                .padding([5, 10])
+                .style(subtle_pill_button_style(false))
+                .on_press(EchoUiMessage::DeclineHistorySyncOffer(req_id_decline)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .clip(true)
+        .style(resonance_card_style);
+        col = col.push(banner);
+    }
+
+    // 2. Active outgoing request initiated by local user
+    if let Some(ref out) = state.outgoing_history_sync {
+        if out.conversacion_id == active_cid {
+            any = true;
+            let mut info_row = row![
+                Icon::Refresh.view(14.0, ACCENT_RESONANCE_CYAN),
+                Space::with_width(8),
+                text(&out.status_note)
+                    .size(12)
+                    .color(TEXT_PRIMARY)
+                    .width(Length::Fill),
+            ]
+            .align_y(Alignment::Center);
+
+            if out.standby_count > 0 {
+                let reserve_txt = if state.language == crate::i18n::AppLanguage::En {
+                    format!("+{} backup donor(s)", out.standby_count)
+                } else {
+                    format!("+{} en reserva", out.standby_count)
+                };
+                info_row = info_row
+                    .push(Space::with_width(8))
+                    .push(
+                        container(text(reserve_txt).size(10).color(ACCENT_EMERALD_SYNC))
+                            .padding([3, 8])
+                            .clip(true)
+                            .style(today_separator_pill_style),
+                    );
+            }
+
+            info_row = info_row.push(Space::with_width(8)).push(
+                button(
+                    text(state.tr("Cancelar", "Cancel"))
+                        .size(11)
+                        .color(ACCENT_CRIMSON),
+                )
+                .padding([5, 10])
+                .style(danger_pill_button_style)
+                .on_press(EchoUiMessage::CancelActiveHistorySync(
+                    out.request_id.clone(),
+                )),
+            );
+
+            col = col.push(
+                container(info_row)
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .clip(true)
+                    .style(resonance_card_style),
+            );
+        }
+    }
+
+    // 3. Active / Standby Donor transfers volunteered by local user
+    for donor in state.donor_history_syncs.values() {
+        if donor.conversacion_id != active_cid {
+            continue;
+        }
+        any = true;
+        let (accent, label) = if donor.is_active {
+            let txt = if state.language == crate::i18n::AppLanguage::En {
+                format!(
+                    "Sharing encrypted history with {} ({} messages sent)...",
+                    donor.requester_name, donor.total_sent
+                )
+            } else {
+                format!(
+                    "Enviando historial cifrado a {} ({} mensajes enviados)...",
+                    donor.requester_name, donor.total_sent
+                )
+            };
+            (ACCENT_EMERALD_SYNC, txt)
+        } else {
+            let txt = if state.language == crate::i18n::AppLanguage::En {
+                format!(
+                    "On standby (#{} in failover queue) to share history with {} if primary disconnects.",
+                    donor.standby_position, donor.requester_name
+                )
+            } else {
+                format!(
+                    "En reserva (#{} en cola de relevo) para enviar historial a {} si el donante principal se desconecta.",
+                    donor.standby_position, donor.requester_name
+                )
+            };
+            (ACCENT_HARMONIC_AMBER, txt)
+        };
+        let rid = donor.request_id.clone();
+        col = col.push(
+            container(
+                row![
+                    Icon::Shield.view(14.0, accent),
+                    Space::with_width(8),
+                    text(label).size(12).color(TEXT_PRIMARY).width(Length::Fill),
+                    Space::with_width(8),
+                    button(
+                        text(state.tr("Cancelar", "Cancel"))
+                            .size(11)
+                            .color(ACCENT_CRIMSON)
+                    )
+                    .padding([5, 10])
+                    .style(danger_pill_button_style)
+                    .on_press(EchoUiMessage::CancelActiveHistorySync(rid)),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .clip(true)
+            .style(resonance_card_style),
+        );
+    }
+
+    if !any {
+        return None;
+    }
+
+    Some(
+        container(col)
+            .padding(Padding {
+                top: 2.0,
+                right: pad_h,
+                bottom: 0.0,
+                left: pad_h,
+            })
+            .width(Length::Fill)
+            .into(),
+    )
 }

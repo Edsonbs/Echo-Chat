@@ -40,20 +40,25 @@ pub fn render_friends_view(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     .on_press(EchoUiMessage::ToggleLeftSidebar);
 
     let header_title = column![
-        text("Vínculos y Solicitudes")
+        text(state.tr("Vínculos y Solicitudes", "Friends & Requests"))
             .size(if metrics.ultra_compact_header { 16 } else { 20 })
             .color(TEXT_PRIMARY),
-        text("Gestiona tus contactos, solicitudes de amistad recibidas y enviadas")
-            .size(12)
-            .color(TEXT_MUTED),
+        text(state.tr(
+            "Gestiona tus contactos, solicitudes de amistad recibidas y enviadas",
+            "Manage your contacts, incoming requests, and outgoing invitations"
+        ))
+        .size(12)
+        .color(TEXT_MUTED),
     ]
     .spacing(3);
 
     let badge = container(
         text(format!(
-            "{} Amigos • {} Pendientes",
+            "{} {} • {} {}",
             state.amigos.len(),
-            state.solicitudes_pendientes.len()
+            state.tr("Amigos", "Friends"),
+            state.solicitudes_pendientes.len(),
+            state.tr("Pendientes", "Pending")
         ))
         .size(12)
         .color(INDIGO_400),
@@ -82,7 +87,10 @@ pub fn render_friends_view(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     };
 
     let add_input = text_input(
-        "Añadir contacto por @usuario (ej. @carlos_dev)...",
+        state.tr(
+            "Añadir contacto por @usuario (ej. @carlos_dev)...",
+            "Add contact by @username (e.g. @alex_dev)...",
+        ),
         &state.friend_handle_input,
     )
     .on_input(EchoUiMessage::FriendHandleInputChanged)
@@ -96,7 +104,7 @@ pub fn render_friends_view(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         row![
             Icon::Plus.view(14.0, Color::WHITE),
             Space::with_width(6),
-            text("Enviar Solicitud").size(13),
+            text(state.tr("Enviar Solicitud", "Send Request")).size(13),
         ]
         .align_y(Alignment::Center),
     )
@@ -163,7 +171,8 @@ pub fn render_friends_view(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
 fn render_pending_requests(state: &EchoUiState, compact: bool) -> Element<'_, EchoUiMessage> {
     let mut col = column![
         text(format!(
-            "SOLICITUDES RECIBIDAS ({})",
+            "{} ({})",
+            state.tr("SOLICITUDES RECIBIDAS", "INCOMING REQUESTS"),
             state.solicitudes_pendientes.len()
         ))
         .size(12)
@@ -174,9 +183,12 @@ fn render_pending_requests(state: &EchoUiState, compact: bool) -> Element<'_, Ec
     if state.solicitudes_pendientes.is_empty() {
         col = col.push(
             container(
-                text("No tienes solicitudes de amistad pendientes por responder.")
-                    .size(13)
-                    .color(TEXT_MUTED),
+                text(state.tr(
+                    "No tienes solicitudes de amistad pendientes por responder.",
+                    "You have no pending friend requests to answer."
+                ))
+                .size(13)
+                .color(TEXT_MUTED),
             )
             .padding(12)
             .width(Length::Fill)
@@ -236,7 +248,9 @@ fn render_pending_requests(state: &EchoUiState, compact: bool) -> Element<'_, Ec
                             text(
                                 req.descripcion_solicitante
                                     .as_deref()
-                                    .unwrap_or("Quiere conectar contigo")
+                                    .unwrap_or_else(|| {
+                                        state.tr("Quiere conectar contigo", "Wants to connect with you")
+                                    })
                             )
                             .size(12)
                             .color(TEXT_MUTED),
@@ -262,7 +276,7 @@ fn render_pending_requests(state: &EchoUiState, compact: bool) -> Element<'_, Ec
                 row![
                     Icon::Check.view(13.0, ACCENT_EMERALD_SYNC),
                     Space::with_width(5),
-                    text("Aceptar").size(12),
+                    text(state.tr("Aceptar", "Accept")).size(12),
                 ]
                 .align_y(Alignment::Center)
             )
@@ -275,7 +289,7 @@ fn render_pending_requests(state: &EchoUiState, compact: bool) -> Element<'_, Ec
                 row![
                     Icon::Close.view(13.0, Color::from_rgb(0.957, 0.247, 0.369)),
                     Space::with_width(5),
-                    text("Rechazar").size(12),
+                    text(state.tr("Rechazar", "Decline")).size(12),
                 ]
                 .align_y(Alignment::Center)
             )
@@ -312,7 +326,8 @@ fn render_pending_requests(state: &EchoUiState, compact: bool) -> Element<'_, Ec
 fn render_sent_requests(state: &EchoUiState, compact: bool) -> Element<'_, EchoUiMessage> {
     let mut col = column![
         text(format!(
-            "SOLICITUDES ENVIADAS ({})",
+            "{} ({})",
+            state.tr("SOLICITUDES ENVIADAS", "SENT REQUESTS"),
             state.solicitudes_enviadas.len()
         ))
         .size(12)
@@ -368,9 +383,13 @@ fn render_sent_requests(state: &EchoUiState, compact: bool) -> Element<'_, EchoU
                             ]
                             .align_y(Alignment::Center)
                             .wrap(),
-                            text(format!("Solicitud enviada • {}", req.fecha_envio))
-                                .size(11)
-                                .color(TEXT_MUTED),
+                            text(format!(
+                                "{} • {}",
+                                state.tr("Solicitud enviada", "Request sent"),
+                                req.fecha_envio
+                            ))
+                            .size(11)
+                            .color(TEXT_MUTED),
                         ]
                         .spacing(2),
                     ]
@@ -391,7 +410,7 @@ fn render_sent_requests(state: &EchoUiState, compact: bool) -> Element<'_, EchoU
             row![
                 Icon::Close.view(12.0, Color::from_rgb(0.957, 0.247, 0.369)),
                 Space::with_width(5),
-                text("Cancelar Solicitud").size(12),
+                text(state.tr("Cancelar Solicitud", "Cancel Request")).size(12),
             ]
             .align_y(Alignment::Center),
         )
@@ -423,9 +442,13 @@ fn render_sent_requests(state: &EchoUiState, compact: bool) -> Element<'_, EchoU
 
 fn render_friends_list(state: &EchoUiState, compact: bool) -> Element<'_, EchoUiMessage> {
     let mut col = column![
-        text(format!("MIS CONTACTOS ({})", state.amigos.len()))
-            .size(12)
-            .color(ACCENT_EMERALD_SYNC)
+        text(format!(
+            "{} ({})",
+            state.tr("MIS CONTACTOS", "MY CONTACTS"),
+            state.amigos.len()
+        ))
+        .size(12)
+        .color(ACCENT_EMERALD_SYNC)
     ]
     .spacing(8);
 
@@ -490,7 +513,7 @@ fn render_friends_list(state: &EchoUiState, compact: bool) -> Element<'_, EchoUi
                 row![
                     Icon::Chat.view(13.0, ACCENT_RESONANCE_CYAN),
                     Space::with_width(6),
-                    text("Mensaje").size(12),
+                    text(state.tr("Mensaje", "Message")).size(12),
                 ]
                 .align_y(Alignment::Center)
             )
@@ -501,7 +524,7 @@ fn render_friends_list(state: &EchoUiState, compact: bool) -> Element<'_, EchoUi
                 row![
                     Icon::UserMinus.view(13.0, Color::from_rgb(0.957, 0.247, 0.369)),
                     Space::with_width(4),
-                    text("Eliminar").size(12),
+                    text(state.tr("Eliminar", "Remove")).size(12),
                 ]
                 .align_y(Alignment::Center)
             )

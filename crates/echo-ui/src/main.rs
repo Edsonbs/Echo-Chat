@@ -59,6 +59,7 @@ fn main() -> iced::Result {
     iced::application(EchoApp::title, EchoApp::update, EchoApp::view)
         .subscription(EchoApp::subscription)
         .theme(EchoApp::theme)
+        .scale_factor(EchoApp::scale_factor)
         .window(window::Settings {
             size: Size::new(1440.0, 900.0),
             min_size: Some(Size::new(360.0, 540.0)),

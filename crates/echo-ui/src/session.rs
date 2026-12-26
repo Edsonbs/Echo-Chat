@@ -26,6 +26,10 @@ pub struct SavedSession {
     /// Cached authenticated user profile so Frame 0 renders the real workspace immediately.
     #[serde(default)]
     pub cached_user: Option<UsuarioDto>,
+    /// Server-held 256-bit per-account secret (`64` hex chars) used exclusively to encrypt/decrypt
+    /// this account's `.echobackup` archives (cached locally so offline export/import also works).
+    #[serde(default)]
+    pub backup_key_hex: Option<String>,
 }
 
 /// Lightweight local cache of the last synced workspace & active chat so cold start displays
@@ -146,6 +150,16 @@ pub struct AudioPrefs {
     /// User-selected custom sound file paths keyed by `AppSoundKind::storage_key()`.
     #[serde(default)]
     pub custom_sound_paths: HashMap<String, String>,
+    /// Selected UI language (`Es` / `En`), persisted from first launch / auth screen.
+    #[serde(default)]
+    pub language: crate::i18n::AppLanguage,
+    /// Global UI & text accessibility scale factor (`0.85..=1.45`, default `1.0`).
+    #[serde(default = "default_ui_scale_factor")]
+    pub ui_scale_factor: f32,
+}
+
+const fn default_ui_scale_factor() -> f32 {
+    1.0
 }
 
 const fn default_mic_volume_pct() -> f32 {
@@ -179,6 +193,8 @@ impl Default for AudioPrefs {
             app_sounds_muted: false,
             windows_notifications_enabled: default_windows_notifications_enabled(),
             custom_sound_paths: HashMap::new(),
+            language: crate::i18n::AppLanguage::Es,
+            ui_scale_factor: default_ui_scale_factor(),
         }
     }
 }
@@ -208,6 +224,11 @@ pub fn load_audio_prefs() -> AudioPrefs {
         prefs.mic_volume_pct = 100.0;
     } else {
         prefs.mic_volume_pct = prefs.mic_volume_pct.clamp(0.0, 200.0);
+    }
+    if !prefs.ui_scale_factor.is_finite() {
+        prefs.ui_scale_factor = 1.0;
+    } else {
+        prefs.ui_scale_factor = prefs.ui_scale_factor.clamp(0.85, 1.45);
     }
     for p in prefs.peer_prefs.values_mut() {
         p.voice_volume_pct = if p.voice_volume_pct.is_finite() {

@@ -4,13 +4,18 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use echo_net::protocol::{
-    AuthChallengeResponse, AuthResponse, AuthStepResponse, DeleteMessageResponse, MensajeDto,
-    ParticipanteDto, UsuarioDto, WorkspaceSnapshotDto,
+    AccountBackupKeyResponse, AckMessagesResponse, AuthChallengeResponse, AuthResponse,
+    AuthStepResponse, DeleteMessageResponse, MensajeDto, ParticipanteDto, UsuarioDto,
+    WorkspaceSnapshotDto,
 };
 use echo_unfurl::UnfurledLinkCard;
 
-use crate::state::{ActiveCallDropdown, AuthTab, CallFullscreenTarget, HardwareProbeSnapshot};
+use crate::i18n::AppLanguage;
+use crate::state::{
+    ActiveCallDropdown, AuthTab, CallFullscreenTarget, HardwareProbeSnapshot, SettingsCategory,
+};
 use crate::updater::UpdateReleaseInfo;
+use crate::vault::{BackupExportSummary, BackupImportSummary};
 
 /// Primary view mode inside the main two-island container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,18 +28,21 @@ pub enum ActiveWorkspacePane {
     SpatialRoom3D,
     /// Redesigned 3-Module Weekly Planner, Monthly Calendar & Group Availability Comparator.
     SocialCalendar,
+    /// Dedicated categorized Application Settings (Audio & Devices, Sounds & Notifications, Accessibility, Language).
+    Settings,
 }
 
 impl ActiveWorkspacePane {
     /// Visual left-to-right order across the top navigation pill and the right-side active-call pill:
-    /// `0` = Chat, `1` = Vínculos y Solicitudes, `2` = Calendario, `3` = Llamada activa.
+    /// `0` = Chat, `1` = Vínculos y Solicitudes, `2` = Calendario, `3` = Ajustes, `4` = Llamada activa.
     #[must_use]
     pub const fn tab_order(self) -> usize {
         match self {
             Self::ChatFeed => 0,
             Self::FriendsAndRequests => 1,
             Self::SocialCalendar => 2,
-            Self::SpatialRoom3D => 3,
+            Self::Settings => 3,
+            Self::SpatialRoom3D => 4,
         }
     }
 }
@@ -92,6 +100,12 @@ pub enum EditableResolutionAxis {
 pub enum EchoUiMessage {
     /// Switches the active view from the top floating navigation island.
     SwitchWorkspacePane(ActiveWorkspacePane),
+    /// Switches the active category inside the dedicated Settings workspace.
+    SelectSettingsCategory(SettingsCategory),
+    /// Switches the application UI language (`Es` / `En`) immediately and persists it locally.
+    SetAppLanguage(AppLanguage),
+    /// Updates the global accessibility UI/text scale factor (`0.85..=1.45`) and persists it locally.
+    SetUiScaleFactor(f32),
 
     /// Toggles the left 340px `#chatSidebar` island between expanded (`340px`) and collapsed (`0px`).
     ToggleLeftSidebar,
@@ -968,4 +982,38 @@ pub enum EchoUiMessage {
     StartupNatDiagnosed(echo_net::p2p::LocalNatDiagnosis),
     /// Dismisses the startup conflicting-NAT warning modal for the current session.
     DismissNatConflictAlert,
+
+    // ---------------- LOCAL VAULT, ENCRYPTED BACKUPS & MULTI-DONOR HISTORY SYNC ----------------
+    /// Loaded the authenticated user's 256-bit account-bound backup secret from `echo-server`.
+    AccountBackupKeyLoaded(Result<AccountBackupKeyResponse, String>),
+    /// Opens an OS file dialog on the Login screen to select an `.echobackup` file to import right after sign-in.
+    PickLoginBackupFile,
+    /// Callback when the user chose (or canceled) an `.echobackup` file on the Login screen.
+    LoginBackupFilePicked(Option<PathBuf>),
+    /// Clears the queued `.echobackup` file on the Login screen.
+    ClearLoginBackupFile,
+    /// Opens an OS Save dialog in Settings -> Backups & Storage to export an encrypted `.echobackup` archive.
+    ExportEncryptedBackupRequested,
+    /// Callback carrying the user-chosen destination path for `.echobackup` export.
+    ExportBackupPathPicked(Option<PathBuf>),
+    /// Async completion result of the crash-safe `.echobackup` export.
+    ExportBackupFinished(Result<BackupExportSummary, String>),
+    /// Opens an OS Open dialog in Settings -> Backups & Storage to import an encrypted `.echobackup` archive.
+    ImportEncryptedBackupRequested,
+    /// Callback carrying the user-chosen `.echobackup` archive to import.
+    ImportBackupPathPicked(Option<PathBuf>),
+    /// Async completion result of the crash-safe atomic `.echobackup` import.
+    ImportBackupFinished(Result<BackupImportSummary, String>),
+    /// Opens `%LOCALAPPDATA%\EchoChat\vault_<user_id>` directly in Windows Explorer.
+    OpenLocalVaultFolder,
+    /// Async completion callback for Store-and-Forward delivery ACKs (`POST /api/v1/messages/ack`).
+    MessagesAckFinished(Result<AckMessagesResponse, String>),
+    /// Requests conversation history from online members of `conversacion_id` (redundant multi-donor E2EE sync).
+    RequestConversationHistory(String),
+    /// Accepts an incoming history sync offer from another member (queues as Active or Standby Failover Donor).
+    AcceptHistorySyncOffer(String),
+    /// Dismisses/ignores an incoming history sync offer locally.
+    DeclineHistorySyncOffer(String),
+    /// Cancels an active outgoing or donor history sync transfer (`request_id`).
+    CancelActiveHistorySync(String),
 }

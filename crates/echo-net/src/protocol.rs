@@ -241,6 +241,43 @@ pub struct ActiveCallRoomDto {
     pub participants: Vec<CallParticipantSummaryDto>,
 }
 
+/// Delivery failure notification emitted to the original sender when a message expired after 30 days undelivered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryFailureDto {
+    /// Failure notice primary key.
+    pub id: String,
+    /// Original undelivered message ID.
+    pub message_id: String,
+    /// Conversation ID.
+    pub conversacion_id: String,
+    /// Offline recipient user ID.
+    pub recipient_id: String,
+    /// Offline recipient display name.
+    pub recipient_name: String,
+    /// UTC timestamp when the 30-day delivery window expired.
+    pub expired_at: String,
+}
+
+/// Response returned by `POST /api/v1/messages/ack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckMessagesResponse {
+    /// Number of pending deliveries confirmed for the caller.
+    pub acknowledged: usize,
+    /// Number of messages purged from server PostgreSQL because all recipients confirmed receipt.
+    pub purged_messages: usize,
+    /// Number of encrypted media blobs physically deleted from server disk.
+    pub purged_files: usize,
+}
+
+/// Authenticated per-account 256-bit backup secret returned by `GET /api/v1/account/backup-key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountBackupKeyResponse {
+    /// Owner user ID.
+    pub user_id: String,
+    /// 64-character hex 256-bit account backup secret (never exposed unauthenticated).
+    pub backup_key_hex: String,
+}
+
 /// Full synced workspace snapshot from `GET /api/v1/sync`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshotDto {
@@ -271,6 +308,9 @@ pub struct WorkspaceSnapshotDto {
     /// Current server local date (`YYYY-MM-DD`) used for past-date calendar validation.
     #[serde(default)]
     pub server_date: String,
+    /// Unacknowledged 30-day delivery expiration notices for messages sent by the local user.
+    #[serde(default)]
+    pub errores_entrega: Vec<DeliveryFailureDto>,
 }
 
 /// Auth token + user profile response from `/auth/verify-code` (or direct legacy auth).
@@ -502,6 +542,109 @@ pub enum WsPacket {
         conversacion_id: String,
         /// Tombstone replacement label.
         tombstone_text: String,
+    },
+    /// Notifies the original author that all recipients persisted the message locally and the server purged it.
+    MessageDelivered {
+        /// Delivered message ID.
+        msg_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+    },
+    /// Notifies the original author that a pending message expired after 30 days offline and was purged undelivered.
+    MessageDeliveryExpired {
+        /// Expiration notice payload.
+        failure: DeliveryFailureDto,
+    },
+    /// Requests optional redundant conversation history from any willing online member.
+    HistorySyncRequest {
+        /// Unique session ID for this sync request.
+        request_id: String,
+        /// Target conversation or group ID.
+        conversacion_id: String,
+        /// Requester's ephemeral X25519 public key (64 hex chars).
+        requester_pubkey_hex: String,
+    },
+    /// Prompts online members of `conversacion_id` to optionally share their local history copy.
+    HistorySyncOfferPrompt {
+        /// Sync session ID.
+        request_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Requester user ID.
+        requester_id: String,
+        /// Requester display name.
+        requester_name: String,
+        /// Requester's ephemeral X25519 public key (64 hex chars).
+        requester_pubkey_hex: String,
+    },
+    /// Accepts a history sync prompt (first volunteer streams; subsequent volunteers queue for automatic failover).
+    HistorySyncAccept {
+        /// Sync session ID.
+        request_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Donor's ephemeral X25519 public key (64 hex chars).
+        donor_pubkey_hex: String,
+    },
+    /// Tells an accepting donor whether they are `"active"`, `"standby"`, or `"failover_active"`.
+    HistorySyncRoleAssigned {
+        /// Sync session ID.
+        request_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Role: `"active"`, `"standby"`, or `"failover_active"`.
+        role: String,
+        /// Requester user ID.
+        requester_id: String,
+        /// Requester display name.
+        requester_name: String,
+        /// Requester's ephemeral X25519 public key (64 hex chars).
+        requester_pubkey_hex: String,
+        /// Queue position (`0` = active, `1+` = standby position).
+        standby_position: usize,
+    },
+    /// Notifies the requester which donor is currently streaming (and whenever failover promotes a standby donor).
+    HistorySyncDonorSelected {
+        /// Sync session ID.
+        request_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Active donor user ID.
+        donor_id: String,
+        /// Active donor display name.
+        donor_name: String,
+        /// Active donor's ephemeral X25519 public key (64 hex chars).
+        donor_pubkey_hex: String,
+        /// Number of additional standby donors ready for failover.
+        standby_count: usize,
+        /// `true` when this donor took over automatically after a previous donor disconnected.
+        is_failover: bool,
+    },
+    /// End-to-end ChaCha20-Poly1305 encrypted history sync frame relayed purely in server RAM (0 disk bytes).
+    HistorySyncPayload {
+        /// Sync session ID.
+        request_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Sender user ID.
+        from_user_id: String,
+        /// Target user ID.
+        to_user_id: String,
+        /// Monotonic per-direction sequence number.
+        seq: u64,
+        /// 12-byte AEAD nonce as 24 hex chars.
+        nonce_hex: String,
+        /// Authenticated ChaCha20-Poly1305 ciphertext as hex.
+        ciphertext_hex: String,
+    },
+    /// Cancels or finishes a history sync session (if active donor cancels, server promotes next standby donor).
+    HistorySyncCancel {
+        /// Sync session ID.
+        request_id: String,
+        /// Conversation ID.
+        conversacion_id: String,
+        /// Reason (`"completed"`, `"requester_cancelled"`, `"donor_cancelled"`, `"donor_disconnected"`).
+        reason: String,
     },
     /// Real-time call moderation event (`kick`, `mute`, `unmute`, `deafen`, `undeafen`, `timeout`, `lift_timeout`).
     CallModeration {

@@ -15,15 +15,17 @@ use crate::message::EchoUiMessage;
 use crate::slide_transition::{SlideAxis, SlideTransition};
 use crate::state::{DayAvailabilityStatus, EchoUiState};
 use crate::theme::{
-    active_resonance_badge_style, amber_pill_button_style, danger_pill_button_style,
-    dark_scrollable_style, emerald_pill_button_style, floating_input_style, floating_island_style,
-    ghost_text_button_style, icon_circle_button_style, primary_pill_button_style,
-    resonance_card_style, subtle_pill_button_style, subtle_rule_style, ACCENT_CRIMSON,
-    ACCENT_EMERALD_SYNC, ACCENT_HARMONIC_AMBER, INDIGO_400, TEXT_MUTED, TEXT_PRIMARY,
+    active_resonance_badge_style, calendar_cell_free_style, calendar_cell_full_style,
+    calendar_cell_partial_style, calendar_cell_past_style, calendar_cell_selected_style,
+    danger_pill_button_style, dark_scrollable_style, emerald_pill_button_style,
+    floating_input_style, floating_island_style, ghost_text_button_style,
+    icon_circle_button_style, primary_pill_button_style, resonance_card_style,
+    subtle_pill_button_style, subtle_rule_style, ACCENT_CRIMSON, ACCENT_EMERALD_SYNC,
+    ACCENT_HARMONIC_AMBER, ACCENT_RESONANCE_CYAN, INDIGO_400, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_ZINC_500,
 };
 
-const WEEKDAY_CODES: [(&str, &str); 7] = [
+const WEEKDAY_CODES_ES: [(&str, &str); 7] = [
     ("L", "Lun"),
     ("M", "Mar"),
     ("X", "Mié"),
@@ -32,6 +34,41 @@ const WEEKDAY_CODES: [(&str, &str); 7] = [
     ("S", "Sáb"),
     ("D", "Dom"),
 ];
+
+const WEEKDAY_CODES_EN: [(&str, &str); 7] = [
+    ("L", "Mon"),
+    ("M", "Tue"),
+    ("X", "Wed"),
+    ("J", "Thu"),
+    ("V", "Fri"),
+    ("S", "Sat"),
+    ("D", "Sun"),
+];
+
+fn weekday_codes(lang: crate::i18n::AppLanguage) -> [(&'static str, &'static str); 7] {
+    match lang {
+        crate::i18n::AppLanguage::Es => WEEKDAY_CODES_ES,
+        crate::i18n::AppLanguage::En => WEEKDAY_CODES_EN,
+    }
+}
+
+fn localized_day_avail(
+    state: &EchoUiState,
+    avail: crate::state::DayAvailabilitySummary,
+) -> String {
+    match avail.status {
+        DayAvailabilityStatus::Free => state.tr("24h libres", "24h free").to_owned(),
+        DayAvailabilityStatus::Full => state.tr("Ocupado", "Busy").to_owned(),
+        DayAvailabilityStatus::Partial => {
+            let suffix = state.tr("libres", "free");
+            if avail.free_minutes >= 60 {
+                format!("{}h {suffix}", avail.free_minutes / 60)
+            } else {
+                format!("{}m {suffix}", avail.free_minutes)
+            }
+        }
+    }
+}
 
 /// Renders the 3-Module Weekly Planner, Monthly Calendar Grid & Group Availability Comparator.
 #[must_use]
@@ -103,9 +140,12 @@ fn render_planner_header(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         row![
             Icon::Calendar.view(13.0, ACCENT_EMERALD_SYNC),
             Space::with_width(6),
-            text("Calendario Personal • Solo tú puedes editarlo")
-                .size(11)
-                .color(ACCENT_EMERALD_SYNC),
+            text(state.tr(
+                "Calendario Personal • Solo tú puedes editarlo",
+                "Personal Calendar • Only you can edit"
+            ))
+            .size(11)
+            .color(ACCENT_EMERALD_SYNC),
         ]
         .align_y(Alignment::Center),
     )
@@ -117,12 +157,15 @@ fn render_planner_header(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         toggle_btn,
         Space::with_width(10),
         column![
-            text("Mi Calendario y Horarios")
+            text(state.tr("Mi Calendario y Horarios", "My Calendar & Schedules"))
                 .size(if metrics.ultra_compact_header { 15 } else { 18 })
                 .color(TEXT_PRIMARY),
-            text("Configura tus horarios y fechas ocupadas. Para contrastar disponibilidad, abre un Grupo o Contacto.")
-                .size(11)
-                .color(TEXT_MUTED),
+            text(state.tr(
+                "Configura tus horarios y fechas ocupadas. Para contrastar disponibilidad, abre un Grupo o Contacto.",
+                "Set your weekly routines and busy dates. To compare availability, open any Group or Contact."
+            ))
+            .size(11)
+            .color(TEXT_MUTED),
         ]
         .spacing(2),
     ]
@@ -147,9 +190,12 @@ fn render_module1_weekly_schedules(state: &EchoUiState) -> Element<'_, EchoUiMes
         .collect();
 
     let mut tabs_row = row![
-        text("MIS HORARIOS SEMANALES RECURRENTES:")
-            .size(11)
-            .color(INDIGO_400),
+        text(state.tr(
+            "MIS HORARIOS SEMANALES RECURRENTES:",
+            "MY RECURRING WEEKLY SCHEDULES:"
+        ))
+        .size(11)
+        .color(INDIGO_400),
         Space::with_width(6),
     ]
     .spacing(6)
@@ -186,9 +232,9 @@ fn render_module1_weekly_schedules(state: &EchoUiState) -> Element<'_, EchoUiMes
                 ),
                 Space::with_width(4),
                 text(if cal_busy {
-                    "Guardando..."
+                    state.tr("Guardando...", "Saving...")
                 } else {
-                    "Nueva Pestaña de Horario"
+                    state.tr("Nueva Pestaña de Horario", "New Schedule Tab")
                 })
                 .size(11),
             ]
@@ -203,11 +249,13 @@ fn render_module1_weekly_schedules(state: &EchoUiState) -> Element<'_, EchoUiMes
         .on_press_maybe((!cal_busy).then_some(EchoUiMessage::CreateWeeklyScheduleSubmitted)),
     );
 
-    let mut day_buttons = row![text("Días activos:").size(11).color(TEXT_MUTED)]
+    let mut day_buttons = row![text(state.tr("Días activos:", "Active days:"))
+        .size(11)
+        .color(TEXT_MUTED)]
         .spacing(5)
         .align_y(Alignment::Center);
 
-    for (code, label) in WEEKDAY_CODES {
+    for (code, label) in weekday_codes(state.language) {
         let is_on = state.horario_days_set.contains(code);
         day_buttons = day_buttons.push(
             button(text(label).size(11))
@@ -218,22 +266,25 @@ fn render_module1_weekly_schedules(state: &EchoUiState) -> Element<'_, EchoUiMes
     }
 
     let editor_row = row![
-        text("Nombre:").size(11).color(TEXT_MUTED),
-        text_input("Trabajo / Estudios...", &state.horario_name_input)
+        text(state.tr("Nombre:", "Name:")).size(11).color(TEXT_MUTED),
+        text_input(
+            state.tr("Trabajo / Estudios...", "Work / Study..."),
+            &state.horario_name_input,
+        )
             .on_input(EchoUiMessage::WeeklyScheduleNameChanged)
             .padding([6, 10])
             .size(12)
             .width(Length::Fixed(140.0))
             .style(floating_input_style),
         day_buttons.wrap(),
-        text("De:").size(11).color(TEXT_MUTED),
+        text(state.tr("De:", "From:")).size(11).color(TEXT_MUTED),
         text_input("09:30", &state.horario_start_input)
             .on_input(EchoUiMessage::WeeklyScheduleStartChanged)
             .padding([6, 8])
             .size(12)
             .width(Length::Fixed(64.0))
             .style(floating_input_style),
-        text("a:").size(11).color(TEXT_MUTED),
+        text(state.tr("a:", "to:")).size(11).color(TEXT_MUTED),
         text_input("17:30", &state.horario_end_input)
             .on_input(EchoUiMessage::WeeklyScheduleEndChanged)
             .padding([6, 8])
@@ -245,9 +296,9 @@ fn render_module1_weekly_schedules(state: &EchoUiState) -> Element<'_, EchoUiMes
                 Icon::Check.view(12.0, if cal_busy { TEXT_ZINC_500 } else { Color::WHITE }),
                 Space::with_width(4),
                 text(if cal_busy {
-                    "Guardando..."
+                    state.tr("Guardando...", "Saving...")
                 } else {
-                    "Guardar Horario"
+                    state.tr("Guardar Horario", "Save Schedule")
                 })
                 .size(11),
             ]
@@ -299,35 +350,64 @@ fn render_module2_monthly_calendar_and_busy_form(
 ) -> Element<'_, EchoUiMessage> {
     let month_title = format!(
         "{} {}",
-        spanish_month_name(state.calendar_month),
+        localized_month_name(state.language, state.calendar_month),
         state.calendar_year
     );
 
-    let metrics = state.responsive();
-    let month_nav = row![
-        text(if metrics.ultra_compact_header {
-            "CALENDARIO MENSUAL"
-        } else {
-            "CALENDARIO MENSUAL Y DÍAS OCUPADOS"
+    let legend_dot = |color: Color| {
+        container(Space::new(Length::Fixed(8.0), Length::Fixed(8.0))).style(move |_| {
+            container::Style {
+                background: Some(iced::Background::Color(color)),
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
         })
-        .size(11)
-        .color(ACCENT_HARMONIC_AMBER),
-        Space::with_width(Length::Fill),
+    };
+
+    let legend = row![
+        row![
+            legend_dot(ACCENT_EMERALD_SYNC),
+            text(state.tr("Libre", "Free")).size(10).color(TEXT_MUTED)
+        ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        row![
+            legend_dot(ACCENT_HARMONIC_AMBER),
+            text(state.tr("Parcial", "Partial")).size(10).color(TEXT_MUTED)
+        ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        row![
+            legend_dot(ACCENT_CRIMSON),
+            text(state.tr("Ocupado", "Busy")).size(10).color(TEXT_MUTED)
+        ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let month_nav = row![
         button(Icon::ChevronLeft.view(14.0, TEXT_PRIMARY))
-            .padding([4, 8])
+            .padding([5, 9])
             .style(subtle_pill_button_style(false))
             .on_press(EchoUiMessage::NavigateCalendarMonth(-1)),
-        container(text(month_title).size(13).color(TEXT_PRIMARY)).padding([2, 10]),
+        container(text(month_title).size(15).color(TEXT_PRIMARY)).padding([2, 10]),
         button(Icon::ChevronRight.view(14.0, TEXT_PRIMARY))
-            .padding([4, 8])
+            .padding([5, 9])
             .style(subtle_pill_button_style(false))
             .on_press(EchoUiMessage::NavigateCalendarMonth(1)),
+        Space::with_width(Length::Fill),
+        legend,
     ]
     .spacing(6)
     .align_y(Alignment::Center);
 
     let mut weekday_header = row![].spacing(6);
-    for (_, wname) in WEEKDAY_CODES {
+    for (_, wname) in weekday_codes(state.language) {
         weekday_header = weekday_header.push(
             container(text(wname).size(11).color(TEXT_ZINC_500))
                 .width(Length::FillPortion(1))
@@ -378,9 +458,9 @@ fn render_module2_monthly_calendar_and_busy_form(
     // Specific Busy Date / Range Form
     let all_day_btn = button(
         text(if state.busy_all_day {
-            "Todo el día: SÍ"
+            state.tr("Todo el día: SÍ", "All day: YES")
         } else {
-            "Todo el día: NO"
+            state.tr("Todo el día: NO", "All day: NO")
         })
         .size(11),
     )
@@ -388,21 +468,30 @@ fn render_module2_monthly_calendar_and_busy_form(
     .style(subtle_pill_button_style(state.busy_all_day))
     .on_press(EchoUiMessage::ToggleBusyAllDay);
 
-    let start_in = text_input("Inicio (YYYY-MM-DD HH:MM)", &state.busy_start_input)
+    let start_in = text_input(
+        state.tr("Inicio (YYYY-MM-DD HH:MM)", "Start (YYYY-MM-DD HH:MM)"),
+        &state.busy_start_input,
+    )
         .on_input(EchoUiMessage::BusyStartChanged)
         .padding([6, 9])
         .size(11)
         .width(Length::FillPortion(2))
         .style(floating_input_style);
 
-    let end_in = text_input("Fin (YYYY-MM-DD HH:MM)", &state.busy_end_input)
+    let end_in = text_input(
+        state.tr("Fin (YYYY-MM-DD HH:MM)", "End (YYYY-MM-DD HH:MM)"),
+        &state.busy_end_input,
+    )
         .on_input(EchoUiMessage::BusyEndChanged)
         .padding([6, 9])
         .size(11)
         .width(Length::FillPortion(2))
         .style(floating_input_style);
 
-    let reason_in = text_input("Motivo (Viaje, Médico...)", &state.busy_reason_input)
+    let reason_in = text_input(
+        state.tr("Motivo (Viaje, Médico...)", "Reason (Trip, Doctor...)"),
+        &state.busy_reason_input,
+    )
         .on_input(EchoUiMessage::BusyReasonChanged)
         .on_submit(EchoUiMessage::AddBusyDateSubmitted)
         .padding([6, 9])
@@ -431,13 +520,13 @@ fn render_module2_monthly_calendar_and_busy_form(
     let in_flight = state.calendar_mutation_in_flight;
     let disable_occupy = block_add_past || in_flight || conflict_reason.is_some();
     let occupy_label = if in_flight {
-        "Guardando..."
+        state.tr("Guardando...", "Saving...")
     } else if block_add_past {
-        "Día pasado"
+        state.tr("Día pasado", "Past day")
     } else if conflict_reason.is_some() {
-        "Ya ocupado"
+        state.tr("Ya ocupado", "Already busy")
     } else {
-        "Ocupar"
+        state.tr("Ocupar", "Mark busy")
     };
 
     let occupy_btn = button(
@@ -565,12 +654,12 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
         if compact {
             "—".to_owned()
         } else {
-            "Pasado".to_owned()
+            state.tr("Pasado", "Past").to_owned()
         }
     } else if compact {
         avail.compact_label()
     } else {
-        avail.full_label()
+        localized_day_avail(state, avail)
     };
 
     let status_color = if is_past {
@@ -584,14 +673,14 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
     };
 
     let cell_style = if is_selected {
-        primary_pill_button_style
+        calendar_cell_selected_style
     } else if is_past {
-        subtle_pill_button_style_fn
+        calendar_cell_past_style
     } else {
         match avail.status {
-            DayAvailabilityStatus::Free => emerald_pill_button_style,
-            DayAvailabilityStatus::Partial => amber_pill_button_style,
-            DayAvailabilityStatus::Full => danger_pill_button_style,
+            DayAvailabilityStatus::Free => calendar_cell_free_style,
+            DayAvailabilityStatus::Partial => calendar_cell_partial_style,
+            DayAvailabilityStatus::Full => calendar_cell_full_style,
         }
     };
 
@@ -617,15 +706,16 @@ fn render_calendar_day_cell(state: &EchoUiState, day: u32) -> Element<'_, EchoUi
                 },
             ]
             .align_y(Alignment::Center),
-            text(status_text).size(9).color(if is_selected {
-                Color::WHITE
+            Space::with_height(Length::Fixed(6.0)),
+            text(status_text).size(10).color(if is_selected {
+                Color::from_rgb(0.878, 0.906, 1.0)
             } else {
                 status_color
             }),
         ]
         .spacing(2),
     )
-    .padding([6, 8])
+    .padding([9, 10])
     .width(Length::FillPortion(1))
     .style(cell_style)
     .on_press(EchoUiMessage::SelectCalendarDay(day))
@@ -663,18 +753,24 @@ fn render_module3_hourly_group_breakdown(
     .is_some_and(|d| d < state.server_today);
 
     let header = column![
-        text("EVENTOS DEL DÍA SELECCIONADO")
-            .size(11)
-            .color(badge_color),
+        text(state.tr(
+            "EVENTOS DEL DÍA SELECCIONADO",
+            "SELECTED DAY EVENTS"
+        ))
+        .size(11)
+        .color(badge_color),
         row![
             text(format!(
-                "Día {:02}/{:02}/{} ({day_code})",
-                state.selected_calendar_day, state.calendar_month, state.calendar_year,
+                "{} {:02}/{:02}/{} ({day_code})",
+                state.tr("Día", "Day"),
+                state.selected_calendar_day,
+                state.calendar_month,
+                state.calendar_year,
             ))
             .size(14)
             .color(TEXT_PRIMARY),
             Space::with_width(Length::Fill),
-            container(text(avail.full_label()).size(10).color(badge_color))
+            container(text(localized_day_avail(state, avail)).size(10).color(badge_color))
                 .padding([3, 8])
                 .clip(true)
                 .style(active_resonance_badge_style),
@@ -687,9 +783,10 @@ fn render_module3_hourly_group_breakdown(
     if is_past {
         events_col = events_col.push(
             container(
-                text(
+                text(state.tr(
                     "Fecha pasada · No se pueden añadir nuevos eventos, pero puedes eliminar los existentes.",
-                )
+                    "Past date · New events cannot be added, though you can still remove existing ones.",
+                ))
                 .size(11)
                 .color(TEXT_ZINC_500),
             )
@@ -704,44 +801,68 @@ fn render_module3_hourly_group_breakdown(
         events_col = events_col.push(
             container(
                 column![
-                    Icon::Calendar.view(24.0, TEXT_ZINC_500),
-                    text("No hay eventos para este día.")
+                    text(state.tr("★ Día totalmente libre", "★ Completely free day"))
                         .size(13)
-                        .color(TEXT_PRIMARY),
-                    text("Tienes las 24 horas libres.")
-                        .size(11)
-                        .color(ACCENT_EMERALD_SYNC),
+                        .color(ACCENT_RESONANCE_CYAN),
+                    text(state.tr(
+                        "No tienes eventos ni horarios recurrentes activos este día. ¡24 horas disponibles!",
+                        "You have no busy blocks or weekly routines active on this day. Full 24 hours available!"
+                    ))
+                    .size(11)
+                    .color(TEXT_MUTED),
                 ]
-                .spacing(6)
-                .align_x(Alignment::Center),
+                .spacing(5),
             )
-            .padding([28, 16])
+            .padding([13, 14])
             .width(Length::Fill)
-            .align_x(Alignment::Center)
             .clip(true)
-            .style(resonance_card_style),
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgb(0.075, 0.106, 0.149))),
+                border: iced::Border {
+                    color: Color::from_rgb(0.133, 0.267, 0.400),
+                    width: 1.0,
+                    radius: 14.0.into(),
+                },
+                ..Default::default()
+            }),
         );
     } else {
         for ev in day_events {
+            let accent = if ev.is_recurring {
+                ACCENT_HARMONIC_AMBER
+            } else if avail.status == DayAvailabilityStatus::Full {
+                ACCENT_CRIMSON
+            } else {
+                ACCENT_HARMONIC_AMBER
+            };
+            let accent_bar = container(Space::new(Length::Fixed(4.0), Length::Fixed(34.0)))
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(accent)),
+                    border: iced::Border {
+                        radius: 999.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            let tag_label = if ev.is_recurring {
+                state.tr("Recurrente", "Recurring")
+            } else if avail.status == DayAvailabilityStatus::Full {
+                state.tr("Ocupado", "Busy")
+            } else {
+                state.tr("Evento", "Event")
+            };
+            let tag_pill = container(text(tag_label).size(10).color(accent))
+                .padding([3, 9])
+                .clip(true)
+                .style(active_resonance_badge_style);
+
             let mut card_row = row![
+                accent_bar,
+                Space::with_width(10),
                 column![
+                    text(ev.title).size(13).color(TEXT_PRIMARY),
                     row![
-                        text(ev.title).size(13).color(TEXT_PRIMARY),
-                        Space::with_width(8),
-                        if ev.is_recurring {
-                            Element::from(
-                                container(text("Recurrente").size(9).color(INDIGO_400))
-                                    .padding([2, 6])
-                                    .clip(true)
-                                    .style(active_resonance_badge_style),
-                            )
-                        } else {
-                            Space::with_width(0).into()
-                        },
-                    ]
-                    .align_y(Alignment::Center),
-                    row![
-                        Icon::Clock.view(11.0, ACCENT_HARMONIC_AMBER),
+                        Icon::Clock.view(11.0, accent),
                         Space::with_width(5),
                         text(ev.time_range).size(11).color(TEXT_MUTED),
                     ]
@@ -749,12 +870,13 @@ fn render_module3_hourly_group_breakdown(
                 ]
                 .spacing(3),
                 Space::with_width(Length::Fill),
+                tag_pill,
             ]
             .align_y(Alignment::Center);
 
             if let Some(busy_id) = ev.busy_id {
                 let cal_busy = state.calendar_mutation_in_flight;
-                card_row = card_row.push(
+                card_row = card_row.push(Space::with_width(6)).push(
                     button(Icon::Trash.view(
                         13.0,
                         if cal_busy {
@@ -778,7 +900,17 @@ fn render_module3_hourly_group_breakdown(
                     .padding([10, 12])
                     .width(Length::Fill)
                     .clip(true)
-                    .style(resonance_card_style),
+                    .style(|_| container::Style {
+                        background: Some(iced::Background::Color(Color::from_rgb(
+                            0.071, 0.071, 0.086,
+                        ))),
+                        border: iced::Border {
+                            color: Color::from_rgb(0.145, 0.145, 0.188),
+                            width: 1.0,
+                            radius: 14.0.into(),
+                        },
+                        ..Default::default()
+                    }),
             );
         }
     }
@@ -812,21 +944,38 @@ fn render_module3_hourly_group_breakdown(
     .into()
 }
 
-const fn spanish_month_name(month: u32) -> &'static str {
-    match month {
-        1 => "Enero",
-        2 => "Febrero",
-        3 => "Marzo",
-        4 => "Abril",
-        5 => "Mayo",
-        6 => "Junio",
-        7 => "Julio",
-        8 => "Agosto",
-        9 => "Septiembre",
-        10 => "Octubre",
-        11 => "Noviembre",
-        12 => "Diciembre",
-        _ => "Mes",
+const fn localized_month_name(lang: crate::i18n::AppLanguage, month: u32) -> &'static str {
+    match lang {
+        crate::i18n::AppLanguage::Es => match month {
+            1 => "Enero",
+            2 => "Febrero",
+            3 => "Marzo",
+            4 => "Abril",
+            5 => "Mayo",
+            6 => "Junio",
+            7 => "Julio",
+            8 => "Agosto",
+            9 => "Septiembre",
+            10 => "Octubre",
+            11 => "Noviembre",
+            12 => "Diciembre",
+            _ => "Mes",
+        },
+        crate::i18n::AppLanguage::En => match month {
+            1 => "January",
+            2 => "February",
+            3 => "March",
+            4 => "April",
+            5 => "May",
+            6 => "June",
+            7 => "July",
+            8 => "August",
+            9 => "September",
+            10 => "October",
+            11 => "November",
+            12 => "December",
+            _ => "Month",
+        },
     }
 }
 

@@ -236,11 +236,18 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         .iter()
         .find(|c| c.id == call_conv_id)
         .or_else(|| state.active_conversacion());
-    let conv_title = call_conv.map_or("Sala de Llamada", |c| c.titulo.as_str());
+    let conv_title = call_conv.map_or_else(
+        || state.tr("Sala de Llamada", "Call Room"),
+        |c| c.titulo.as_str(),
+    );
     let conv_photo = call_conv.and_then(|c| c.url_foto.as_deref());
     let is_call_live = matches!(state.call_phase, CallSessionPhase::Active { .. });
     let duration_label = if is_call_live && state.spatial_avatars.len() <= 1 {
-        format!("{} · Esperando participantes", state.call_duration_label())
+        format!(
+            "{} · {}",
+            state.call_duration_label(),
+            state.tr("Esperando participantes", "Waiting for participants")
+        )
     } else {
         state.call_duration_label()
     };
@@ -354,7 +361,8 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
                 Icon::Clock.view(12.0, ACCENT_CRIMSON),
                 Space::with_width(5),
                 text(format!(
-                    "Expulsado · {}",
+                    "{} · {}",
+                    state.tr("Expulsado", "Timed out"),
                     EchoUiState::format_countdown(rem_secs)
                 ))
                 .size(11)
@@ -372,9 +380,13 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     // Live 6-second anti-spam countdown pill when user modifies live stream settings (FPS/bitrate/res/codec)
     if let Some(rem_secs) = state.pending_screen_reconfig_remaining_secs() {
         let label = if rem_secs > 0 {
-            format!("Aplicando cambios en {rem_secs} s...")
+            if state.language == crate::i18n::AppLanguage::Es {
+                format!("Aplicando cambios en {rem_secs} s...")
+            } else {
+                format!("Applying changes in {rem_secs}s...")
+            }
         } else {
-            "Aplicando cambios...".to_owned()
+            state.tr("Aplicando cambios...", "Applying changes...").to_owned()
         };
         let reconfig_pill = container(
             row![
@@ -497,9 +509,9 @@ fn render_call_top_bar(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
                     ),
                     Space::with_width(6),
                     text(if state.spatial_panel_open {
-                        "Ocultar 3D"
+                        state.tr("Ocultar 3D", "Hide 3D")
                     } else {
-                        "Sala 3D"
+                        state.tr("Sala 3D", "3D Room")
                     })
                     .size(12),
                 ]
@@ -1437,6 +1449,7 @@ fn render_3d_spatial_side_panel(state: &EchoUiState) -> Element<'_, EchoUiMessag
     let radar_canvas = Canvas::new(AcousticRadarProgram {
         avatars: &state.spatial_avatars,
         local_user_id: &state.local_user.id,
+        speaking_levels: &state.speaking_levels,
     })
     .width(Length::Fill)
     .height(Length::Fill);
@@ -1458,7 +1471,7 @@ fn render_3d_spatial_side_panel(state: &EchoUiState) -> Element<'_, EchoUiMessag
             .padding([4, 9])
             .style(subtle_pill_button_style(false))
             .on_press(EchoUiMessage::NudgeSpatialAvatar { dx: 0.0, dz: 0.8 }),
-        button(text("Centrar").size(11))
+        button(text(state.tr("Centrar", "Center")).size(11))
             .padding([4, 10])
             .style(subtle_pill_button_style(false))
             .on_press(EchoUiMessage::MoveSpatialAvatarTo { x: 0.0, z: 0.0 }),
@@ -1478,7 +1491,10 @@ fn render_3d_spatial_side_panel(state: &EchoUiState) -> Element<'_, EchoUiMessag
     let cues = state.compute_active_binaural_cues();
     let has_remote_peers = !cues.is_empty();
 
-    let subtle_hint = text("Arrastra tu punto azul para posicionar tu escucha espacial 3D")
+    let subtle_hint = text(state.tr(
+        "Arrastra tu punto azul para posicionar tu escucha espacial 3D",
+        "Drag your blue dot to position your 3D spatial listening point"
+    ))
         .size(10)
         .color(Color::from_rgba(0.68, 0.70, 0.78, 0.55));
 
@@ -1606,7 +1622,7 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     // --- GROUP A: RETRANSMISIÓN (with Screen Share button moved right here!) ---
     let mut broadcast_header = row![
         Icon::ScreenShare.view(13.0, ACCENT_RESONANCE_CYAN),
-        text("Retransmisión").size(11).color(TEXT_MUTED),
+        text(state.tr("Retransmisión", "Screen Share")).size(11).color(TEXT_MUTED),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -1691,7 +1707,7 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         screen_btn,
         styled_dock_dropdown_trigger(
             state.call_dd_btn_ids[0].clone(),
-            "Códec",
+            state.tr("Códec", "Codec"),
             &cfg.codec_preferido,
             Icon::Sliders,
             ACCENT_RESONANCE_CYAN,
@@ -1700,7 +1716,7 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
         ),
         styled_dock_dropdown_trigger(
             state.call_dd_btn_ids[1].clone(),
-            "Resolución",
+            state.tr("Resolución", "Resolution"),
             &format!("{}×{}", cfg.res_captura_ancho, cfg.res_captura_alto),
             Icon::Maximize,
             INDIGO_400,
@@ -1755,11 +1771,17 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     let mic_label = state
         .selected_microphone
         .as_deref()
-        .map_or_else(|| "Predeterminado".to_owned(), |n| truncate_label(n, 16));
+        .map_or_else(
+            || state.tr("Predeterminado", "Default").to_owned(),
+            |n| truncate_label(n, 16),
+        );
     let out_label = state
         .selected_audio_output
         .as_deref()
-        .map_or_else(|| "Predeterminado".to_owned(), |n| truncate_label(n, 16));
+        .map_or_else(
+            || state.tr("Predeterminado", "Default").to_owned(),
+            |n| truncate_label(n, 16),
+        );
     let (in_sr, in_bits) = state.active_input_audio_fmt;
     let in_kbps = (u64::from(in_sr) * u64::from(in_bits)) / 1024;
     let (out_sr, out_bits) = state.active_output_audio_fmt;
@@ -1784,7 +1806,7 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
                 row![
                     styled_dock_dropdown_trigger(
                         state.call_dd_btn_ids[4].clone(),
-                        &format!("Micrófono · {in_kbps} kbps"),
+                        &format!("{} · {in_kbps} kbps", state.tr("Micrófono", "Microphone")),
                         &mic_label,
                         Icon::Mic,
                         ACCENT_EMERALD_SYNC,
@@ -1793,7 +1815,12 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
                     ),
                     styled_dock_dropdown_trigger(
                         state.call_dd_btn_ids[5].clone(),
-                        &format!("Salida · {} · {}b", format_khz(out_sr), out_bits),
+                        &format!(
+                            "{} · {} · {}b",
+                            state.tr("Salida", "Output"),
+                            format_khz(out_sr),
+                            out_bits
+                        ),
                         &out_label,
                         Icon::Volume,
                         INDIGO_400,
@@ -1817,14 +1844,17 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
     let cam_label = state
         .selected_webcam
         .and_then(|idx| state.available_webcams.iter().find(|c| c.index == idx))
-        .map_or_else(|| "Sin cámara".to_owned(), |c| truncate_label(&c.name, 16));
+        .map_or_else(
+            || state.tr("Sin cámara", "No camera").to_owned(),
+            |c| truncate_label(&c.name, 16),
+        );
 
     let camera_group = container(
         column![
             container(
                 row![
                     Icon::Video.view(13.0, ACCENT_RESONANCE_CYAN),
-                    text("Cámara").size(11).color(TEXT_MUTED),
+                    text(state.tr("Cámara", "Camera")).size(11).color(TEXT_MUTED),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -1833,7 +1863,7 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
             .align_y(Alignment::Center),
             container(styled_dock_dropdown_trigger(
                 state.call_dd_btn_ids[6].clone(),
-                "Dispositivo",
+                state.tr("Dispositivo", "Device"),
                 &cam_label,
                 Icon::Video,
                 ACCENT_RESONANCE_CYAN,
@@ -1898,7 +1928,7 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
             row![
                 Icon::PhoneOff.view(16.0, ACCENT_CRIMSON),
                 Space::with_width(6),
-                text("Colgar").size(12).color(ACCENT_CRIMSON),
+                text(state.tr("Colgar", "Leave")).size(12).color(ACCENT_CRIMSON),
             ]
             .align_y(Alignment::Center),
         )
@@ -1914,7 +1944,9 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
             row![
                 Icon::Phone.view(16.0, ACCENT_EMERALD_SYNC),
                 Space::with_width(6),
-                text("Unirse").size(12).color(ACCENT_EMERALD_SYNC),
+                text(state.tr("Unirse", "Join"))
+                    .size(12)
+                    .color(ACCENT_EMERALD_SYNC),
             ]
             .align_y(Alignment::Center),
         )
@@ -1929,7 +1961,9 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
             row![
                 Icon::Phone.view(16.0, ACCENT_EMERALD_SYNC),
                 Space::with_width(6),
-                text("Llamar").size(12).color(ACCENT_EMERALD_SYNC),
+                text(state.tr("Llamar", "Call"))
+                    .size(12)
+                    .color(ACCENT_EMERALD_SYNC),
             ]
             .align_y(Alignment::Center),
         )
@@ -1944,7 +1978,7 @@ fn render_call_bottom_dock(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
             container(
                 row![
                     Icon::Phone.view(12.0, TEXT_MUTED),
-                    text("Controles").size(11).color(TEXT_MUTED),
+                    text(state.tr("Controles", "Controls")).size(11).color(TEXT_MUTED),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -3005,6 +3039,7 @@ impl canvas::Program<EchoUiMessage> for RoundedTileCornerMaskCanvas {
 struct AcousticRadarProgram<'a> {
     avatars: &'a [SpatialAvatarNode],
     local_user_id: &'a str,
+    speaking_levels: &'a std::collections::HashMap<String, f32>,
 }
 
 impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
@@ -3062,12 +3097,29 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+
+        // Crisp dark inner studio radar panel (`#101014` + `#23232c` rounded hairline border)
+        let bg_rect = Rectangle {
+            x: 0.5,
+            y: 0.5,
+            width: (bounds.width - 1.0).max(1.0),
+            height: (bounds.height - 1.0).max(1.0),
+        };
+        let bg_path = rounded_rect_path(bg_rect, 14.0);
+        frame.fill(&bg_path, Color::from_rgb(0.063, 0.063, 0.078));
+        frame.stroke(
+            &bg_path,
+            Stroke::default()
+                .with_width(1.0)
+                .with_color(Color::from_rgb(0.137, 0.137, 0.173)),
+        );
+
         let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
-        // Independent horizontal & vertical scales so [-7.5, +7.5] reaches ALL 4 edges cleanly (zero dead side margins!)
-        let pad = 14.0_f32;
+        // Independent horizontal & vertical scales so [-7.5, +7.5] reaches ALL 4 edges cleanly
+        let pad = 20.0_f32;
         let scale_x = (bounds.width * 0.5 - pad).max(1.0) / 7.5;
         let scale_z = (bounds.height * 0.5 - pad).max(1.0) / 7.5;
-        let max_r = bounds.width.min(bounds.height) * 0.42;
+        let max_r = (bounds.width.min(bounds.height) * 0.44).max(36.0);
 
         let local_world = self
             .avatars
@@ -3080,99 +3132,206 @@ impl canvas::Program<EchoUiMessage> for AcousticRadarProgram<'_> {
             local_world.z.mul_add(scale_z, center.y),
         );
 
+        // Subtle cardinal crosshairs centered on the listener
+        let axis_color = Color::from_rgba(1.0, 1.0, 1.0, 0.055);
+        frame.stroke(
+            &Path::line(
+                Point::new(local_pt.x, 12.0),
+                Point::new(local_pt.x, (bounds.height - 12.0).max(12.0)),
+            ),
+            Stroke::default().with_width(1.0).with_color(axis_color),
+        );
+        frame.stroke(
+            &Path::line(
+                Point::new(14.0, local_pt.y),
+                Point::new((bounds.width - 14.0).max(14.0), local_pt.y),
+            ),
+            Stroke::default().with_width(1.0).with_color(axis_color),
+        );
+
+        // 3 concentric range rings
         for ring in 1..=3 {
             #[allow(clippy::cast_precision_loss)]
             let r = max_r * (ring as f32 / 3.0);
             let circle = Path::circle(local_pt, r);
             frame.stroke(
                 &circle,
-                Stroke::default()
-                    .with_width(1.0)
-                    .with_color(Color::from_rgba(0.39, 0.40, 0.95, 0.18)),
+                Stroke::default().with_width(1.0).with_color(if ring == 2 {
+                    Color::from_rgba(0.506, 0.549, 0.973, 0.16)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.085)
+                }),
             );
         }
 
-        let pov_ring = Path::circle(local_pt, 26.0);
-        frame.stroke(
-            &pov_ring,
-            Stroke::default()
-                .with_width(1.5)
-                .with_color(ACCENT_RESONANCE_CYAN),
-        );
-        frame.fill_text(CanvasText {
-            content: "L".to_owned(),
-            position: Point::new(local_pt.x - 35.0, local_pt.y - 6.0),
-            color: ACCENT_RESONANCE_CYAN,
-            size: 11.0.into(),
-            ..CanvasText::default()
-        });
-        frame.fill_text(CanvasText {
-            content: "R".to_owned(),
-            position: Point::new(local_pt.x + 28.0, local_pt.y - 6.0),
-            color: ACCENT_RESONANCE_CYAN,
-            size: 11.0.into(),
-            ..CanvasText::default()
-        });
+        // Layered soft cyan directional listening cone pointing forward (-Y)
+        let cone_half_angle = 0.56_f32; // ~32 deg each side
+        let cone_max_r = max_r * 0.96;
+        let cone_layers = 6_usize;
+        for layer in (1..=cone_layers).rev() {
+            #[allow(clippy::cast_precision_loss)]
+            let frac = layer as f32 / cone_layers as f32;
+            let r = cone_max_r * frac;
+            let alpha = 0.055 * (1.15 - frac * 0.72);
+            let cone = Path::new(|b| {
+                b.move_to(local_pt);
+                let steps = 16_usize;
+                for s in 0..=steps {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = s as f32 / steps as f32;
+                    let ang = -std::f32::consts::FRAC_PI_2 - cone_half_angle
+                        + t * (2.0 * cone_half_angle);
+                    b.line_to(Point::new(
+                        local_pt.x + ang.cos() * r,
+                        local_pt.y + ang.sin() * r,
+                    ));
+                }
+                b.close();
+            });
+            frame.fill(&cone, Color::from_rgba(0.220, 0.741, 0.973, alpha));
+        }
 
-        for avatar in self.avatars {
+        // Remote participants with speaking wave rings, colored badges, initials & distance labels
+        let palette = [
+            Color::from_rgb(0.576, 0.200, 0.918), // purple
+            Color::from_rgb(0.020, 0.588, 0.412), // emerald
+            Color::from_rgb(0.882, 0.114, 0.282), // rose
+            Color::from_rgb(0.008, 0.518, 0.780), // sky
+            Color::from_rgb(0.851, 0.467, 0.024), // amber
+        ];
+
+        for (idx, avatar) in self.avatars.iter().enumerate() {
+            if avatar.user_id == self.local_user_id {
+                continue;
+            }
             let pt = Point::new(
                 avatar.position.x.mul_add(scale_x, center.x),
                 avatar.position.z.mul_add(scale_z, center.y),
             );
-            let is_local = avatar.user_id == self.local_user_id;
-            if !is_local {
-                let line = Path::line(local_pt, pt);
-                frame.stroke(
-                    &line,
-                    Stroke::default()
-                        .with_width(1.5)
-                        .with_color(Color::from_rgba(0.220, 0.741, 0.973, 0.35)),
-                );
+            let speaking = self
+                .speaking_levels
+                .get(&avatar.user_id)
+                .copied()
+                .unwrap_or(0.0)
+                > 0.08;
 
-                let dx = avatar.position.x - local_world.x;
-                let dz = avatar.position.z - local_world.z;
-                let dist = dx.hypot(dz);
-                frame.fill_text(CanvasText {
-                    content: format!("{} ({dist:.1}m)", avatar.nombre),
-                    position: Point::new(pt.x - 32.0, pt.y + 15.0),
-                    color: TEXT_PRIMARY,
-                    size: 11.0.into(),
-                    ..CanvasText::default()
-                });
-            } else {
-                frame.fill_text(CanvasText {
-                    content: "TÚ".to_owned(),
-                    position: Point::new(pt.x, pt.y - 36.0),
-                    color: INDIGO_400,
-                    size: 11.0.into(),
-                    horizontal_alignment: iced::alignment::Horizontal::Center,
-                    ..CanvasText::default()
-                });
+            if speaking {
+                for (r_wave, alpha) in [(25.0_f32, 0.42_f32), (35.0_f32, 0.18_f32)] {
+                    frame.stroke(
+                        &Path::circle(pt, r_wave),
+                        Stroke::default()
+                            .with_width(1.4)
+                            .with_color(Color::from_rgba(0.063, 0.725, 0.506, alpha)),
+                    );
+                }
             }
 
-            let wave = Path::circle(pt, if is_local { 19.0 } else { 14.0 });
-            frame.fill(
-                &wave,
-                if is_local {
-                    Color::from_rgba(0.388, 0.400, 0.945, 0.28)
-                } else {
-                    Color::from_rgba(0.063, 0.725, 0.506, 0.22)
-                },
+            let fill_col = parse_radar_hex_color(&avatar.color_hex)
+                .unwrap_or(palette[idx % palette.len()]);
+            let node = Path::circle(pt, 15.5);
+            frame.fill(&node, fill_col);
+            frame.stroke(
+                &node,
+                Stroke::default()
+                    .with_width(if speaking { 2.4 } else { 1.5 })
+                    .with_color(if speaking {
+                        ACCENT_EMERALD_SYNC
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.34)
+                    }),
             );
 
-            let dot = Path::circle(pt, if is_local { 9.0 } else { 7.5 });
-            frame.fill(
-                &dot,
-                if is_local {
-                    AURA_INDIGO
-                } else {
-                    ACCENT_EMERALD_SYNC
-                },
-            );
+            let initial = avatar
+                .nombre
+                .trim()
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            frame.fill_text(CanvasText {
+                content: initial,
+                position: Point::new(pt.x, pt.y - 6.5),
+                color: Color::WHITE,
+                size: 11.5.into(),
+                horizontal_alignment: iced::alignment::Horizontal::Center,
+                ..CanvasText::default()
+            });
+
+            let dx = avatar.position.x - local_world.x;
+            let dz = avatar.position.z - local_world.z;
+            let dist = dx.hypot(dz);
+            let short_name: String = avatar.nombre.chars().take(12).collect();
+            frame.fill_text(CanvasText {
+                content: format!("{short_name} · {dist:.1}m"),
+                position: Point::new(pt.x, pt.y + 19.0),
+                color: if speaking { TEXT_PRIMARY } else { TEXT_MUTED },
+                size: 10.5.into(),
+                horizontal_alignment: iced::alignment::Horizontal::Center,
+                ..CanvasText::default()
+            });
         }
+
+        // Local listener ("TÚ") node with crisp cyan ring + forward direction pointer triangle
+        let pointer = Path::new(|b| {
+            b.move_to(Point::new(local_pt.x, local_pt.y - 26.0));
+            b.line_to(Point::new(local_pt.x - 5.5, local_pt.y - 17.5));
+            b.line_to(Point::new(local_pt.x + 5.5, local_pt.y - 17.5));
+            b.close();
+        });
+        frame.fill(&pointer, ACCENT_RESONANCE_CYAN);
+
+        let local_glow = Path::circle(local_pt, 21.0);
+        frame.fill(&local_glow, Color::from_rgba(0.220, 0.741, 0.973, 0.14));
+
+        let local_node = Path::circle(local_pt, 15.5);
+        frame.fill(&local_node, Color::from_rgb(0.145, 0.388, 0.922));
+        frame.stroke(
+            &local_node,
+            Stroke::default()
+                .with_width(2.4)
+                .with_color(ACCENT_RESONANCE_CYAN),
+        );
+        frame.fill_text(CanvasText {
+            content: "TÚ".to_owned(),
+            position: Point::new(local_pt.x, local_pt.y - 6.0),
+            color: Color::WHITE,
+            size: 10.5.into(),
+            horizontal_alignment: iced::alignment::Horizontal::Center,
+            ..CanvasText::default()
+        });
+        frame.fill_text(CanvasText {
+            content: "L".to_owned(),
+            position: Point::new(local_pt.x - 28.0, local_pt.y - 5.5),
+            color: Color::from_rgba(0.220, 0.741, 0.973, 0.75),
+            size: 9.5.into(),
+            ..CanvasText::default()
+        });
+        frame.fill_text(CanvasText {
+            content: "R".to_owned(),
+            position: Point::new(local_pt.x + 22.0, local_pt.y - 5.5),
+            color: Color::from_rgba(0.220, 0.741, 0.973, 0.75),
+            size: 9.5.into(),
+            ..CanvasText::default()
+        });
 
         vec![frame.into_geometry()]
     }
+}
+
+fn parse_radar_hex_color(raw: &str) -> Option<Color> {
+    let hex = raw.trim().strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color::from_rgb(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    ))
 }
 
 // =============================================================================
@@ -3378,7 +3537,9 @@ pub fn render_stream_stats_overlay<'a>(
         row![
             Icon::Sliders.view(12.0, ACCENT_RESONANCE_CYAN),
             Space::with_width(6),
-            text("Estadísticas técnicas").size(12).color(Color::WHITE),
+            text(state.tr("Estadísticas técnicas", "Technical Stats"))
+                .size(12)
+                .color(Color::WHITE),
             Space::with_width(Length::Fill),
             button(
                 container(Icon::Close.view(12.0, TEXT_PRIMARY))
@@ -3411,30 +3572,30 @@ pub fn render_stream_stats_overlay<'a>(
         };
         body = body
             .push(Space::with_height(2))
-            .push(text("EMISIÓN (TU PANTALLA)").size(10).color(ACCENT_RESONANCE_CYAN))
-            .push(stat_line("Motor", truncate_label(&t.backend_label, 34), TEXT_PRIMARY))
+            .push(text(state.tr("EMISIÓN (TU PANTALLA)", "OUTBOUND (YOUR SCREEN)")).size(10).color(ACCENT_RESONANCE_CYAN))
+            .push(stat_line(state.tr("Motor", "Engine"), truncate_label(&t.backend_label, 34), TEXT_PRIMARY))
             .push(stat_line(
-                "Resolución exacta",
+                state.tr("Resolución exacta", "Exact resolution"),
                 format!("{}×{}", t.encoded_width, t.encoded_height),
                 Color::WHITE,
             ))
             .push(stat_line(
-                "FPS captura / codif.",
+                state.tr("FPS captura / codif.", "Capture / encode FPS"),
                 format!("{} / {} FPS", t.capture_fps, t.encoded_fps),
                 ACCENT_EMERALD_SYNC,
             ))
             .push(stat_line(
-                "Codificación media",
+                state.tr("Codificación media", "Avg encode time"),
                 format!("{:.2} ms", t.avg_encode_ms),
                 enc_color,
             ))
             .push(stat_line(
-                "Bitrate actual / pico",
+                state.tr("Bitrate actual / pico", "Current / peak bitrate"),
                 format!("{:.1} / {:.1} Mbps", net.tx_bitrate_mbps, net.tx_peak_bitrate_mbps),
                 Color::WHITE,
             ))
             .push(stat_line(
-                "NACK reenv. / PLI rec.",
+                state.tr("NACK reenv. / PLI rec.", "NACK resend / PLI rx"),
                 format!("{} / {}", net.tx_nack_retransmits, net.tx_plis_received),
                 TEXT_PRIMARY,
             ));
@@ -3482,35 +3643,35 @@ pub fn render_stream_stats_overlay<'a>(
         };
         body = body
             .push(Space::with_height(4))
-            .push(text("RECEPCIÓN (STREAM REMOTO)").size(10).color(INDIGO_400))
+            .push(text(state.tr("RECEPCIÓN (STREAM REMOTO)", "INBOUND (REMOTE STREAM)")).size(10).color(INDIGO_400))
             .push(stat_line(
-                "Ruta P2P",
+                state.tr("Ruta P2P", "P2P route"),
                 route_status.display_label().to_owned(),
                 route_color,
             ))
             .push(stat_line(
-                "Códec / Resolución",
+                state.tr("Códec / Resolución", "Codec / Resolution"),
                 format!("{} • {}×{}", dec.codec_name, dec.width, dec.height),
                 Color::WHITE,
             ))
-            .push(stat_line("Decodificación", dec_mode_label, dec_mode_color))
+            .push(stat_line(state.tr("Decodificación", "Decode"), dec_mode_label, dec_mode_color))
             .push(stat_line(
-                "FPS decodificados",
+                state.tr("FPS decodificados", "Decoded FPS"),
                 format!("{} FPS", dec.decoded_fps),
                 ACCENT_EMERALD_SYNC,
             ))
             .push(stat_line(
-                "Bitrate actual / pico",
+                state.tr("Bitrate actual / pico", "Current / peak bitrate"),
                 format!("{:.1} / {:.1} Mbps", net.rx_bitrate_mbps, net.rx_peak_bitrate_mbps),
                 Color::WHITE,
             ))
             .push(stat_line(
-                "Pérdida de paquetes",
+                state.tr("Pérdida de paquetes", "Packet loss"),
                 format!("{:.2}%", net.packet_loss_pct),
                 loss_color,
             ))
             .push(stat_line(
-                "NACK env. / PLI ped.",
+                state.tr("NACK env. / PLI ped.", "NACK sent / PLI req"),
                 format!("{} / {}", net.rx_nacks_sent, net.rx_plis_sent),
                 TEXT_PRIMARY,
             ));

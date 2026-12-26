@@ -42,17 +42,18 @@ use uuid::Uuid;
 
 use crate::db::{ApiError, ServerDb};
 use crate::models::{
-    AuthChallengeResponse, AuthResponse, BusyDateRequest, CheckAttachmentHashRequest,
-    CheckAttachmentHashResponse, CreateConversationRequest, DeleteMessageResponse,
-    FriendHandleRequest, LoginRequest, MemberActionRequest, RegisterRequest, ResendCodeRequest,
-    ScheduleRequest, SendMessageRequest, TimeoutMemberRequest, UpdateConversationRequest,
-    UpdateProfileRequest, UpdateStatusRequest, UploadAttachmentResponse, UploadAvatarResponse,
-    UsuarioDto, VerifyCodeRequest, WsPacket,
+    AckDeliveryFailuresRequest, AckMessagesRequest, AckMessagesResponse,
+    AccountBackupKeyResponse, AuthChallengeResponse, AuthResponse, BusyDateRequest,
+    CheckAttachmentHashRequest, CheckAttachmentHashResponse, CreateConversationRequest,
+    DeleteMessageResponse, FriendHandleRequest, LoginRequest, MemberActionRequest, RegisterRequest,
+    ResendCodeRequest, ScheduleRequest, SendMessageRequest, TimeoutMemberRequest,
+    UpdateConversationRequest, UpdateProfileRequest, UpdateStatusRequest, UploadAttachmentResponse,
+    UploadAvatarResponse, UsuarioDto, VerifyCodeRequest, WsPacket,
 };
 use crate::security::{
     is_safe_storage_filename, is_valid_hex_64, mask_email, sanitize_attachment_extension,
-    sanitize_avatar_image, sha256_bytes_hex, RateLimiter, MAX_ATTACHMENT_BYTES, MAX_AVATAR_BYTES,
-    VERIFICATION_CODE_TTL_SECS,
+    sanitize_avatar_image, sha256_bytes_hex, DataCipher, RateLimiter, MAX_ATTACHMENT_BYTES,
+    MAX_AVATAR_BYTES, VERIFICATION_CODE_TTL_SECS,
 };
 use crate::smtp::EmailSender;
 use crate::ws::{handle_ws_socket, WsHub};
@@ -62,6 +63,7 @@ struct AppState {
     db: Arc<ServerDb>,
     hub: Arc<WsHub>,
     email: Arc<EmailSender>,
+    cipher: DataCipher,
     data_dir: PathBuf,
     auth_limiter: Arc<RateLimiter>,
     api_limiter: Arc<RateLimiter>,
@@ -121,10 +123,18 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(100);
 
+    let cipher = match DataCipher::load_or_create(&data_dir) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::error!(error = %err, "Error inicializando clave maestra ChaCha20-Poly1305");
+            std::process::exit(1);
+        }
+    };
+
     // Graceful retry loop on startup so Docker Compose boots smoothly even if PostgreSQL needs a few seconds
     let mut db_opt = None;
     for attempt in 1..=20 {
-        match ServerDb::connect(&database_url, max_conns, stmt_cache).await {
+        match ServerDb::connect(&database_url, max_conns, stmt_cache, cipher.clone()).await {
             Ok(db) => {
                 db_opt = Some(Arc::new(db));
                 break;
@@ -157,10 +167,36 @@ async fn main() {
         db,
         hub: Arc::new(WsHub::default()),
         email: Arc::new(EmailSender::from_env()),
+        cipher,
         data_dir,
         auth_limiter: Arc::new(RateLimiter::new(10, Duration::from_secs(60))),
         api_limiter: Arc::new(RateLimiter::new(240, Duration::from_secs(60))),
     };
+
+    // Ephemeral Store-and-Forward 30-day TTL background sweep (also runs immediately on boot)
+    {
+        let sweep_db = Arc::clone(&state.db);
+        let sweep_hub = Arc::clone(&state.hub);
+        let sweep_dir = state.data_dir.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(600));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                if let Ok((failures, orphan_files)) = sweep_db.sweep_expired_deliveries(None).await
+                {
+                    if !orphan_files.is_empty() {
+                        delete_orphan_upload_files(&sweep_dir, &orphan_files).await;
+                    }
+                    for (author_id, failure) in failures {
+                        sweep_hub
+                            .send_to_user(&author_id, &WsPacket::MessageDeliveryExpired { failure })
+                            .await;
+                    }
+                }
+            }
+        });
+    }
 
     let app = build_router(state);
 
@@ -209,6 +245,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/verify-code", post(verify_auth_code))
         .route("/api/v1/auth/resend-code", post(resend_auth_code))
         .route("/api/v1/auth/me", get(auth_me))
+        .route("/api/v1/account/backup-key", get(account_backup_key))
         .route("/api/v1/auth/logout", post(logout))
         // Full workspace sync
         .route("/api/v1/sync", get(sync_workspace))
@@ -276,6 +313,11 @@ fn build_router(state: AppState) -> Router {
             "/api/v1/conversations/:conv_id/unread",
             post(mark_conversation_unread),
         )
+        .route("/api/v1/messages/ack", post(ack_delivered_messages))
+        .route(
+            "/api/v1/messages/delivery-failures/ack",
+            post(ack_delivery_failures),
+        )
         .route("/api/v1/messages/:msg_id", delete(delete_message))
         .route("/api/v1/attachments/:archivo_id", get(download_attachment))
         // Weekly Schedules & Busy Dates
@@ -309,6 +351,14 @@ fn build_router(state: AppState) -> Router {
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'"),
         ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
         .with_state(state)
 }
 
@@ -317,19 +367,34 @@ async fn shutdown_signal() {
     info!("Apagando Echo Server de forma segura...");
 }
 
-fn client_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
-    if let Some(cf) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-    {
-        return cf.trim().to_owned();
+fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
     }
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-    {
-        return xff.trim().to_owned();
+}
+
+fn client_ip(headers: &HeaderMap, addr: SocketAddr) -> String {
+    // Only trust proxy-forwarded client IP headers when the TCP peer is a trusted local/private
+    // reverse proxy (e.g. cloudflared / Docker gateway), preventing rate-limit IP spoofing!
+    if is_trusted_proxy_ip(addr.ip()) {
+        if let Some(cf) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+        {
+            return cf.trim().to_owned();
+        }
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+        {
+            return xff.trim().to_owned();
+        }
     }
     addr.ip().to_string()
 }
@@ -525,6 +590,19 @@ async fn auth_me(
 ) -> Result<Json<UsuarioDto>, ApiError> {
     let (_token, user) = authenticate_request(&state, &headers, addr).await?;
     Ok(Json(user))
+}
+
+async fn account_backup_key(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<AccountBackupKeyResponse>, ApiError> {
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let backup_key_hex = state.db.get_or_create_backup_key(&user.id).await?;
+    Ok(Json(AccountBackupKeyResponse {
+        user_id: user.id,
+        backup_key_hex,
+    }))
 }
 
 async fn logout(
@@ -1199,12 +1277,14 @@ async fn send_message(
     let tipo = req.id_tipo_mensaje.as_deref().unwrap_or("tipo_texto");
     let msg = state
         .db
-        .insert_mensaje(
+        .insert_mensaje_with_reply_snap(
             &user.id,
             &conv_id,
             &req.contenido,
             req.id_mensaje_respondido.as_deref(),
             tipo,
+            req.reply_author_hint.as_deref(),
+            req.reply_preview_hint.as_deref(),
         )
         .await?;
 
@@ -1220,6 +1300,60 @@ async fn send_message(
         )
         .await;
     Ok(Json(msg))
+}
+
+async fn ack_delivered_messages(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AckMessagesRequest>,
+) -> Result<Json<AckMessagesResponse>, ApiError> {
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let (acknowledged, fully_delivered, orphan_files) = state
+        .db
+        .acknowledge_delivered_messages(&user.id, &req.message_ids)
+        .await?;
+
+    let purged_files = orphan_files.len();
+    if !orphan_files.is_empty() {
+        delete_orphan_upload_files(&state.data_dir, &orphan_files).await;
+    }
+
+    let purged_messages = fully_delivered.len();
+    for (msg_id, conversacion_id, author_id) in fully_delivered {
+        if !author_id.is_empty() && author_id != user.id {
+            state
+                .hub
+                .send_to_user(
+                    &author_id,
+                    &WsPacket::MessageDelivered {
+                        msg_id,
+                        conversacion_id,
+                    },
+                )
+                .await;
+        }
+    }
+
+    Ok(Json(AckMessagesResponse {
+        acknowledged,
+        purged_messages,
+        purged_files,
+    }))
+}
+
+async fn ack_delivery_failures(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AckDeliveryFailuresRequest>,
+) -> Result<StatusCode, ApiError> {
+    let (_token, user) = authenticate_request(&state, &headers, addr).await?;
+    let _ = state
+        .db
+        .ack_delivery_failures(&user.id, &req.failure_ids)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn mark_conversation_read(
@@ -1396,9 +1530,8 @@ async fn upload_attachment(
     let size_bytes = u64::try_from(bytes.len()).unwrap_or(0);
     let archivo_id = format!("att_{}.{safe_ext}", Uuid::now_v7().simple());
 
-    // Content-addressed deduplication: identical files are physically stored ONCE on disk
-    // as inert `.bin` data blobs (never preserving executable/script extensions on server disk
-    // and never executed by the server process).
+    // Content-addressed deduplication + ChaCha20-Poly1305 AEAD encryption at rest: identical files
+    // are physically stored ONCE on disk as encrypted inert `.bin` blobs bound to `blob_name`.
     let storage_name = if let Some((existing_storage, _, _)) =
         state.db.find_blob_by_sha256(&sha256).await
     {
@@ -1408,14 +1541,22 @@ async fn upload_attachment(
         } else {
             let blob_name = format!("blob_{sha256}.bin");
             let dest = state.data_dir.join("uploads").join(&blob_name);
-            write_inert_file(&dest, &bytes).await?;
+            let enc_blob = state
+                .cipher
+                .encrypt_blob(&bytes, &blob_name)
+                .map_err(ApiError::internal)?;
+            write_inert_file(&dest, &enc_blob).await?;
             blob_name
         }
     } else {
         let blob_name = format!("blob_{sha256}.bin");
         let dest = state.data_dir.join("uploads").join(&blob_name);
         if tokio::fs::metadata(&dest).await.is_err() {
-            write_inert_file(&dest, &bytes).await?;
+            let enc_blob = state
+                .cipher
+                .encrypt_blob(&bytes, &blob_name)
+                .map_err(ApiError::internal)?;
+            write_inert_file(&dest, &enc_blob).await?;
         }
         blob_name
     };
@@ -1474,9 +1615,18 @@ async fn download_attachment(
         return Err(ApiError::internal("Ruta de almacenamiento inválida."));
     }
     let path = state.data_dir.join("uploads").join(&storage_name);
-    let bytes = tokio::fs::read(&path)
+    let raw_disk = tokio::fs::read(&path)
         .await
         .map_err(|_| ApiError::not_found("Archivo no encontrado en el servidor."))?;
+    let bytes = state
+        .cipher
+        .decrypt_blob(&raw_disk, &storage_name)
+        .map_err(ApiError::internal)?;
+
+    if let Ok(Some(orphan_storage)) = state.db.mark_document_downloaded(&user.id, &archivo_id).await
+    {
+        delete_orphan_upload_files(&state.data_dir, &[orphan_storage]).await;
+    }
 
     let safe_name = security::sanitize_download_filename(&orig_name);
     let safe_disp = format!("attachment; filename=\"{safe_name}\"");
@@ -1873,6 +2023,39 @@ mod tests {
         assert!(security::validate_safe_avatar_or_color("https://evil.tld/track.png").is_err());
     }
 
+    #[test]
+    fn data_cipher_encrypts_messages_and_blobs_with_aad_and_legacy_compat() {
+        let cipher = DataCipher::from_raw_key([0x42_u8; 32]);
+        let secret_msg = "Hola equipo 🚀 Nos vemos a las 22:00 en sala 3D";
+        let ct = cipher
+            .encrypt_text(secret_msg, "conv_alpha")
+            .expect("encrypt text");
+        assert!(ct.starts_with("enc:v1:"));
+        assert!(!ct.contains("Hola equipo"));
+        assert_eq!(cipher.decrypt_text(&ct, "conv_alpha"), secret_msg);
+        // Relocating ciphertext to another conversation (different AAD) MUST fail authentication!
+        assert_ne!(cipher.decrypt_text(&ct, "conv_beta"), secret_msg);
+        // Legacy plaintext rows remain 100% readable for backwards compatibility
+        assert_eq!(cipher.decrypt_text("Mensaje antiguo", "conv_alpha"), "Mensaje antiguo");
+
+        let raw_wav = b"RIFF\x24\x00\x00\x00WAVEfmt test-audio-bytes";
+        let enc_blob = cipher
+            .encrypt_blob(raw_wav, "blob_abc.bin")
+            .expect("encrypt blob");
+        assert!(enc_blob.starts_with(b"ECHOENC1"));
+        assert_eq!(
+            cipher.decrypt_blob(&enc_blob, "blob_abc.bin").expect("decrypt blob"),
+            raw_wav
+        );
+        // Tampering or wrong AAD fails authentication cleanly
+        assert!(cipher.decrypt_blob(&enc_blob, "blob_other.bin").is_err());
+        // Legacy unencrypted blob passes through cleanly
+        assert_eq!(
+            cipher.decrypt_blob(raw_wav, "blob_legacy.bin").expect("legacy"),
+            raw_wav
+        );
+    }
+
     /// Full PostgreSQL end-to-end integration test (automatically executed whenever
     /// `ECHO_TEST_DATABASE_URL` is configured, and always type-checked during `cargo test`).
     #[tokio::test]
@@ -1880,7 +2063,7 @@ mod tests {
         let Ok(url) = std::env::var("ECHO_TEST_DATABASE_URL") else {
             return;
         };
-        let db = ServerDb::connect(&url, 8, 50)
+        let db = ServerDb::connect(&url, 8, 50, DataCipher::from_raw_key([0x11_u8; 32]))
             .await
             .expect("connect test pg");
 
@@ -1967,6 +2150,146 @@ mod tests {
             assert!((1..=10).contains(&rem));
             // Kicking a DIFFERENT target user in the same call succeeds immediately!
             assert!(hub.try_acquire_kick_cooldown("conv_kick", "u_other").await.is_ok());
+        });
+    }
+
+    #[test]
+    fn ws_hub_history_sync_multi_donor_failover_chain_works_automatically() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("tokio rt");
+        rt.block_on(async {
+            let hub = WsHub::default();
+            let req_pk = "aa".repeat(32);
+            hub.start_history_sync(
+                "sync_1".to_owned(),
+                "conv_grp".to_owned(),
+                "u_req".to_owned(),
+                "Carlos".to_owned(),
+                req_pk.clone(),
+            )
+            .await;
+
+            // Donor 1 accepts -> immediately assigned Active
+            let r1 = hub
+                .accept_history_sync(
+                    "sync_1",
+                    "conv_grp",
+                    ws::HistoryDonorEntry {
+                        user_id: "u_d1".to_owned(),
+                        nombre: "Ana".to_owned(),
+                        pubkey_hex: "11".repeat(32),
+                    },
+                )
+                .await;
+            assert!(matches!(
+                r1,
+                ws::HistorySyncAcceptOutcome::AssignedActive {
+                    standby_count: 0,
+                    ..
+                }
+            ));
+
+            // Donor 2 accepts -> queued as Standby #1
+            let r2 = hub
+                .accept_history_sync(
+                    "sync_1",
+                    "conv_grp",
+                    ws::HistoryDonorEntry {
+                        user_id: "u_d2".to_owned(),
+                        nombre: "Luis".to_owned(),
+                        pubkey_hex: "22".repeat(32),
+                    },
+                )
+                .await;
+            assert!(matches!(
+                r2,
+                ws::HistorySyncAcceptOutcome::QueuedStandby {
+                    position: 1,
+                    standby_count: 1,
+                    ..
+                }
+            ));
+
+            // Donor 3 accepts -> queued as Standby #2
+            let r3 = hub
+                .accept_history_sync(
+                    "sync_1",
+                    "conv_grp",
+                    ws::HistoryDonorEntry {
+                        user_id: "u_d3".to_owned(),
+                        nombre: "Sofía".to_owned(),
+                        pubkey_hex: "33".repeat(32),
+                    },
+                )
+                .await;
+            assert!(matches!(
+                r3,
+                ws::HistorySyncAcceptOutcome::QueuedStandby {
+                    position: 2,
+                    standby_count: 2,
+                    ..
+                }
+            ));
+
+            // Zero-Trust routing: only u_d1 <-> u_req is permitted while u_d1 is active
+            assert!(
+                hub.validate_history_sync_route("sync_1", "conv_grp", "u_d1", "u_req")
+                    .await
+            );
+            assert!(
+                !hub.validate_history_sync_route("sync_1", "conv_grp", "u_d2", "u_req")
+                    .await
+            );
+
+            // Donor 1 disconnects mid-transfer -> Donor 2 AUTOMATICALLY promoted to Active!
+            let tr1 = hub
+                .transition_history_sync_for_user("u_d1", None, "donor_disconnected")
+                .await;
+            assert_eq!(tr1.len(), 1);
+            match &tr1[0] {
+                ws::HistorySyncTransition::FailoverPromoted {
+                    new_donor,
+                    remaining_standby,
+                    ..
+                } => {
+                    assert_eq!(new_donor.user_id, "u_d2");
+                    assert_eq!(*remaining_standby, 1);
+                }
+                other => panic!("Expected FailoverPromoted to u_d2, got {other:?}"),
+            }
+            assert!(
+                hub.validate_history_sync_route("sync_1", "conv_grp", "u_d2", "u_req")
+                    .await
+            );
+
+            // Donor 2 ALSO disconnects mid-transfer -> Donor 3 AUTOMATICALLY promoted to Active!
+            let tr2 = hub
+                .transition_history_sync_for_user("u_d2", None, "donor_disconnected")
+                .await;
+            assert_eq!(tr2.len(), 1);
+            match &tr2[0] {
+                ws::HistorySyncTransition::FailoverPromoted {
+                    new_donor,
+                    remaining_standby,
+                    ..
+                } => {
+                    assert_eq!(new_donor.user_id, "u_d3");
+                    assert_eq!(*remaining_standby, 0);
+                }
+                other => panic!("Expected FailoverPromoted to u_d3, got {other:?}"),
+            }
+
+            // Donor 3 finishes cleanly -> session ends cleanly!
+            let tr3 = hub
+                .transition_history_sync_for_user("u_d3", Some("sync_1"), "completed")
+                .await;
+            assert_eq!(tr3.len(), 1);
+            assert!(matches!(
+                &tr3[0],
+                ws::HistorySyncTransition::SessionEnded { reason, .. } if reason == "completed"
+            ));
         });
     }
 }

@@ -22,17 +22,17 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::models::{
-    AmigoDto, ConversacionDto, EstadoDto, ExpulsionTemporalDto, FechaOcupadaDto,
-    HorarioSemanalDto, MensajeDto, ParticipanteDto, ProveedorCalendarioDto, SolicitudDto,
-    UploadAttachmentResponse, UsuarioDto, WorkspaceSnapshotDto,
+    AmigoDto, ConversacionDto, DeliveryFailureDto, EstadoDto, ExpulsionTemporalDto,
+    FechaOcupadaDto, HorarioSemanalDto, MensajeDto, ParticipanteDto, ProveedorCalendarioDto,
+    SolicitudDto, UploadAttachmentResponse, UsuarioDto, WorkspaceSnapshotDto,
 };
 use crate::schema::initialize_pg_schema;
 use crate::security::{
     constant_time_eq_bytes, dummy_password_check, generate_session_token,
     generate_verification_code, hash_password, hash_token, is_valid_timeout_duration,
     validate_display_name, validate_handle, validate_password, validate_popular_email,
-    validate_safe_avatar_or_color, validate_status_id, MAX_DELETE_MESSAGE_SECS, MAX_MESSAGE_LEN,
-    SESSION_LIFETIME_DAYS, VERIFICATION_CODE_TTL_SECS,
+    validate_safe_avatar_or_color, validate_status_id, DataCipher, MAX_DELETE_MESSAGE_SECS,
+    MAX_MESSAGE_LEN, SESSION_LIFETIME_DAYS, VERIFICATION_CODE_TTL_SECS,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,11 +99,15 @@ impl ApiError {
 
 pub type DbResult<T> = Result<T, ApiError>;
 
+/// Ephemeral Store-and-Forward retention limit (days) before an undelivered message expires.
+pub const EPHEMERAL_MESSAGE_TTL_DAYS: i64 = 30;
+
 /// High-concurrency async PostgreSQL handle with bounded CPU-offloaded Argon2id worker permits.
 #[derive(Clone)]
 pub struct ServerDb {
     pool: PgPool,
     argon2_sem: Arc<Semaphore>,
+    cipher: DataCipher,
 }
 
 impl ServerDb {
@@ -113,6 +117,7 @@ impl ServerDb {
         database_url: &str,
         max_connections: u32,
         statement_cache_capacity: usize,
+        cipher: DataCipher,
     ) -> Result<Self, String> {
         let connect_opts = PgConnectOptions::from_str(database_url)
             .map_err(|e| format!("Invalid ECHO_DATABASE_URL: {e}"))?
@@ -154,6 +159,7 @@ impl ServerDb {
         Ok(Self {
             pool,
             argon2_sem: Arc::new(Semaphore::new(permits)),
+            cipher,
         })
     }
 
@@ -913,10 +919,11 @@ impl ServerDb {
             fechas_ocupadas,
             proveedores_calendario,
             expulsiones_activas,
+            errores_entrega,
         ) = tokio::try_join!(
             query_usuario_by_id(&self.pool, actor_id),
             query_estados(&self.pool),
-            query_conversaciones(&self.pool, actor_id),
+            query_conversaciones(&self.pool, &self.cipher, actor_id),
             query_amigos(&self.pool, actor_id),
             query_solicitudes_pendientes(&self.pool, actor_id),
             query_solicitudes_enviadas(&self.pool, actor_id),
@@ -924,6 +931,7 @@ impl ServerDb {
             query_fechas_ocupadas_visible(&self.pool, actor_id),
             query_proveedores(&self.pool, actor_id),
             query_active_timeouts_visible(&self.pool, actor_id),
+            query_delivery_failures_for_author(&self.pool, actor_id),
         )?;
 
         let server_date = Local::now().format("%Y-%m-%d").to_string();
@@ -941,6 +949,7 @@ impl ServerDb {
             expulsiones_activas,
             llamadas_activas: Vec::new(),
             server_date,
+            errores_entrega,
         })
     }
 
@@ -1419,6 +1428,10 @@ impl ServerDb {
         .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::internal("Error asignando rol."))?;
+        let enc_alert = self
+            .cipher
+            .encrypt_text(&alert_body, conversacion_id)
+            .map_err(ApiError::internal)?;
         sqlx::query(
             "INSERT INTO mensajes (id, id_autor, id_conversacion, contenido, fecha_envio, id_mensaje_respondido, id_tipo_mensaje)
              VALUES ($1, $2, $3, $4, $5, NULL, 'tipo_texto')",
@@ -1426,11 +1439,24 @@ impl ServerDb {
         .bind(&msg_id)
         .bind(actor_id)
         .bind(conversacion_id)
-        .bind(&alert_body)
+        .bind(&enc_alert)
         .bind(&now_str)
         .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::internal("Error guardando alerta de nuevo miembro."))?;
+        let expires_str = (Utc::now() + Duration::days(EPHEMERAL_MESSAGE_TTL_DAYS))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        enqueue_pending_deliveries(
+            &mut tx,
+            &msg_id,
+            conversacion_id,
+            actor_id,
+            &now_str,
+            &expires_str,
+            None,
+        )
+        .await?;
         tx.commit()
             .await
             .map_err(|_| ApiError::internal("Error confirmando miembro."))?;
@@ -1438,7 +1464,8 @@ impl ServerDb {
         let row = sqlx::query(
             "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                     m.contenido, m.fecha_envio, m.id_mensaje_respondido,
-                    ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                    COALESCE(ur.nombre, m.respuesta_autor_snap) AS resp_autor,
+                    COALESCE(mr.contenido, m.respuesta_preview_snap) AS resp_contenido,
                     m.id_tipo_mensaje, tm.nombre AS tipo_nombre
                FROM mensajes m
                JOIN usuarios u ON u.id = m.id_autor
@@ -1451,7 +1478,7 @@ impl ServerDb {
         .fetch_one(&self.pool)
         .await
         .map_err(|_| ApiError::internal("Error recuperando alerta de miembro."))?;
-        Ok(map_mensaje_row(&row))
+        Ok(map_mensaje_row(&row, &self.cipher))
     }
 
     pub async fn change_member_role_authorized(
@@ -1712,12 +1739,14 @@ impl ServerDb {
         let clean_search = search_query.map(str::trim).filter(|q| !q.is_empty());
         let clean_before = before_id.map(str::trim).filter(|s| !s.is_empty());
 
-        let rows = if let Some(q) = clean_search {
-            let like_pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+        let rows = if clean_search.is_some() {
+            // Encrypted-at-rest search: load recent encrypted conversation window and filter
+            // decrypted plaintext in server RAM so PostgreSQL never stores plaintext search indexes!
             let mut found = sqlx::query(
                 "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                         m.contenido, m.fecha_envio, m.id_mensaje_respondido,
-                        ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                        COALESCE(ur.nombre, m.respuesta_autor_snap) AS resp_autor,
+                    COALESCE(mr.contenido, m.respuesta_preview_snap) AS resp_contenido,
                         m.id_tipo_mensaje, tm.nombre AS tipo_nombre
                    FROM mensajes m
                    JOIN usuarios u ON u.id = m.id_autor
@@ -1725,17 +1754,10 @@ impl ServerDb {
                    LEFT JOIN mensajes mr ON mr.id = m.id_mensaje_respondido
                    LEFT JOIN usuarios ur ON ur.id = mr.id_autor
                   WHERE m.id_conversacion = $1
-                    AND (
-                        m.contenido_tsv @@ plainto_tsquery('spanish', $2)
-                        OR m.contenido ILIKE $3 ESCAPE '\\'
-                        OR u.nombre ILIKE $3 ESCAPE '\\'
-                    )
                   ORDER BY m.seq DESC
-                  LIMIT 300",
+                  LIMIT 2000",
             )
             .bind(conversacion_id)
-            .bind(q)
-            .bind(&like_pat)
             .fetch_all(&self.pool)
             .await
             .map_err(|_| ApiError::internal("Error buscando mensajes."))?;
@@ -1757,7 +1779,8 @@ impl ServerDb {
             let mut older = sqlx::query(
                 "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                         m.contenido, m.fecha_envio, m.id_mensaje_respondido,
-                        ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                        COALESCE(ur.nombre, m.respuesta_autor_snap) AS resp_autor,
+                    COALESCE(mr.contenido, m.respuesta_preview_snap) AS resp_contenido,
                         m.id_tipo_mensaje, tm.nombre AS tipo_nombre
                    FROM mensajes m
                    JOIN usuarios u ON u.id = m.id_autor
@@ -1781,7 +1804,8 @@ impl ServerDb {
             let mut tagged = sqlx::query(
                 "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                         m.contenido, m.fecha_envio, m.id_mensaje_respondido,
-                        ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                        COALESCE(ur.nombre, m.respuesta_autor_snap) AS resp_autor,
+                    COALESCE(mr.contenido, m.respuesta_preview_snap) AS resp_contenido,
                         m.id_tipo_mensaje, tm.nombre AS tipo_nombre
                    FROM mensajes m
                    JOIN usuarios u ON u.id = m.id_autor
@@ -1811,7 +1835,8 @@ impl ServerDb {
             let mut recent = sqlx::query(
                 "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                         m.contenido, m.fecha_envio, m.id_mensaje_respondido,
-                        ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                        COALESCE(ur.nombre, m.respuesta_autor_snap) AS resp_autor,
+                    COALESCE(mr.contenido, m.respuesta_preview_snap) AS resp_contenido,
                         m.id_tipo_mensaje, tm.nombre AS tipo_nombre
                    FROM mensajes m
                    JOIN usuarios u ON u.id = m.id_autor
@@ -1833,7 +1858,8 @@ impl ServerDb {
                 recent = sqlx::query(
                     "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                             m.contenido, m.fecha_envio, m.id_mensaje_respondido,
-                            ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                            COALESCE(ur.nombre, m.respuesta_autor_snap) AS resp_autor,
+                    COALESCE(mr.contenido, m.respuesta_preview_snap) AS resp_contenido,
                             m.id_tipo_mensaje, tm.nombre AS tipo_nombre
                        FROM mensajes m
                        JOIN usuarios u ON u.id = m.id_autor
@@ -1854,19 +1880,34 @@ impl ServerDb {
             recent
         };
 
-        let all = rows.iter().map(map_mensaje_row).collect::<Vec<_>>();
-        Ok(all
+        let all = rows
+            .iter()
+            .map(|r| map_mensaje_row(r, &self.cipher))
+            .collect::<Vec<_>>();
+        let search_lower = clean_search.map(str::to_lowercase);
+        let mut filtered: Vec<MensajeDto> = all
             .into_iter()
             .filter(|m| {
-                cluster_filter.map_or(true, |tag| {
+                let search_ok = search_lower.as_deref().map_or(true, |q| {
+                    m.contenido.to_lowercase().contains(q)
+                        || m.autor_nombre.to_lowercase().contains(q)
+                });
+                let tag_ok = cluster_filter.map_or(true, |tag| {
                     m.etiquetas_cluster
                         .iter()
                         .any(|t| t.eq_ignore_ascii_case(tag))
-                })
+                });
+                search_ok && tag_ok
             })
-            .collect())
+            .collect();
+        if search_lower.is_some() && filtered.len() > 300 {
+            let drain_n = filtered.len() - 300;
+            filtered.drain(..drain_n);
+        }
+        Ok(filtered)
     }
 
+    #[allow(dead_code)]
     pub async fn insert_mensaje(
         &self,
         actor_id: &str,
@@ -1874,6 +1915,29 @@ impl ServerDb {
         contenido: &str,
         id_mensaje_respondido: Option<&str>,
         id_tipo_mensaje: &str,
+    ) -> DbResult<MensajeDto> {
+        self.insert_mensaje_with_reply_snap(
+            actor_id,
+            conversacion_id,
+            contenido,
+            id_mensaje_respondido,
+            id_tipo_mensaje,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_mensaje_with_reply_snap(
+        &self,
+        actor_id: &str,
+        conversacion_id: &str,
+        contenido: &str,
+        id_mensaje_respondido: Option<&str>,
+        id_tipo_mensaje: &str,
+        reply_author_hint: Option<&str>,
+        reply_preview_hint: Option<&str>,
     ) -> DbResult<MensajeDto> {
         let trimmed = contenido.trim();
         if trimmed.is_empty() || trimmed.chars().count() > MAX_MESSAGE_LEN {
@@ -1899,41 +1963,85 @@ impl ServerDb {
             )));
         }
 
-        // Verify replied message belongs to the SAME conversation (prevent cross-chat leak)
+        // Verify replied message if it still exists in server transit queue (prevent cross-chat leak);
+        // if already purged under Store-and-Forward, allow valid `msg_` IDs with client-supplied quote snap.
+        let mut snap_author = reply_author_hint
+            .map(|s| s.trim().chars().take(80).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let mut snap_preview_enc: Option<String> = reply_preview_hint
+            .map(|s| s.trim().chars().take(240).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .map(|raw| self.cipher.encrypt_text(&raw, conversacion_id))
+            .transpose()
+            .map_err(ApiError::internal)?;
+
         if let Some(reply_id) = id_mensaje_respondido {
-            let reply_conv: Option<String> =
-                sqlx::query_scalar("SELECT id_conversacion FROM mensajes WHERE id = $1")
-                    .bind(reply_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .ok()
-                    .flatten();
-            if reply_conv.as_deref() != Some(conversacion_id) {
+            let reply_row: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT m.id_conversacion, u.nombre, m.contenido
+                   FROM mensajes m
+                   JOIN usuarios u ON u.id = m.id_autor
+                  WHERE m.id = $1",
+            )
+            .bind(reply_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            if let Some((reply_conv, r_author, r_enc_body)) = reply_row {
+                if reply_conv != conversacion_id {
+                    return Err(ApiError::bad_request("Mensaje citado inválido."));
+                }
+                snap_author = Some(r_author);
+                snap_preview_enc = Some(r_enc_body);
+            } else if !reply_id.starts_with("msg_") || reply_id.len() > 80 {
                 return Err(ApiError::bad_request("Mensaje citado inválido."));
             }
         }
 
         // Verify referenced attachment ID belongs to THIS conversation (prevents cross-chat spoofing)
+        let mut doc_attachment_id: Option<String> = None;
         if trimmed.starts_with("ATTACHMENT|") {
             let Some(aid) = extract_attachment_id_from_content(trimmed) else {
                 return Err(ApiError::bad_request("Referencia de adjunto inválida."));
             };
-            let att_conv: Option<String> =
-                sqlx::query_scalar("SELECT id_conversacion FROM adjuntos WHERE archivo_id = $1")
-                    .bind(&aid)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .ok()
-                    .flatten();
-            if att_conv.as_deref() != Some(conversacion_id) {
+            let att_row: Option<(String, bool, String)> = sqlx::query_as(
+                "SELECT id_conversacion, es_imagen, nombre_original
+                   FROM adjuntos WHERE archivo_id = $1",
+            )
+            .bind(&aid)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            let Some((att_conv, is_image, orig_name)) = att_row else {
+                return Err(ApiError::forbidden(
+                    "El adjunto referenciado no pertenece a esta conversación.",
+                ));
+            };
+            if att_conv != conversacion_id {
                 return Err(ApiError::forbidden(
                     "El adjunto referenciado no pertenece a esta conversación.",
                 ));
             }
+            let is_voice_note = trimmed.contains("VOICE_NOTE|")
+                || orig_name.to_ascii_lowercase().starts_with("nota_voz_");
+            if !is_image && !is_voice_note {
+                // Non-auto-downloaded document (PDF, ZIP, etc.): keep blob until recipients download or 30d TTL
+                doc_attachment_id = Some(aid);
+            }
         }
 
         let msg_id = format!("msg_{}", Uuid::now_v7().simple());
-        let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_utc = Utc::now();
+        let now_str = now_utc.format("%Y-%m-%d %H:%M:%S").to_string();
+        let expires_str = (now_utc + Duration::days(EPHEMERAL_MESSAGE_TTL_DAYS))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        let enc_body = self
+            .cipher
+            .encrypt_text(trimmed, conversacion_id)
+            .map_err(ApiError::internal)?;
 
         let mut tx = self
             .pool
@@ -1941,19 +2049,34 @@ impl ServerDb {
             .await
             .map_err(|_| ApiError::internal("Error iniciando envío de mensaje."))?;
         sqlx::query(
-            "INSERT INTO mensajes (id, id_autor, id_conversacion, contenido, fecha_envio, id_mensaje_respondido, id_tipo_mensaje)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO mensajes (
+                id, id_autor, id_conversacion, contenido, fecha_envio,
+                id_mensaje_respondido, id_tipo_mensaje, respuesta_autor_snap, respuesta_preview_snap
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&msg_id)
         .bind(actor_id)
         .bind(conversacion_id)
-        .bind(trimmed)
+        .bind(&enc_body)
         .bind(&now_str)
         .bind(id_mensaje_respondido)
         .bind(valid_type)
+        .bind(snap_author.as_deref())
+        .bind(snap_preview_enc.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::internal("Error guardando mensaje."))?;
+
+        enqueue_pending_deliveries(
+            &mut tx,
+            &msg_id,
+            conversacion_id,
+            actor_id,
+            &now_str,
+            &expires_str,
+            doc_attachment_id.as_deref(),
+        )
+        .await?;
 
         sqlx::query(
             "UPDATE participantes SET id_ultimo_mensaje_leido = $1
@@ -1969,7 +2092,8 @@ impl ServerDb {
         let row = sqlx::query(
             "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                     m.contenido, m.fecha_envio, m.id_mensaje_respondido,
-                    ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                    COALESCE(ur.nombre, m.respuesta_autor_snap) AS resp_autor,
+                    COALESCE(mr.contenido, m.respuesta_preview_snap) AS resp_contenido,
                     m.id_tipo_mensaje, tm.nombre AS tipo_nombre
                FROM mensajes m
                JOIN usuarios u ON u.id = m.id_autor
@@ -1987,7 +2111,7 @@ impl ServerDb {
             .await
             .map_err(|_| ApiError::internal("Error confirmando mensaje."))?;
 
-        Ok(map_mensaje_row(&row))
+        Ok(map_mensaje_row(&row, &self.cipher))
     }
 
     /// Persists an authoritative server-generated call duration log entry (`CALL_LOG|<secs>|<peak>`)
@@ -2023,6 +2147,16 @@ impl ServerDb {
             peak_participants.max(2)
         );
 
+        let enc_body = self
+            .cipher
+            .encrypt_text(&body, conversacion_id)
+            .map_err(ApiError::internal)?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| ApiError::internal("Error guardando registro de llamada."))?;
         sqlx::query(
             "INSERT INTO mensajes (id, id_autor, id_conversacion, contenido, fecha_envio, id_mensaje_respondido, id_tipo_mensaje)
              VALUES ($1, $2, $3, $4, $5, NULL, 'tipo_llamada')",
@@ -2030,16 +2164,31 @@ impl ServerDb {
         .bind(&msg_id)
         .bind(&author_id)
         .bind(conversacion_id)
-        .bind(&body)
+        .bind(&enc_body)
         .bind(&now_str)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|_| ApiError::internal("Error guardando registro de llamada."))?;
+
+        let expires_str = (Utc::now() + Duration::days(EPHEMERAL_MESSAGE_TTL_DAYS))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        enqueue_pending_deliveries(
+            &mut tx,
+            &msg_id,
+            conversacion_id,
+            "",
+            &now_str,
+            &expires_str,
+            None,
+        )
+        .await?;
 
         let row = sqlx::query(
             "SELECT m.id, m.id_autor, u.nombre, u.id_publico, m.id_conversacion,
                     m.contenido, m.fecha_envio, m.id_mensaje_respondido,
-                    ur.nombre AS resp_autor, mr.contenido AS resp_contenido,
+                    COALESCE(ur.nombre, m.respuesta_autor_snap) AS resp_autor,
+                    COALESCE(mr.contenido, m.respuesta_preview_snap) AS resp_contenido,
                     m.id_tipo_mensaje, tm.nombre AS tipo_nombre
                FROM mensajes m
                JOIN usuarios u ON u.id = m.id_autor
@@ -2049,11 +2198,352 @@ impl ServerDb {
               WHERE m.id = $1",
         )
         .bind(&msg_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|_| ApiError::internal("Error recuperando registro de llamada."))?;
+        tx.commit()
+            .await
+            .map_err(|_| ApiError::internal("Error confirmando registro de llamada."))?;
 
-        Ok(map_mensaje_row(&row))
+        Ok(map_mensaje_row(&row, &self.cipher))
+    }
+
+    // -------------------------------------------------------------------------
+    // EPHEMERAL STORE-AND-FORWARD ACK, 30-DAY EXPIRATION SWEEP & BACKUP SECRET
+    // -------------------------------------------------------------------------
+
+    /// Returns the authenticated account's 256-bit backup secret (64 hex chars), lazily generating
+    /// and encrypting it at rest with `DataCipher` bound to `backup_key:<user_id>` if not yet present.
+    pub async fn get_or_create_backup_key(&self, user_id: &str) -> DbResult<String> {
+        let aad = format!("backup_key:{user_id}");
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT backup_secret FROM usuarios WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| ApiError::internal("Error consultando clave de copia de seguridad."))?
+                .flatten();
+        if let Some(enc) = existing {
+            let dec = self.cipher.decrypt_text(&enc, &aad);
+            if dec.len() == 64 && dec.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(dec);
+            }
+        }
+        let fresh_hex = generate_session_token();
+        let enc_fresh = self
+            .cipher
+            .encrypt_text(&fresh_hex, &aad)
+            .map_err(ApiError::internal)?;
+        sqlx::query("UPDATE usuarios SET backup_secret = $1 WHERE id = $2")
+            .bind(&enc_fresh)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| ApiError::internal("Error guardando clave de copia de seguridad."))?;
+        Ok(fresh_hex)
+    }
+
+    /// Confirms that `actor_id` durably persisted `message_ids` (and any inline image/voice media)
+    /// into their local client vault. Any message whose pending-recipient queue drops to `0` is
+    /// **immediately deleted from PostgreSQL** (and its unreferenced media blob returned for physical
+    /// disk deletion — zero long-term server bloat!).
+    ///
+    /// Returns `(acknowledged_count, fully_delivered_triples: Vec<(msg_id, conv_id, author_id)>, orphan_disk_files)`.
+    pub async fn acknowledge_delivered_messages(
+        &self,
+        actor_id: &str,
+        message_ids: &[String],
+    ) -> DbResult<(usize, Vec<(String, String, String)>, Vec<String>)> {
+        if message_ids.is_empty() {
+            return Ok((0, Vec::new(), Vec::new()));
+        }
+        let mut unique_ids: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for id in message_ids.iter().take(200) {
+            let clean = id.trim();
+            if !clean.is_empty() && clean.len() <= 80 && seen.insert(clean.to_owned()) {
+                unique_ids.push(clean.to_owned());
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok((0, Vec::new(), Vec::new()));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| ApiError::internal("Error iniciando confirmación de entrega."))?;
+
+        let mut acked = 0usize;
+        let mut fully_delivered = Vec::new();
+        let mut orphan_files = Vec::new();
+
+        for msg_id in &unique_ids {
+            let res = sqlx::query(
+                "DELETE FROM mensaje_entregas_pendientes
+                  WHERE id_mensaje = $1 AND id_destinatario = $2",
+            )
+            .bind(msg_id)
+            .bind(actor_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::internal("Error confirmando entrega de mensaje."))?;
+
+            if res.rows_affected() == 0 {
+                continue;
+            }
+            acked += 1;
+
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM mensaje_entregas_pendientes WHERE id_mensaje = $1",
+            )
+            .bind(msg_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(1);
+
+            if remaining == 0 {
+                let row_opt: Option<(String, String, String)> = sqlx::query_as(
+                    "SELECT id_autor, id_conversacion, contenido
+                       FROM mensajes WHERE id = $1 FOR UPDATE",
+                )
+                .bind(msg_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .ok()
+                .flatten();
+
+                if let Some((author_id, conv_id, enc_body)) = row_opt {
+                    let plain = self.cipher.decrypt_text(&enc_body, &conv_id);
+                    let _ = sqlx::query("DELETE FROM mensajes WHERE id = $1")
+                        .bind(msg_id)
+                        .execute(&mut *tx)
+                        .await;
+
+                    if let Some(aid) = extract_attachment_id_from_content(&plain) {
+                        if let Some(orphan) =
+                            try_purge_attachment_if_unused(&mut tx, &aid, false).await
+                        {
+                            orphan_files.push(orphan);
+                        }
+                    }
+                    fully_delivered.push((msg_id.clone(), conv_id, author_id));
+                }
+            }
+        }
+
+        tx.commit()
+            .await
+            .map_err(|_| ApiError::internal("Error confirmando purga efímera."))?;
+        Ok((acked, fully_delivered, orphan_files))
+    }
+
+    /// Records that `actor_id` downloaded a non-auto-downloaded document attachment (`archivo_id`).
+    /// Once all recipients have downloaded it (and no pending message references it), immediately
+    /// deletes the database row and returns `Some(storage_name)` for physical disk deletion!
+    pub async fn mark_document_downloaded(
+        &self,
+        actor_id: &str,
+        archivo_id: &str,
+    ) -> DbResult<Option<String>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| ApiError::internal("Error registrando descarga de adjunto."))?;
+
+        let res = sqlx::query(
+            "DELETE FROM adjunto_descargas_pendientes
+              WHERE archivo_id = $1 AND id_destinatario = $2",
+        )
+        .bind(archivo_id)
+        .bind(actor_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ApiError::internal("Error actualizando cola de descarga."))?;
+
+        let orphan = if res.rows_affected() > 0 {
+            try_purge_attachment_if_unused(&mut tx, archivo_id, false).await
+        } else {
+            None
+        };
+
+        tx.commit()
+            .await
+            .map_err(|_| ApiError::internal("Error confirmando limpieza de adjunto."))?;
+        Ok(orphan)
+    }
+
+    /// Sweeps all pending message/attachment deliveries older than **30 days** (`expira_en <= now`):
+    /// - Records a delivery-failure notice in `mensaje_errores_entrega` for each original author
+    /// - Purges expired pending deliveries, orphaned `mensajes` rows, expired `adjuntos` / `adjuntos_blob`,
+    ///   and expired failure notices (> 30 days)
+    /// - Returns `(Vec<(author_id, DeliveryFailureDto)>, orphan_disk_files)` so online authors are
+    ///   notified immediately via WebSocket and disk files are physically unlinked.
+    pub async fn sweep_expired_deliveries(
+        &self,
+        now_override_utc: Option<&str>,
+    ) -> DbResult<(Vec<(String, DeliveryFailureDto)>, Vec<String>)> {
+        let now_str = now_override_utc.map_or_else(
+            || Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            str::to_owned,
+        );
+        let notice_exp_str = (Utc::now() + Duration::days(EPHEMERAL_MESSAGE_TTL_DAYS))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| ApiError::internal("Error iniciando purga de mensajes expirados."))?;
+
+        // 1. Collect all expired pending deliveries (recipient stayed offline >= 30 days)
+        let expired_rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT e.id_mensaje, e.id_conversacion, e.id_destinatario, e.id_autor,
+                    COALESCE(u.nombre, 'Usuario') AS dest_nombre
+               FROM mensaje_entregas_pendientes e
+               LEFT JOIN usuarios u ON u.id = e.id_destinatario
+              WHERE e.expira_en <= $1",
+        )
+        .bind(&now_str)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap_or_default();
+
+        let mut failures_out = Vec::new();
+        let mut affected_msg_ids = HashSet::new();
+
+        for (msg_id, conv_id, dest_id, author_id, dest_name) in &expired_rows {
+            affected_msg_ids.insert(msg_id.clone());
+            if !author_id.is_empty() && author_id != dest_id {
+                let fid = format!("err_{}", Uuid::now_v7().simple());
+                let _ = sqlx::query(
+                    "INSERT INTO mensaje_errores_entrega (
+                        id, id_autor, id_mensaje, id_conversacion, id_destinatario,
+                        destinatario_nombre, creado_en, expira_en
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(&fid)
+                .bind(author_id)
+                .bind(msg_id)
+                .bind(conv_id)
+                .bind(dest_id)
+                .bind(dest_name)
+                .bind(&now_str)
+                .bind(&notice_exp_str)
+                .execute(&mut *tx)
+                .await;
+
+                failures_out.push((
+                    author_id.clone(),
+                    DeliveryFailureDto {
+                        id: fid,
+                        message_id: msg_id.clone(),
+                        conversacion_id: conv_id.clone(),
+                        recipient_id: dest_id.clone(),
+                        recipient_name: dest_name.clone(),
+                        expired_at: now_str.clone(),
+                    },
+                ));
+            }
+        }
+
+        // 2. Delete expired pending delivery rows
+        let _ = sqlx::query("DELETE FROM mensaje_entregas_pendientes WHERE expira_en <= $1")
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await;
+
+        // 3. Delete expired document download queues
+        let expired_doc_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT archivo_id FROM adjunto_descargas_pendientes WHERE expira_en <= $1",
+        )
+        .bind(&now_str)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap_or_default();
+        let _ = sqlx::query("DELETE FROM adjunto_descargas_pendientes WHERE expira_en <= $1")
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await;
+
+        // 4. Purge any `mensajes` that now have 0 pending deliveries (expired or already delivered)
+        let mut orphan_files = Vec::new();
+        for msg_id in affected_msg_ids {
+            let rem: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM mensaje_entregas_pendientes WHERE id_mensaje = $1",
+            )
+            .bind(&msg_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap_or(0);
+            if rem == 0 {
+                let row_opt: Option<(String, String)> = sqlx::query_as(
+                    "SELECT id_conversacion, contenido FROM mensajes WHERE id = $1",
+                )
+                .bind(&msg_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .ok()
+                .flatten();
+                let _ = sqlx::query("DELETE FROM mensajes WHERE id = $1")
+                    .bind(&msg_id)
+                    .execute(&mut *tx)
+                    .await;
+                if let Some((conv_id, enc_body)) = row_opt {
+                    let plain = self.cipher.decrypt_text(&enc_body, &conv_id);
+                    if let Some(aid) = extract_attachment_id_from_content(&plain) {
+                        if let Some(orphan) =
+                            try_purge_attachment_if_unused(&mut tx, &aid, true).await
+                        {
+                            orphan_files.push(orphan);
+                        }
+                    }
+                }
+            }
+        }
+
+        for aid in expired_doc_ids {
+            if let Some(orphan) = try_purge_attachment_if_unused(&mut tx, &aid, true).await {
+                if !orphan_files.contains(&orphan) {
+                    orphan_files.push(orphan);
+                }
+            }
+        }
+
+        // 5. Also clean up old failure notices > 30 days
+        let _ = sqlx::query("DELETE FROM mensaje_errores_entrega WHERE expira_en <= $1")
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await;
+
+        tx.commit()
+            .await
+            .map_err(|_| ApiError::internal("Error confirmando purga de expirados."))?;
+        Ok((failures_out, orphan_files))
+    }
+
+    /// Removes acknowledged delivery-failure notices for `actor_id`.
+    pub async fn ack_delivery_failures(
+        &self,
+        actor_id: &str,
+        failure_ids: &[String],
+    ) -> DbResult<usize> {
+        let mut deleted = 0usize;
+        for fid in failure_ids.iter().take(200) {
+            let res = sqlx::query(
+                "DELETE FROM mensaje_errores_entrega WHERE id = $1 AND id_autor = $2",
+            )
+            .bind(fid.trim())
+            .bind(actor_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| ApiError::internal("Error confirmando aviso de expiración."))?;
+            deleted += usize::try_from(res.rows_affected()).unwrap_or(0);
+        }
+        Ok(deleted)
     }
 
     /// Deletes a message ONLY if:
@@ -2136,6 +2626,7 @@ impl ServerDb {
             ));
         }
 
+        let contenido = self.cipher.decrypt_text(&contenido, &id_conv);
         let att_archivo_id = extract_attachment_id_from_content(&contenido);
         let att_meta: Option<(bool, String, Option<String>, Option<String>)> =
             if let Some(aid) = att_archivo_id.as_deref() {
@@ -2170,10 +2661,14 @@ impl ServerDb {
             "Mensaje eliminado".to_owned()
         };
 
+        let enc_tombstone = self
+            .cipher
+            .encrypt_text(&tombstone, &id_conv)
+            .map_err(ApiError::internal)?;
         sqlx::query(
             "UPDATE mensajes SET contenido = $1, id_tipo_mensaje = 'tipo_eliminado' WHERE id = $2",
         )
-        .bind(&tombstone)
+        .bind(&enc_tombstone)
         .bind(mensaje_id)
         .execute(&mut *tx)
         .await
@@ -2995,6 +3490,152 @@ fn safe_reuse_display_ext(original_name: &str, is_img: bool) -> &'static str {
     }
 }
 
+async fn enqueue_pending_deliveries(
+    tx: &mut Transaction<'_, Postgres>,
+    msg_id: &str,
+    conversacion_id: &str,
+    exclude_author_id: &str,
+    now_str: &str,
+    expires_str: &str,
+    doc_attachment_id: Option<&str>,
+) -> DbResult<()> {
+    let recipients: Vec<String> = sqlx::query_scalar(
+        "SELECT id_usuario FROM participantes
+          WHERE id_conversacion = $1 AND id_usuario != $2",
+    )
+    .bind(conversacion_id)
+    .bind(exclude_author_id)
+    .fetch_all(&mut **tx)
+    .await
+    .unwrap_or_default();
+
+    for dest_id in recipients {
+        let _ = sqlx::query(
+            "INSERT INTO mensaje_entregas_pendientes (
+                id_mensaje, id_conversacion, id_destinatario, id_autor, creado_en, expira_en
+             ) VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (id_mensaje, id_destinatario) DO NOTHING",
+        )
+        .bind(msg_id)
+        .bind(conversacion_id)
+        .bind(&dest_id)
+        .bind(exclude_author_id)
+        .bind(now_str)
+        .bind(expires_str)
+        .execute(&mut **tx)
+        .await;
+
+        if let Some(aid) = doc_attachment_id {
+            let _ = sqlx::query(
+                "INSERT INTO adjunto_descargas_pendientes (archivo_id, id_destinatario, expira_en)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (archivo_id, id_destinatario) DO NOTHING",
+            )
+            .bind(aid)
+            .bind(&dest_id)
+            .bind(expires_str)
+            .execute(&mut **tx)
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn try_purge_attachment_if_unused(
+    tx: &mut Transaction<'_, Postgres>,
+    archivo_id: &str,
+    force_ignore_doc_queue: bool,
+) -> Option<String> {
+    if !force_ignore_doc_queue {
+        let pending_downloads: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM adjunto_descargas_pendientes WHERE archivo_id = $1",
+        )
+        .bind(archivo_id)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap_or(0);
+        if pending_downloads > 0 {
+            return None;
+        }
+    }
+
+    let meta: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT sha256, storage_name FROM adjuntos WHERE archivo_id = $1")
+            .bind(archivo_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .ok()
+            .flatten();
+    let (sha_opt, storage_opt) = meta?;
+    let resolved_storage = storage_opt.unwrap_or_else(|| archivo_id.to_owned());
+
+    let _ = sqlx::query("DELETE FROM adjuntos WHERE archivo_id = $1")
+        .bind(archivo_id)
+        .execute(&mut **tx)
+        .await;
+
+    let remaining_refs: i64 = if let Some(sha) = sha_opt.as_deref() {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM adjuntos
+              WHERE sha256 = $1 OR storage_name = $2 OR archivo_id = $2",
+        )
+        .bind(sha)
+        .bind(&resolved_storage)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap_or(0)
+    } else {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM adjuntos WHERE storage_name = $1 OR archivo_id = $1",
+        )
+        .bind(&resolved_storage)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap_or(0)
+    };
+
+    if remaining_refs == 0 {
+        if let Some(sha) = sha_opt.as_deref() {
+            let _ = sqlx::query("DELETE FROM adjuntos_blob WHERE sha256 = $1")
+                .bind(sha)
+                .execute(&mut **tx)
+                .await;
+        }
+        Some(resolved_storage)
+    } else {
+        None
+    }
+}
+
+async fn query_delivery_failures_for_author(
+    pool: &PgPool,
+    author_id: &str,
+) -> DbResult<Vec<DeliveryFailureDto>> {
+    let rows = sqlx::query(
+        "SELECT id, id_mensaje, id_conversacion, id_destinatario, destinatario_nombre, creado_en
+           FROM mensaje_errores_entrega
+          WHERE id_autor = $1
+          ORDER BY creado_en ASC
+          LIMIT 200",
+    )
+    .bind(author_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|_| ApiError::internal("Error leyendo avisos de entrega fallida."))?;
+
+    Ok(rows
+        .iter()
+        .map(|r| DeliveryFailureDto {
+            id: r.get(0),
+            message_id: r.get(1),
+            conversacion_id: r.get(2),
+            recipient_id: r.get(3),
+            recipient_name: r.get(4),
+            expired_at: r.get(5),
+        })
+        .collect())
+}
+
 async fn delete_conversation_and_collect_orphans(
     tx: &mut Transaction<'_, Postgres>,
     conversacion_id: &str,
@@ -3131,20 +3772,24 @@ fn map_usuario_row(row: &PgRow) -> UsuarioDto {
     }
 }
 
-fn map_mensaje_row(row: &PgRow) -> MensajeDto {
-    let contenido: String = row.get(5);
+fn map_mensaje_row(row: &PgRow, cipher: &DataCipher) -> MensajeDto {
+    let conv_id: String = row.get(4);
+    let raw_contenido: String = row.get(5);
+    let contenido = cipher.decrypt_text(&raw_contenido, &conv_id);
+    let raw_resp: Option<String> = row.get(9);
+    let resp_preview = raw_resp.map(|r| cipher.decrypt_text(&r, &conv_id));
     let tags = extract_hashtags(&contenido);
     MensajeDto {
         id: row.get(0),
         id_autor: row.get(1),
         autor_nombre: row.get(2),
         autor_id_publico: row.get(3),
-        id_conversacion: row.get(4),
+        id_conversacion: conv_id,
         contenido,
         fecha_envio: row.get(6),
         id_mensaje_respondido: row.get(7),
         respuesta_autor_nombre: row.get(8),
-        respuesta_contenido_preview: row.get(9),
+        respuesta_contenido_preview: resp_preview,
         id_tipo_mensaje: row.get(10),
         tipo_mensaje_nombre: row.get(11),
         etiquetas_cluster: tags,
@@ -3204,7 +3849,11 @@ async fn query_estados(pool: &PgPool) -> DbResult<Vec<EstadoDto>> {
         .collect())
 }
 
-async fn query_conversaciones(pool: &PgPool, user_id: &str) -> DbResult<Vec<ConversacionDto>> {
+async fn query_conversaciones(
+    pool: &PgPool,
+    cipher: &DataCipher,
+    user_id: &str,
+) -> DbResult<Vec<ConversacionDto>> {
     let rows = sqlx::query(
         "SELECT c.id,
                 c.fecha_creacion,
@@ -3279,10 +3928,12 @@ async fn query_conversaciones(pool: &PgPool, user_id: &str) -> DbResult<Vec<Conv
     Ok(rows
         .iter()
         .map(|row| {
+            let conv_id: String = row.get(0);
             let total_p: i64 = row.get(6);
             let unread: i64 = row.get(10);
             let raw_preview: Option<String> = row.get(7);
-            let clean_preview = raw_preview.map(|raw| {
+            let clean_preview = raw_preview.map(|enc| {
+                let raw = cipher.decrypt_text(&enc, &conv_id);
                 if let Some(rest) = raw.strip_prefix("GROUP_EVENT|") {
                     rest.to_owned()
                 } else if let Some(rest) = raw.strip_prefix("ATTACHMENT|") {
@@ -3301,7 +3952,7 @@ async fn query_conversaciones(pool: &PgPool, user_id: &str) -> DbResult<Vec<Conv
                 }
             });
             ConversacionDto {
-                id: row.get(0),
+                id: conv_id,
                 fecha_creacion: row.get(1),
                 titulo: row.get(2),
                 url_foto: row.get(3),

@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "echo-application"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "chrono",
  "echo-domain",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "echo-domain"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "bitflags 2.13.2",
  "chrono",
@@ -1455,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "echo-hwcodec"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "tracing",
  "windows 0.58.0",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "echo-media"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "cpal",
  "echo-domain",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "echo-net"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "chacha20poly1305",
  "futures-util",
@@ -1496,7 +1496,7 @@ dependencies = [
 
 [[package]]
 name = "echo-storage"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "chrono",
  "echo-domain",
@@ -1507,19 +1507,23 @@ dependencies = [
 
 [[package]]
 name = "echo-ui"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "arboard",
+ "chacha20poly1305",
  "chrono",
  "echo-domain",
  "echo-media",
  "echo-net",
  "echo-storage",
  "echo-unfurl",
+ "hex",
  "iced",
  "image 0.25.10",
+ "rand 0.8.8",
  "reqwest",
  "rfd",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
@@ -1527,11 +1531,12 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "x25519-dalek",
 ]
 
 [[package]]
 name = "echo-unfurl"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "echo-domain",
  "image 0.25.10",

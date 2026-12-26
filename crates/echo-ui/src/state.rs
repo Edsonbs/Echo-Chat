@@ -4,10 +4,12 @@
 //!
 //! Contains ZERO pre-created demo users, ZERO demo groups, and ZERO fake call participants.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+
+use chacha20poly1305::ChaCha20Poly1305;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use echo_domain::ids::RoomId;
@@ -49,6 +51,10 @@ use crate::session::{
 };
 use crate::spring::{DampedSpring, SpringConfig};
 use crate::updater::{just_updated_from_version, AppUpdateState, CURRENT_VERSION};
+use crate::vault::{
+    HistorySyncKeypair, LocalDeliveryStatus, LocalHistoryVault, VaultMessageRecord,
+    VaultStorageStats,
+};
 use crate::viewport::VirtualViewport;
 
 /// Maximum allowed attachment size (15 MB), strictly enforced before uploading to conserve server storage.
@@ -240,6 +246,22 @@ pub enum CallFullscreenTarget {
     RemoteWebcam(String),
     /// Remote participant's screen share stream (`user_id`).
     RemoteScreen(String),
+}
+
+/// Active category tab inside the dedicated Application Settings workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsCategory {
+    /// Microphones, audio outputs (with live kHz/bit/kbps readout), noise suppression, and input sensitivity.
+    #[default]
+    Audio,
+    /// App sounds mute, native Windows desktop notifications, and custom sound files.
+    Notifications,
+    /// Global UI & text zoom scaling (`85%`..=`145%`) for visual comfort and accessibility.
+    Accessibility,
+    /// Interface language selection (`Español` / `English`).
+    Language,
+    /// Local SQLite history vault, account-bound encrypted `.echobackup` export/import & storage stats.
+    Backups,
 }
 
 /// Currently open styled dropdown popover in the bottom call control dock.
@@ -1733,6 +1755,117 @@ pub struct SendingMessageAnimation {
     pub spring: DampedSpring,
 }
 
+/// Pending incoming request from a chat/group member asking online peers to share their local history copy.
+#[derive(Debug, Clone)]
+pub struct IncomingHistorySyncOffer {
+    /// Unique sync request ID.
+    pub request_id: String,
+    /// Target conversation ID.
+    pub conversacion_id: String,
+    /// Requester user ID.
+    pub requester_id: String,
+    /// Requester display name.
+    pub requester_name: String,
+    /// Requester ephemeral X25519 public key (64 hex chars).
+    pub requester_pubkey_hex: String,
+}
+
+/// Reassembly buffer for one incoming E2EE media file transferred during History Sync.
+#[derive(Debug, Clone)]
+pub struct PendingSyncMedia {
+    /// Original friendly filename.
+    pub file_name: String,
+    /// Expected full-file SHA-256 hex digest.
+    pub sha256: String,
+    /// Total expected chunk count.
+    pub total_chunks: u32,
+    /// Received chunks keyed by zero-based `chunk_idx`.
+    pub chunks: HashMap<u32, Vec<u8>>,
+}
+
+/// Active client-side state when the local user is REQUESTING conversation history from online peers.
+pub struct OutgoingHistorySyncState {
+    /// Unique sync request ID.
+    pub request_id: String,
+    /// Target conversation ID.
+    pub conversacion_id: String,
+    /// Requester ephemeral X25519 keypair.
+    pub keypair: HistorySyncKeypair,
+    /// Currently streaming donor user ID (changes seamlessly on failover!).
+    pub active_donor_id: Option<String>,
+    /// Currently streaming donor display name.
+    pub active_donor_name: Option<String>,
+    /// Derived E2EE ChaCha20-Poly1305 cipher for `active_donor_id`.
+    pub cipher: Option<ChaCha20Poly1305>,
+    /// Outgoing E2EE frame sequence number.
+    pub tx_seq: u64,
+    /// Number of additional standby donors queued in reserve for automatic failover.
+    pub standby_count: usize,
+    /// Human-readable status text shown in the in-chat progress banner.
+    pub status_note: String,
+    /// Total new messages committed into the local vault so far.
+    pub received_msgs: usize,
+    /// Estimated total missing messages reported by the active donor.
+    pub expected_msgs: usize,
+    /// Partial media files currently reassembling (`media_ref -> buffer`).
+    pub incoming_media: HashMap<String, PendingSyncMedia>,
+}
+
+/// Active media file being streamed chunk-by-chunk by a Donor over E2EE WebSocket frames.
+#[derive(Debug, Clone)]
+pub struct ActiveMediaChunkTx {
+    /// Original `/api/v1/attachments/...` ref.
+    pub media_ref: String,
+    /// Safe original filename.
+    pub file_name: String,
+    /// Full-file SHA-256 hex digest.
+    pub sha256: String,
+    /// Raw file bytes.
+    pub raw_bytes: Vec<u8>,
+    /// Next chunk index to transmit.
+    pub next_chunk_idx: u32,
+    /// Total chunk count.
+    pub total_chunks: u32,
+}
+
+/// Active client-side state when the local user accepted to act as a DONOR (Active or Standby Failover).
+pub struct DonorHistorySyncState {
+    /// Unique sync request ID.
+    pub request_id: String,
+    /// Target conversation ID.
+    pub conversacion_id: String,
+    /// Requester user ID.
+    pub requester_id: String,
+    /// Requester display name.
+    pub requester_name: String,
+    /// Ephemeral X25519 keypair generated for this sync session.
+    pub keypair: HistorySyncKeypair,
+    /// Derived E2EE ChaCha20-Poly1305 cipher with requester.
+    pub cipher: ChaCha20Poly1305,
+    /// `true` when actively streaming (`"active"` or `"failover_active"`), `false` while queued in `"standby"`.
+    pub is_active: bool,
+    /// Standby queue position (`1` = next in line if active donor drops).
+    pub standby_position: usize,
+    /// Outgoing E2EE frame sequence counter.
+    pub tx_seq: u64,
+    /// Remaining 350-ID manifest windows yet to negotiate with requester.
+    pub manifest_windows: VecDeque<Vec<String>>,
+    /// Local vault records indexed by message ID for O(1) lookup on `WantMessages`.
+    pub records_by_id: HashMap<String, VaultMessageRecord>,
+    /// Current window's missing messages queued to stream in small batches.
+    pub pending_messages: VecDeque<VaultMessageRecord>,
+    /// Current window's referenced media files `(media_ref, file_name, local_path)` queued to stream.
+    pub pending_media_files: VecDeque<(String, String, PathBuf)>,
+    /// Currently chunking media file, if any.
+    pub active_media_tx: Option<ActiveMediaChunkTx>,
+    /// `true` while waiting for the requester's `WantMessages` reply for the last sent `Manifest` window.
+    pub awaiting_want_reply: bool,
+    /// Total messages streamed so far.
+    pub total_sent: usize,
+    /// Timestamp of last paced transmission (protects server bandwidth).
+    pub last_tx_at: Option<Instant>,
+}
+
 /// Complete unidirectional UI state for the online Echo Chat native client.
 #[allow(clippy::struct_excessive_bools)]
 pub struct EchoUiState {
@@ -2305,8 +2438,14 @@ pub struct EchoUiState {
     pub windows_notifications_enabled: bool,
     /// User-selected custom sound file paths (`AppSoundKind::storage_key() -> path`).
     pub custom_sound_paths: HashMap<String, String>,
-    /// Optional inline feedback in `MyProfile` when configuring a custom sound `(is_error, message)`.
+    /// Optional inline feedback in `Settings` when configuring a custom sound `(is_error, message)`.
     pub sound_feedback: Option<(bool, String)>,
+    /// Selected display language (`Es` / `En`) persisted across launches and available from Auth screen.
+    pub language: crate::i18n::AppLanguage,
+    /// Global accessibility scale factor for text and interface (`0.85..=1.45`, default `1.0`).
+    pub ui_scale_factor: f32,
+    /// Active sidebar category inside the dedicated Settings workspace.
+    pub active_settings_category: SettingsCategory,
     /// Per-target 10-second kick cooldown deadlines in the active call (`target_user_id -> expiry`).
     pub call_kick_cooldowns: HashMap<String, Instant>,
     /// Per-conversation flag indicating older message history may still exist on the server.
@@ -2335,6 +2474,31 @@ pub struct EchoUiState {
     pub calendar_slide_seq: u64,
     /// Pending calendar month slide awaiting 1-frame capture completion.
     pub pending_calendar_slide: Option<PendingCalendarSlide>,
+
+    // ---------------- LOCAL VAULT, BACKUPS & MULTI-DONOR HISTORY SYNC ----------------
+    /// Per-account crash-safe local SQLite + media vault (`%LOCALAPPDATA%\EchoChat\vault_<user_id>\`).
+    pub local_vault: Option<LocalHistoryVault>,
+    /// Server-held 256-bit account backup secret (hex) enabling account-bound `.echobackup` export/import.
+    pub account_backup_key_hex: Option<String>,
+    /// Live disk & message count statistics for Settings -> Backups & Storage.
+    pub vault_stats: VaultStorageStats,
+    /// Optional `.echobackup` file chosen on the Login screen to auto-import immediately after sign-in.
+    pub login_import_backup_path: Option<PathBuf>,
+    /// `true` while an `.echobackup` export or import is running on a background thread.
+    pub backup_busy: bool,
+    /// Optional inline status `(is_error, message)` shown in Settings -> Backups & Storage.
+    pub backup_feedback: Option<(bool, String)>,
+    /// Per-message delivery status (`Pending`, `Delivered`, `Expired(who)`, `Deleted`) synced from local vault.
+    pub message_delivery_statuses: HashMap<String, LocalDeliveryStatus>,
+    /// Incoming inline-media message IDs waiting for durable local file storage BEFORE sending server ACK
+    /// (`remote_attachment_url -> Vec<msg_id>`).
+    pub pending_ack_media_msgs: HashMap<String, Vec<String>>,
+    /// Incoming conversation history sync offers from other members of a chat or group.
+    pub incoming_history_sync_offers: Vec<IncomingHistorySyncOffer>,
+    /// Active outgoing history sync request initiated by the local user (requester side).
+    pub outgoing_history_sync: Option<OutgoingHistorySyncState>,
+    /// Active or standby donor transfers volunteered by the local user (`request_id -> state`).
+    pub donor_history_syncs: HashMap<String, DonorHistorySyncState>,
 }
 
 impl std::fmt::Debug for EchoUiState {
@@ -2445,24 +2609,32 @@ impl EchoUiState {
 
         let saved = prewarmed.saved_session;
         let server_url = DEFAULT_SERVER_URL.to_owned();
-        let (token_opt, validating, initial_auth, initial_user, initial_ws) = match saved {
-            Some(s)
-                if !s.token.trim().is_empty()
-                    && s.server_url.trim_end_matches('/') == DEFAULT_SERVER_URL =>
-            {
-                let mut user = s
-                    .cached_user
-                    .map(dto_to_usuario)
-                    .unwrap_or_else(empty_user);
-                if user.id.is_empty() {
-                    user.id = s.user_id;
+        let (token_opt, validating, initial_auth, initial_user, initial_ws, saved_backup_key) =
+            match saved {
+                Some(s)
+                    if !s.token.trim().is_empty()
+                        && s.server_url.trim_end_matches('/') == DEFAULT_SERVER_URL =>
+                {
+                    let mut user = s
+                        .cached_user
+                        .map(dto_to_usuario)
+                        .unwrap_or_else(empty_user);
+                    if user.id.is_empty() {
+                        user.id = s.user_id;
+                    }
+                    let ws_handle =
+                        WsConnectionHandle::spawn(http_to_ws_url(&server_url), s.token.clone());
+                    (
+                        Some(s.token),
+                        true,
+                        true,
+                        user,
+                        Some(ws_handle),
+                        s.backup_key_hex,
+                    )
                 }
-                let ws_handle =
-                    WsConnectionHandle::spawn(http_to_ws_url(&server_url), s.token.clone());
-                (Some(s.token), true, true, user, Some(ws_handle))
-            }
-            _ => (None, false, false, empty_user(), None),
-        };
+                _ => (None, false, false, empty_user(), None, None),
+            };
 
         let api = EchoApiClient::new(&server_url, token_opt);
         let now = Local::now();
@@ -2483,6 +2655,8 @@ impl EchoUiState {
         let app_sounds_muted = audio_prefs.app_sounds_muted;
         let windows_notifications_enabled = audio_prefs.windows_notifications_enabled;
         let custom_sound_paths = audio_prefs.custom_sound_paths;
+        let language = audio_prefs.language;
+        let ui_scale_factor = audio_prefs.ui_scale_factor.clamp(0.85, 1.45);
         let audio_engine = AudioEngineHandle::start();
         audio_engine.set_mic_gain_pct(mic_volume_pct);
         audio_engine.set_noise_suppression_enabled(noise_suppression_enabled);
@@ -2800,6 +2974,9 @@ impl EchoUiState {
             windows_notifications_enabled,
             custom_sound_paths,
             sound_feedback: None,
+            language,
+            ui_scale_factor,
+            active_settings_category: SettingsCategory::Audio,
             call_kick_cooldowns: HashMap::new(),
             has_more_older_by_conv: HashMap::new(),
             loading_older_conv: None,
@@ -2814,7 +2991,24 @@ impl EchoUiState {
             calendar_slide_snapshot: None,
             calendar_slide_seq: 0,
             pending_calendar_slide: None,
+            local_vault: None,
+            account_backup_key_hex: saved_backup_key,
+            vault_stats: VaultStorageStats::default(),
+            login_import_backup_path: None,
+            backup_busy: false,
+            backup_feedback: None,
+            message_delivery_statuses: HashMap::new(),
+            pending_ack_media_msgs: HashMap::new(),
+            incoming_history_sync_offers: Vec::new(),
+            outgoing_history_sync: None,
+            donor_history_syncs: HashMap::new(),
         };
+
+        // Initialize the account's persistent local SQLite + media vault immediately on Frame 0!
+        if state.is_authenticated && !state.local_user.id.is_empty() {
+            let uid = state.local_user.id.clone();
+            state.init_local_vault_for_user(&uid);
+        }
 
         // Hydrate cached workspace & active chat immediately so Frame 0 displays real chats
         // with ZERO login flash while live online sync runs in the background.
@@ -2846,15 +3040,17 @@ impl EchoUiState {
                         .into_iter()
                         .map(dto_to_participante)
                         .collect();
-                    state
-                        .cached_messages_by_conv
-                        .insert(state.active_conversacion_id.clone(), mapped_msgs.clone());
+                    let _ = state.persist_messages_to_vault(&mapped_msgs, None);
                     state
                         .cached_participants_by_conv
                         .insert(state.active_conversacion_id.clone(), mapped_parts.clone());
-                    state.mensajes = mapped_msgs;
                     state.participantes = mapped_parts;
                 }
+                if !state.active_conversacion_id.is_empty() {
+                    let active_id = state.active_conversacion_id.clone();
+                    state.reload_conversation_from_vault(&active_id);
+                }
+                state.merge_vault_previews_into_conversaciones();
             }
         }
 
@@ -2992,6 +3188,10 @@ impl EchoUiState {
             .into_iter()
             .map(dto_to_conversacion)
             .collect();
+        if let Some(ref vault) = self.local_vault {
+            vault.upsert_conversations(&self.conversaciones);
+        }
+        self.merge_vault_previews_into_conversaciones();
         self.amigos = snap.amigos.into_iter().map(dto_to_amigo).collect();
         self.solicitudes_pendientes = snap
             .solicitudes_pendientes
@@ -3374,6 +3574,263 @@ impl EchoUiState {
         self.pending_chat_slide = None;
         self.sending_flight = None;
         self.status_banner = None;
+        self.local_vault = None;
+        self.account_backup_key_hex = None;
+        self.vault_stats = VaultStorageStats::default();
+        self.backup_busy = false;
+        self.backup_feedback = None;
+        self.message_delivery_statuses.clear();
+        self.pending_ack_media_msgs.clear();
+        self.incoming_history_sync_offers.clear();
+        self.outgoing_history_sync = None;
+        self.donor_history_syncs.clear();
+    }
+
+    // =========================================================================
+    // LOCAL VAULT, CHRONOLOGICAL MERGE & DELIVERY STATUS HELPERS
+    // =========================================================================
+
+    /// Opens (or switches to) the per-account crash-safe local SQLite + media vault,
+    /// hydrates all persistent media paths into `attachment_cache`, and refreshes storage stats.
+    pub fn init_local_vault_for_user(&mut self, user_id: &str) {
+        if user_id.trim().is_empty() {
+            return;
+        }
+        if self
+            .local_vault
+            .as_ref()
+            .is_some_and(|v| v.owner_user_id() == user_id)
+        {
+            return;
+        }
+        match LocalHistoryVault::open_for_user(user_id) {
+            Ok(vault) => {
+                for (remote_ref, local_path) in vault.load_media_path_map() {
+                    self.attachment_cache.insert(remote_ref, local_path);
+                }
+                self.vault_stats = vault.compute_stats();
+                self.local_vault = Some(vault);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to open local history vault");
+            }
+        }
+    }
+
+    /// Recomputes live message/media/disk statistics shown in Settings -> Backups & Storage.
+    pub fn refresh_vault_stats(&mut self) {
+        if let Some(ref vault) = self.local_vault {
+            for (remote_ref, local_path) in vault.load_media_path_map() {
+                self.attachment_cache.entry(remote_ref).or_insert(local_path);
+            }
+            self.vault_stats = vault.compute_stats();
+        }
+    }
+
+    /// Returns the locally tracked delivery status for `msg_id`, if any.
+    #[must_use]
+    pub fn message_delivery_status(&self, msg_id: &str) -> Option<&LocalDeliveryStatus> {
+        self.message_delivery_statuses.get(msg_id)
+    }
+
+    /// Persists a batch of messages atomically into the local account vault (`INSERT OR IGNORE`).
+    ///
+    /// Returns `true` when durable persistence succeeded (or when `msgs` is empty).
+    pub fn persist_messages_to_vault(
+        &mut self,
+        msgs: &[MensajeDetail],
+        default_status: Option<LocalDeliveryStatus>,
+    ) -> bool {
+        if msgs.is_empty() {
+            return true;
+        }
+        let Some(ref vault) = self.local_vault else {
+            return false;
+        };
+        let media_dir = vault.media_dir().to_path_buf();
+        let mut records = Vec::with_capacity(msgs.len());
+
+        for msg in msgs {
+            if msg.id.starts_with("optimistic_") || msg.id.trim().is_empty() {
+                continue;
+            }
+            let status = if msg.is_deleted_tombstone() {
+                LocalDeliveryStatus::Deleted
+            } else if let Some(ref st) = default_status {
+                st.clone()
+            } else if let Some(existing) = self.message_delivery_statuses.get(&msg.id) {
+                existing.clone()
+            } else {
+                LocalDeliveryStatus::Delivered
+            };
+
+            let (media_ref, media_local_name) = if let Some(att) = msg.parsed_attachment() {
+                if att.file_path.starts_with("/api/v1/attachments/") {
+                    let local_name = self.attachment_cache.get(&att.file_path).and_then(|p| {
+                        if p.starts_with(&media_dir) {
+                            p.file_name().and_then(|n| n.to_str()).map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    });
+                    (Some(att.file_path), local_name)
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
+            records.push(VaultMessageRecord::from_detail(
+                msg,
+                &status,
+                media_ref,
+                media_local_name,
+                None,
+            ));
+        }
+
+        if records.is_empty() {
+            return true;
+        }
+        match vault.upsert_messages_atomic(&records) {
+            Ok((inserted, _)) => {
+                for r in &records {
+                    let st = LocalDeliveryStatus::from_db(
+                        &r.delivery_status,
+                        r.delivery_error_detail.clone(),
+                    );
+                    self.message_delivery_statuses.entry(r.id.clone()).or_insert(st);
+                }
+                if inserted > 0 {
+                    self.vault_stats.total_messages =
+                        self.vault_stats.total_messages.saturating_add(inserted);
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Local vault message persistence failed");
+                false
+            }
+        }
+    }
+
+    /// Reloads `conv_id` strictly chronologically (`ORDER BY fecha_envio_ms ASC, id ASC`) from the
+    /// local account vault, preserving any in-flight optimistic messages and active `#hashtag` filter.
+    pub fn reload_conversation_from_vault(&mut self, conv_id: &str) {
+        if conv_id.trim().is_empty() {
+            return;
+        }
+        let Some(ref vault) = self.local_vault else {
+            return;
+        };
+        let vault_records = vault.load_conversation_messages(conv_id);
+        let mut details = Vec::with_capacity(vault_records.len());
+        for rec in vault_records {
+            let st = LocalDeliveryStatus::from_db(
+                &rec.delivery_status,
+                rec.delivery_error_detail.clone(),
+            );
+            self.message_delivery_statuses.insert(rec.id.clone(), st);
+            details.push(rec.to_detail());
+        }
+
+        // Cache the unfiltered chronological conversation timeline
+        self.cached_messages_by_conv
+            .insert(conv_id.to_owned(), details.clone());
+
+        if conv_id != self.active_conversacion_id {
+            return;
+        }
+
+        // Preserve any unsent optimistic bubbles while still awaiting server confirmation
+        let pending_opts: Vec<MensajeDetail> = self
+            .mensajes
+            .iter()
+            .filter(|m| m.id.starts_with("optimistic_"))
+            .cloned()
+            .collect();
+        for opt in pending_opts {
+            if !details
+                .iter()
+                .rev()
+                .take(12)
+                .any(|m| m.id_autor == opt.id_autor && m.contenido == opt.contenido)
+            {
+                details.push(opt);
+            }
+        }
+
+        // Rebuild cluster tag index from all local messages in this conversation
+        let mut clusters = BTreeSet::new();
+        for m in &details {
+            for tag in &m.etiquetas_cluster {
+                clusters.insert(tag.clone());
+            }
+        }
+        self.available_clusters = clusters.into_iter().collect();
+
+        if let Some(ref filter_tag) = self.active_cluster_filter {
+            let needle = filter_tag.to_lowercase();
+            details.retain(|m| {
+                m.etiquetas_cluster
+                    .iter()
+                    .any(|t| t.to_lowercase() == needle)
+            });
+        }
+
+        self.mensajes = details;
+    }
+
+    /// Reloads the active conversation and all sidebar conversations from the local vault
+    /// (called right after `.echobackup` import or History Sync completion).
+    pub fn reload_all_cached_conversations_from_vault(&mut self) {
+        let conv_ids: Vec<String> = self.conversaciones.iter().map(|c| c.id.clone()).collect();
+        for cid in conv_ids {
+            self.reload_conversation_from_vault(&cid);
+        }
+        if !self.active_conversacion_id.is_empty() {
+            let active = self.active_conversacion_id.clone();
+            self.reload_conversation_from_vault(&active);
+        }
+        self.merge_vault_previews_into_conversaciones();
+        self.refresh_vault_stats();
+    }
+
+    /// Enriches sidebar conversation previews & timestamps from the local vault whenever
+    /// the server already purged delivered messages from PostgreSQL!
+    pub fn merge_vault_previews_into_conversaciones(&mut self) {
+        let Some(ref vault) = self.local_vault else {
+            return;
+        };
+        let previews = vault.load_latest_previews_by_conv();
+        for conv in &mut self.conversaciones {
+            if let Some(local_prev) = previews.get(&conv.id) {
+                let server_ts = conv
+                    .ultima_actividad
+                    .as_deref()
+                    .map(crate::vault::canonical_utc_millis)
+                    .unwrap_or(0);
+                let local_ts = crate::vault::canonical_utc_millis(&local_prev.fecha_envio);
+                if conv.ultimo_mensaje_preview.is_none() || local_ts >= server_ts {
+                    conv.ultimo_mensaje_preview = Some(local_prev.contenido.clone());
+                    conv.ultima_actividad = Some(local_prev.fecha_envio.clone());
+                }
+            }
+        }
+        self.conversaciones.sort_by(|a, b| {
+            let ts_a = a
+                .ultima_actividad
+                .as_deref()
+                .map(crate::vault::canonical_utc_millis)
+                .unwrap_or(0);
+            let ts_b = b
+                .ultima_actividad
+                .as_deref()
+                .map(crate::vault::canonical_utc_millis)
+                .unwrap_or(0);
+            ts_b.cmp(&ts_a)
+        });
     }
 
     /// Stops active P2P transport, ringtone, microphone capture, webcam capture, and screen share.
@@ -3483,7 +3940,16 @@ impl EchoUiState {
             app_sounds_muted: self.app_sounds_muted,
             windows_notifications_enabled: self.windows_notifications_enabled,
             custom_sound_paths: self.custom_sound_paths.clone(),
+            language: self.language,
+            ui_scale_factor: self.ui_scale_factor,
         });
+    }
+
+    /// Zero-allocation bilingual UI text selector (`Es` / `En`) backed by `self.language`.
+    #[inline]
+    #[must_use]
+    pub const fn tr<'a>(&self, es: &'a str, en: &'a str) -> &'a str {
+        crate::i18n::pick(self.language, es, en)
     }
 
     /// Returns a mutable reference to `user_id`'s remote screen-share tile state, hydrating its

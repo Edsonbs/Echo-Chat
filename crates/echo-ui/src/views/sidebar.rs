@@ -106,6 +106,7 @@ pub fn render_top_nav_island(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
     let is_chat = effective_pane == ActiveWorkspacePane::ChatFeed;
     let is_friends = effective_pane == ActiveWorkspacePane::FriendsAndRequests;
     let is_calendar = effective_pane == ActiveWorkspacePane::SocialCalendar;
+    let is_settings = effective_pane == ActiveWorkspacePane::Settings;
 
     let nav_pos = state.nav_pill_spring.value();
     let nav_alpha = state.nav_pill_alpha_spring.value().clamp(0.0, 1.0);
@@ -123,6 +124,11 @@ pub fn render_top_nav_island(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
         TEXT_ZINC_500,
         Color::WHITE,
         (1.0 - (nav_pos - 2.0).abs()).clamp(0.0, 1.0) * nav_alpha,
+    );
+    let settings_icon_col = lerp_color(
+        TEXT_ZINC_500,
+        Color::WHITE,
+        (1.0 - (nav_pos - 3.0).abs()).clamp(0.0, 1.0) * nav_alpha,
     );
 
     let msg_btn = top_nav_circle_button(
@@ -176,8 +182,16 @@ pub fn render_top_nav_island(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
         EchoUiMessage::SwitchWorkspacePane(ActiveWorkspacePane::SocialCalendar),
     );
 
+    let settings_btn = top_nav_circle_button(
+        Icon::Settings,
+        is_settings,
+        settings_icon_col,
+        btn_size,
+        EchoUiMessage::SwitchWorkspacePane(ActiveWorkspacePane::Settings),
+    );
+
     let tab_gap = 4.0_f32;
-    let tabs_strip_w = btn_size * 3.0 + tab_gap * 2.0;
+    let tabs_strip_w = btn_size * 4.0 + tab_gap * 3.0;
     let sliding_focus_bg = Canvas::new(NavPillFocusCanvas {
         indicator_pos: nav_pos,
         indicator_alpha: nav_alpha,
@@ -189,7 +203,7 @@ pub fn render_top_nav_island(state: &EchoUiState) -> Element<'_, EchoUiMessage> 
 
     let animated_tabs_strip = stack![
         sliding_focus_bg,
-        row![msg_btn, friends_btn, calendar_btn]
+        row![msg_btn, friends_btn, calendar_btn, settings_btn]
             .spacing(tab_gap)
             .align_y(Alignment::Center),
     ]
@@ -233,10 +247,11 @@ fn render_active_call_top_pill(
         return None;
     }
     let (status_label, call_title) = match &state.call_phase {
-        CallSessionPhase::Active { title, .. } => ("En llamada", title.as_str()),
-        CallSessionPhase::OutgoingRinging { target_title, .. } => {
-            ("Llamando...", target_title.as_str())
-        }
+        CallSessionPhase::Active { title, .. } => (state.tr("En llamada", "In call"), title.as_str()),
+        CallSessionPhase::OutgoingRinging { target_title, .. } => (
+            state.tr("Llamando...", "Calling..."),
+            target_title.as_str(),
+        ),
         CallSessionPhase::Idle | CallSessionPhase::IncomingRinging { .. } => {
             if state.call_pill_last_status.is_empty() {
                 return None;
@@ -412,7 +427,7 @@ pub fn render_sidebar(
 
     let unread_total = state.total_unread_messages();
 
-    let mut header_top = row![text("Mensajes")
+    let mut header_top = row![text(state.tr("Mensajes", "Messages"))
         .size(20)
         .color(TEXT_PRIMARY)
         .wrapping(text::Wrapping::None)]
@@ -420,9 +435,11 @@ pub fn render_sidebar(
 
     if unread_total > 0 {
         let badge_label = if unread_total == 1 {
-            "1 NUEVO".to_owned()
-        } else {
+            state.tr("1 NUEVO", "1 NEW").to_owned()
+        } else if state.language == crate::i18n::AppLanguage::Es {
             format!("{unread_total} NUEVOS")
+        } else {
+            format!("{unread_total} NEW")
         };
         header_top = header_top.push(Space::with_width(8)).push(
             container(
@@ -451,7 +468,7 @@ pub fn render_sidebar(
                     row![
                         Icon::Plus.view(13.0, INDIGO_400),
                         Space::with_width(4),
-                        text("Nuevo")
+                        text(state.tr("Nuevo", "New"))
                             .size(12)
                             .color(TEXT_PRIMARY)
                             .wrapping(text::Wrapping::None),
@@ -473,7 +490,13 @@ pub fn render_sidebar(
     let mut search_row = row![
         Icon::Search.view(15.0, TEXT_ZINC_500),
         Space::with_width(8),
-        text_input("Buscar conversación o usuario...", &state.search_query)
+        text_input(
+            state.tr(
+                "Buscar conversación o usuario...",
+                "Search conversations or users...",
+            ),
+            &state.search_query,
+        )
             .on_input(EchoUiMessage::SearchQueryChanged)
             .padding([6, 0])
             .size(13)
@@ -505,7 +528,7 @@ pub fn render_sidebar(
                 row![
                     Icon::Hash.view(12.0, ACCENT_HARMONIC_AMBER),
                     Space::with_width(4),
-                    text(format!("Filtrando por {tag}"))
+                    text(format!("{} {tag}", state.tr("Filtrando por", "Filtering by")))
                         .size(11)
                         .color(ACCENT_HARMONIC_AMBER)
                         .wrapping(text::Wrapping::None),
@@ -549,10 +572,15 @@ fn render_conversation_cards(
     if state.conversaciones.is_empty() {
         return container(
             column![
-                text("Sin conversaciones aún").size(13).color(TEXT_PRIMARY),
-                text("Añade a tus amigos por @usuario en la pestaña de Vínculos o pulsa \"+ Nuevo\".")
-                    .size(11)
-                    .color(TEXT_MUTED),
+                text(state.tr("Sin conversaciones aún", "No conversations yet"))
+                    .size(13)
+                    .color(TEXT_PRIMARY),
+                text(state.tr(
+                    "Añade a tus amigos por @usuario en la pestaña de Vínculos o pulsa \"+ Nuevo\".",
+                    "Add friends by @username in the Friends tab or click \"+ New\"."
+                ))
+                .size(11)
+                .color(TEXT_MUTED),
             ]
             .spacing(6)
             .padding([12, 8]),
@@ -676,8 +704,8 @@ fn render_conversation_cards(
         let raw_preview = conv
             .ultimo_mensaje_preview
             .as_deref()
-            .unwrap_or("Sin mensajes aún");
-        let cleaned_preview = format_sidebar_preview(raw_preview);
+            .unwrap_or_else(|| state.tr("Sin mensajes aún", "No messages yet"));
+        let cleaned_preview = format_sidebar_preview(state, raw_preview);
         let short_preview = truncate_with_ellipsis(&cleaned_preview, preview_max_chars);
 
         let time_label = format_sidebar_timestamp(conv.ultima_actividad.as_deref(), state.now);
@@ -803,10 +831,15 @@ fn render_conversation_cards(
     if matched_count == 0 && !filter_q.is_empty() {
         return container(
             column![
-                text("Sin coincidencias").size(13).color(TEXT_PRIMARY),
-                text("No hay conversaciones ni usuarios con ese nombre.")
-                    .size(11)
-                    .color(TEXT_MUTED),
+                text(state.tr("Sin coincidencias", "No matches"))
+                    .size(13)
+                    .color(TEXT_PRIMARY),
+                text(state.tr(
+                    "No hay conversaciones ni usuarios con ese nombre.",
+                    "No conversations or users match that search."
+                ))
+                .size(11)
+                .color(TEXT_MUTED),
             ]
             .spacing(4)
             .padding([12, 8]),
@@ -818,7 +851,7 @@ fn render_conversation_cards(
     col.into()
 }
 
-fn format_sidebar_preview(raw: &str) -> String {
+fn format_sidebar_preview(state: &EchoUiState, raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("GROUP_EVENT|") {
         return rest.to_owned();
     }
@@ -829,7 +862,8 @@ fn format_sidebar_preview(raw: &str) -> String {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(1);
         return format!(
-            "Llamada · {}",
+            "{} · {}",
+            state.tr("Llamada", "Call"),
             crate::state::format_call_duration_human(secs)
         );
     }
@@ -843,12 +877,17 @@ fn format_sidebar_preview(raw: &str) -> String {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let secs = secs_f.round() as u32;
         if secs > 0 {
-            return format!("Nota de voz ({}:{:02})", secs / 60, secs % 60);
+            return format!(
+                "{} ({}:{:02})",
+                state.tr("Nota de voz", "Voice note"),
+                secs / 60,
+                secs % 60
+            );
         }
-        return "Nota de voz".to_owned();
+        return state.tr("Nota de voz", "Voice note").to_owned();
     }
     if raw.starts_with("nota_voz_") && raw.contains(".wav") {
-        return "Nota de voz".to_owned();
+        return state.tr("Nota de voz", "Voice note").to_owned();
     }
     raw.to_owned()
 }

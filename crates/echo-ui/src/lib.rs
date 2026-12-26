@@ -11,6 +11,7 @@ pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/echo-icon.png");
 
 pub mod app;
 pub mod emoji_catalog;
+pub mod i18n;
 pub mod icons;
 pub mod message;
 pub mod mosaic_layout;
@@ -24,6 +25,7 @@ pub mod tactile_button;
 pub mod theme;
 pub mod time_fmt;
 pub mod updater;
+pub mod vault;
 pub mod viewport;
 pub mod views;
 
@@ -224,7 +226,8 @@ mod tests {
         assert_eq!(ActiveWorkspacePane::ChatFeed.tab_order(), 0);
         assert_eq!(ActiveWorkspacePane::FriendsAndRequests.tab_order(), 1);
         assert_eq!(ActiveWorkspacePane::SocialCalendar.tab_order(), 2);
-        assert_eq!(ActiveWorkspacePane::SpatialRoom3D.tab_order(), 3);
+        assert_eq!(ActiveWorkspacePane::Settings.tab_order(), 3);
+        assert_eq!(ActiveWorkspacePane::SpatialRoom3D.tab_order(), 4);
 
         let mut slide = DampedSpring::new(0.0, SpringConfig::SLIDE_GLIDE);
         slide.set_target(1.0);

@@ -2369,7 +2369,7 @@ fn open_loopback_stream(
             info!(
                 rate = filtered.sample_rate(),
                 channels = filtered.channels(),
-                "Started WASAPI Process Loopback for screen-share audio (Echo Chat + Discord excluded)"
+                "Started WASAPI Process Loopback for screen-share audio (Echo Chat + background voice apps excluded)"
             );
             return Some(ActiveLoopbackStream::ProcessFiltered(filtered));
         }

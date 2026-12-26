@@ -43,9 +43,15 @@ pub fn render_call_ringing_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
             });
 
             let call_label = if *with_video {
-                format!("Videollamada entrante ({audio_mode} P2P cifrada)")
-            } else {
+                if state.language == crate::i18n::AppLanguage::Es {
+                    format!("Videollamada entrante ({audio_mode} P2P cifrada)")
+                } else {
+                    format!("Incoming video call ({audio_mode} encrypted P2P)")
+                }
+            } else if state.language == crate::i18n::AppLanguage::Es {
                 format!("Llamada de voz entrante ({audio_mode} P2P cifrada)")
+            } else {
+                format!("Incoming voice call ({audio_mode} encrypted P2P)")
             };
 
             let card = container(
@@ -53,16 +59,19 @@ pub fn render_call_ringing_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
                     render_user_avatar(state, resolved_avatar, initials, 72.0, 24),
                     text(caller_name).size(20).color(TEXT_PRIMARY),
                     text(call_label).size(13).color(ACCENT_RESONANCE_CYAN),
-                    text("Puedes unirte con micrófono y elegir tu cámara (o sin cámara) al entrar.")
-                        .size(11)
-                        .color(TEXT_MUTED),
+                    text(state.tr(
+                        "Puedes unirte con micrófono y elegir tu cámara (o sin cámara) al entrar.",
+                        "Join with microphone and choose your camera (or audio-only) once connected."
+                    ))
+                    .size(11)
+                    .color(TEXT_MUTED),
                     Space::with_height(8),
                     row![
                         button(
                             row![
                                 Icon::Close.view(15.0, ACCENT_CRIMSON),
                                 Space::with_width(8),
-                                text("Colgar / Rechazar").size(13),
+                                text(state.tr("Colgar / Rechazar", "Decline")).size(13),
                             ]
                             .align_y(Alignment::Center)
                         )
@@ -77,7 +86,7 @@ pub fn render_call_ringing_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
                                     Icon::Phone.view(15.0, ACCENT_EMERALD_SYNC)
                                 },
                                 Space::with_width(8),
-                                text("Aceptar Llamada").size(13),
+                                text(state.tr("Aceptar Llamada", "Accept Call")).size(13),
                             ]
                             .align_y(Alignment::Center)
                         )

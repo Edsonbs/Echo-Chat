@@ -3,11 +3,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -597,5 +600,172 @@ impl RateLimiter {
         }
         entries.push_back(now);
         true
+    }
+}
+
+/// Authenticated encryption at rest (**ChaCha20-Poly1305 AEAD, 256-bit key**) protecting
+/// persisted messages in PostgreSQL and attachment blobs on server disk.
+///
+/// - Uses random 96-bit CSPRNG nonces (`OsRng`) per message/blob and binds Associated Data (`AAD`,
+///   such as `conversacion_id` or `storage_name`) so ciphertexts cannot be forged, tampered with,
+///   or relocated across chats.
+/// - Fully backwards-compatible with legacy unencrypted records created prior to encryption at rest.
+#[derive(Clone)]
+pub struct DataCipher {
+    key: [u8; 32],
+}
+
+const ENC_TEXT_PREFIX: &str = "enc:v1:";
+const ENC_BLOB_MAGIC: &[u8; 8] = b"ECHOENC1";
+
+impl DataCipher {
+    /// Creates a cipher directly from a 256-bit key (used for deterministic tests).
+    #[must_use]
+    pub const fn from_raw_key(key: [u8; 32]) -> Self {
+        Self { key }
+    }
+
+    /// Loads the 256-bit master key from `ECHO_ENCRYPTION_KEY` (64 hex chars) or
+    /// `<data_dir>/.echo_master.key`. If neither exists, generates a fresh CSPRNG 256-bit key
+    /// and saves it atomically with strict `0o600` permissions on Unix.
+    pub fn load_or_create(data_dir: &Path) -> Result<Self, String> {
+        if let Ok(env_hex) = std::env::var("ECHO_ENCRYPTION_KEY") {
+            let trimmed = env_hex.trim();
+            if !trimmed.is_empty() {
+                return Self::from_hex_key(trimmed)
+                    .map_err(|e| format!("ECHO_ENCRYPTION_KEY inválida: {e}"));
+            }
+        }
+
+        let key_path = data_dir.join(".echo_master.key");
+        if let Ok(stored) = std::fs::read_to_string(&key_path) {
+            return Self::from_hex_key(stored.trim())
+                .map_err(|e| format!("Clave maestra corrupta en {}: {e}", key_path.display()));
+        }
+
+        let mut key = [0_u8; 32];
+        OsRng.fill_bytes(&mut key);
+        let hex_key = hex::encode(key);
+        std::fs::write(&key_path, &hex_key).map_err(|e| {
+            format!(
+                "No se pudo guardar la clave maestra en {}: {e}",
+                key_path.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(Self { key })
+    }
+
+    fn from_hex_key(hex_str: &str) -> Result<Self, String> {
+        let bytes = hex::decode(hex_str).map_err(|_| "debe ser hexadecimal válido (64 caracteres)")?;
+        if bytes.len() != 32 {
+            return Err(format!("longitud esperada 32 bytes (64 hex), recibidos {}", bytes.len()));
+        }
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(&bytes);
+        Ok(Self { key })
+    }
+
+    /// Encrypts UTF-8 message content with ChaCha20-Poly1305 AEAD bound to `aad` (`conversacion_id`).
+    pub fn encrypt_text(&self, plaintext: &str, aad: &str) -> Result<String, String> {
+        let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
+            .map_err(|_| "Error inicializando cifrador de mensajes.".to_owned())?;
+        let mut nonce_bytes = [0_u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "Error cifrando mensaje.".to_owned())?;
+        Ok(format!(
+            "{ENC_TEXT_PREFIX}{}:{}",
+            hex::encode(nonce_bytes),
+            hex::encode(ct)
+        ))
+    }
+
+    /// Transparently decrypts `enc:v1:...` messages bound to `aad`; passes legacy plaintext through unchanged.
+    #[must_use]
+    pub fn decrypt_text(&self, stored: &str, aad: &str) -> String {
+        let Some(rest) = stored.strip_prefix(ENC_TEXT_PREFIX) else {
+            return stored.to_owned();
+        };
+        let Some((nonce_hex, ct_hex)) = rest.split_once(':') else {
+            return "[Mensaje cifrado ilegible]".to_owned();
+        };
+        let (Ok(nonce_bytes), Ok(ct)) = (hex::decode(nonce_hex), hex::decode(ct_hex)) else {
+            return "[Mensaje cifrado ilegible]".to_owned();
+        };
+        if nonce_bytes.len() != 12 {
+            return "[Mensaje cifrado ilegible]".to_owned();
+        }
+        let Ok(cipher) = ChaCha20Poly1305::new_from_slice(&self.key) else {
+            return "[Mensaje cifrado ilegible]".to_owned();
+        };
+        match cipher.decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ct,
+                aad: aad.as_bytes(),
+            },
+        ) {
+            Ok(plain) => String::from_utf8(plain)
+                .unwrap_or_else(|_| "[Mensaje cifrado con formato inválido]".to_owned()),
+            Err(_) => "[Mensaje cifrado — clave no coincidente]".to_owned(),
+        }
+    }
+
+    /// Encrypts a binary attachment blob for disk storage (`ECHOENC1 || nonce12 || ct+tag`).
+    pub fn encrypt_blob(&self, plaintext: &[u8], aad: &str) -> Result<Vec<u8>, String> {
+        let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
+            .map_err(|_| "Error inicializando cifrador de archivos.".to_owned())?;
+        let mut nonce_bytes = [0_u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "Error cifrando archivo adjunto.".to_owned())?;
+        let mut out = Vec::with_capacity(ENC_BLOB_MAGIC.len() + 12 + ct.len());
+        out.extend_from_slice(ENC_BLOB_MAGIC);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Transparently decrypts an `ECHOENC1` blob; passes legacy unencrypted blobs through unchanged.
+    pub fn decrypt_blob(&self, stored: &[u8], aad: &str) -> Result<Vec<u8>, String> {
+        if !stored.starts_with(ENC_BLOB_MAGIC) {
+            return Ok(stored.to_vec());
+        }
+        if stored.len() < ENC_BLOB_MAGIC.len() + 12 + 16 {
+            return Err("Archivo cifrado truncado o corrupto.".to_owned());
+        }
+        let nonce_bytes = &stored[ENC_BLOB_MAGIC.len()..ENC_BLOB_MAGIC.len() + 12];
+        let ct = &stored[ENC_BLOB_MAGIC.len() + 12..];
+        let cipher = ChaCha20Poly1305::new_from_slice(&self.key)
+            .map_err(|_| "Error inicializando descifrador de archivos.".to_owned())?;
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "Fallo de integridad al descifrar el archivo adjunto.".to_owned())
     }
 }

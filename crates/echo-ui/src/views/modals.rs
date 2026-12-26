@@ -8,11 +8,11 @@
 use chrono::{Datelike, NaiveDate};
 use echo_storage::models::{RolGrupoNivel, UsuarioRecord};
 use iced::widget::{
-    canvas, column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable,
-    slider, stack, text, text_input, Canvas, Space,
+    column, container, horizontal_rule, image as iced_image, mouse_area, row, scrollable,
+    slider, stack, text, text_input, Space,
 };
 use crate::tactile_button::button;
-use iced::{Alignment, Color, ContentFit, Element, Length, Padding, Point, Rectangle, Size};
+use iced::{Alignment, Color, ContentFit, Element, Length, Padding};
 
 use crate::icons::Icon;
 use crate::message::{ActiveWorkspacePane, ContextMenuTarget, EchoUiMessage};
@@ -21,8 +21,9 @@ use crate::state::{
     ModalSourceKind, NestedMemberMorphSource, TIMEOUT_LEVELS,
 };
 use crate::theme::{
-    active_resonance_badge_style, amber_pill_button_style, avatar_circle_style, composite_over,
-    danger_pill_button_style, dark_scrollable_style, emerald_pill_button_style,
+    active_resonance_badge_style, amber_pill_button_style, avatar_circle_style,
+    calendar_cell_free_style, calendar_cell_full_style, calendar_cell_partial_style,
+    calendar_cell_selected_style, composite_over, danger_pill_button_style, dark_scrollable_style, emerald_pill_button_style,
     floating_input_style, ghost_text_button_style, icon_circle_button_style,
     list_item_button_style, modal_card_morph_style, modal_card_morph_style_ex, modal_card_style,
     modal_dim_30pct_style, primary_pill_button_style, resonance_card_style,
@@ -1090,6 +1091,12 @@ fn render_conversation_context_menu<'a>(
                 EchoUiMessage::MarkConversationUnread(conv_id.to_owned()),
             ));
         }
+        col = col.push(context_menu_item(
+            Icon::Refresh,
+            ACCENT_RESONANCE_CYAN,
+            state.tr("Solicitar historial del grupo", "Request group history"),
+            EchoUiMessage::RequestConversationHistory(conv_id.to_owned()),
+        ));
         col = col.push(horizontal_rule(1).style(subtle_rule_style));
         col = col.push(context_menu_item(
             Icon::LogOut,
@@ -1141,6 +1148,12 @@ fn render_conversation_context_menu<'a>(
             ));
         }
         col = col
+            .push(context_menu_item(
+                Icon::Refresh,
+                ACCENT_RESONANCE_CYAN,
+                state.tr("Solicitar historial del chat", "Request chat history"),
+                EchoUiMessage::RequestConversationHistory(conv_id.to_owned()),
+            ))
             .push(horizontal_rule(1).style(subtle_rule_style))
             .push(context_menu_item(
                 Icon::LogOut,
@@ -1445,12 +1458,12 @@ fn render_remote_stream_context_menu<'a>(
                         Icon::Volume.view(13.0, ACCENT_EMERALD_SYNC)
                     },
                     Space::with_width(6),
-                    text("Volumen de la retransmisión")
+                    text(state.tr("Volumen de la retransmisión", "Stream volume"))
                         .size(12)
                         .color(TEXT_PRIMARY),
                     Space::with_width(Length::Fill),
                     text(if audio_muted {
-                        "Silenciado".to_owned()
+                        state.tr("Silenciado", "Muted").to_owned()
                     } else {
                         format!("{volume_pct:.0}%")
                     })
@@ -1476,7 +1489,10 @@ fn render_remote_stream_context_menu<'a>(
                     Space::with_width(Length::Fill),
                     text("200%").size(9).color(ACCENT_EMERALD_SYNC),
                 ],
-                text("Ajusta de forma independiente el volumen del audio de esta retransmisión (hasta 200%).")
+                text(state.tr(
+                    "Ajusta de forma independiente el volumen del audio de esta retransmisión (hasta 200%).",
+                    "Independently adjust this stream's audio volume (up to 200%)."
+                ))
                     .size(10)
                     .color(TEXT_MUTED),
             ]
@@ -1498,9 +1514,9 @@ fn render_remote_stream_context_menu<'a>(
                 ACCENT_HARMONIC_AMBER
             },
             if audio_muted {
-                "Activar audio de la retransmisión"
+                state.tr("Activar audio de la retransmisión", "Unmute stream audio")
             } else {
-                "Silenciar audio de la retransmisión"
+                state.tr("Silenciar audio de la retransmisión", "Mute stream audio")
             },
             EchoUiMessage::ToggleRemoteScreenAudioMute(uid_mute),
         ),
@@ -1511,14 +1527,14 @@ fn render_remote_stream_context_menu<'a>(
         col = col.push(context_menu_item(
             Icon::EyeOff,
             ACCENT_CRIMSON,
-            "Dejar de ver retransmisión",
+            state.tr("Dejar de ver retransmisión", "Stop watching stream"),
             EchoUiMessage::UnwatchRemoteScreen(uid_watch),
         ));
     } else {
         col = col.push(context_menu_item(
             Icon::Eye,
             ACCENT_RESONANCE_CYAN,
-            "Ver retransmisión",
+            state.tr("Ver retransmisión", "Watch stream"),
             EchoUiMessage::WatchRemoteScreen(uid_watch),
         ));
     }
@@ -1590,7 +1606,9 @@ fn render_call_participant_context_menu<'a>(
                     row![
                         Icon::Mic.view(12.0, ACCENT_EMERALD_SYNC),
                         Space::with_width(6),
-                        text("Volumen de mi micrófono").size(11).color(TEXT_PRIMARY),
+                        text(state.tr("Volumen de mi micrófono", "My microphone volume"))
+                            .size(11)
+                            .color(TEXT_PRIMARY),
                         Space::with_width(Length::Fill),
                         text(format!("{volume_pct:.0}%"))
                             .size(11)
@@ -1611,7 +1629,10 @@ fn render_call_participant_context_menu<'a>(
                         Space::with_width(Length::Fill),
                         text("200%").size(9).color(ACCENT_EMERALD_SYNC),
                     ],
-                    text("Aumenta tu voz saliente hasta un 200% (los demás aún pueden subirte otro 200%).")
+                    text(state.tr(
+                        "Aumenta tu voz saliente hasta un 200% (los demás aún pueden subirte otro 200%).",
+                        "Boost your outgoing mic up to 200% (others can still adjust you up to 200%)."
+                    ))
                         .size(10)
                         .color(TEXT_MUTED),
                 ]
@@ -1629,9 +1650,9 @@ fn render_call_participant_context_menu<'a>(
                     TEXT_ZINC_500
                 },
                 if state.noise_suppression_enabled {
-                    "Supresión de ruido: Activada"
+                    state.tr("Supresión de ruido: Activada", "Noise suppression: On")
                 } else {
-                    "Supresión de ruido: Desactivada"
+                    state.tr("Supresión de ruido: Desactivada", "Noise suppression: Off")
                 },
                 EchoUiMessage::ToggleNoiseSuppression,
             ),
@@ -1647,9 +1668,9 @@ fn render_call_participant_context_menu<'a>(
                     ACCENT_HARMONIC_AMBER
                 },
                 if peer_is_muted {
-                    "Activar mi micrófono"
+                    state.tr("Activar mi micrófono", "Unmute my microphone")
                 } else {
-                    "Silenciar mi micrófono"
+                    state.tr("Silenciar mi micrófono", "Mute my microphone")
                 },
                 EchoUiMessage::ToggleLocalMute,
             ),
@@ -1665,9 +1686,9 @@ fn render_call_participant_context_menu<'a>(
                     ACCENT_CRIMSON
                 },
                 if peer_is_deafened {
-                    "Quitar ensordecimiento"
+                    state.tr("Quitar ensordecimiento", "Undeafen")
                 } else {
-                    "Ensordecerme"
+                    state.tr("Ensordecerme", "Deafen")
                 },
                 EchoUiMessage::ToggleLocalDeafen,
             ),
@@ -1717,7 +1738,9 @@ fn render_call_participant_context_menu<'a>(
                 row![
                     Icon::Volume.view(13.0, INDIGO_400),
                     Space::with_width(6),
-                    text("Volumen de usuario").size(12).color(TEXT_PRIMARY),
+                    text(state.tr("Volumen de usuario", "User volume"))
+                        .size(12)
+                        .color(TEXT_PRIMARY),
                     Space::with_width(Length::Fill),
                     text(format!("{volume_pct:.0}%"))
                         .size(12)
@@ -1758,9 +1781,9 @@ fn render_call_participant_context_menu<'a>(
                 UNREAD_PURPLE_BRIGHT
             },
             if is_locally_muted {
-                "Quitar silencio (para mí)"
+                state.tr("Quitar silencio (para mí)", "Unmute (for me)")
             } else {
-                "Silenciar para mí"
+                state.tr("Silenciar para mí", "Mute for me")
             },
             EchoUiMessage::ToggleLocalMutePeer(user_id.to_owned()),
         ),
@@ -1776,7 +1799,10 @@ fn render_call_participant_context_menu<'a>(
                     row![
                         Icon::PhoneOff.view(13.0, TEXT_ZINC_500),
                         Space::with_width(8),
-                        text(format!("Echar de la llamada ({rem_secs} s)"))
+                        text(format!(
+                            "{} ({rem_secs} s)",
+                            state.tr("Echar de la llamada", "Kick from call")
+                        ))
                             .size(12)
                             .color(TEXT_ZINC_500),
                     ]
@@ -1791,7 +1817,7 @@ fn render_call_participant_context_menu<'a>(
             col = col.push(context_menu_item(
                 Icon::PhoneOff,
                 ACCENT_HARMONIC_AMBER,
-                "Echar de la llamada",
+                state.tr("Echar de la llamada", "Kick from call"),
                 EchoUiMessage::KickFromCall(user_id.to_owned()),
             ));
         }
@@ -1804,7 +1830,7 @@ fn render_call_participant_context_menu<'a>(
             col = col.push(context_menu_item(
                 Icon::Mic,
                 ACCENT_EMERALD_SYNC,
-                "Quitar silencio (para todos)",
+                state.tr("Quitar silencio (para todos)", "Unmute (for everyone)"),
                 EchoUiMessage::RemoteMuteCallParticipant {
                     user_id: user_id.to_owned(),
                     muted: false,
@@ -1814,7 +1840,7 @@ fn render_call_participant_context_menu<'a>(
             col = col.push(context_menu_item(
                 Icon::ServerMicOff,
                 ACCENT_CRIMSON,
-                "Silenciar micrófono (para todos)",
+                state.tr("Silenciar micrófono (para todos)", "Server mute microphone"),
                 EchoUiMessage::RemoteMuteCallParticipant {
                     user_id: user_id.to_owned(),
                     muted: true,
@@ -1826,7 +1852,10 @@ fn render_call_participant_context_menu<'a>(
                         row![
                             Icon::MicOff.view(11.0, ACCENT_HARMONIC_AMBER),
                             Space::with_width(6),
-                            text("Se silenció él mismo (privado)")
+                            text(state.tr(
+                                "Se silenció él mismo (privado)",
+                                "Self-muted (private)"
+                            ))
                                 .size(10)
                                 .color(TEXT_MUTED),
                         ]
@@ -1840,7 +1869,7 @@ fn render_call_participant_context_menu<'a>(
             col = col.push(context_menu_item(
                 Icon::Headphones,
                 ACCENT_EMERALD_SYNC,
-                "Quitar ensordecimiento (servidor)",
+                state.tr("Quitar ensordecimiento (servidor)", "Remove server deafen"),
                 EchoUiMessage::RemoteDeafenCallParticipant {
                     user_id: user_id.to_owned(),
                     deafened: false,
@@ -1850,7 +1879,7 @@ fn render_call_participant_context_menu<'a>(
             col = col.push(context_menu_item(
                 Icon::HeadphonesOff,
                 ACCENT_CRIMSON,
-                "Ensordecer usuario",
+                state.tr("Ensordecer usuario", "Server deafen user"),
                 EchoUiMessage::RemoteDeafenCallParticipant {
                     user_id: user_id.to_owned(),
                     deafened: true,
@@ -1870,7 +1899,9 @@ fn render_call_participant_context_menu<'a>(
                     row![
                         Icon::Clock.view(13.0, ACCENT_CRIMSON),
                         Space::with_width(6),
-                        text("Expulsión temporal").size(12).color(ACCENT_CRIMSON),
+                        text(state.tr("Expulsión temporal", "Temporary timeout"))
+                            .size(12)
+                            .color(ACCENT_CRIMSON),
                         Space::with_width(Length::Fill),
                         text(dur_label).size(11).color(TEXT_PRIMARY),
                     ]
@@ -1886,13 +1917,17 @@ fn render_call_participant_context_menu<'a>(
                         Space::with_width(Length::Fill),
                         text("1h").size(9).color(TEXT_ZINC_500),
                         Space::with_width(Length::Fill),
-                        text("1 sem").size(9).color(TEXT_ZINC_500),
+                        text(state.tr("1 sem", "1 wk")).size(9).color(TEXT_ZINC_500),
                     ],
                     button(
                         row![
                             Icon::UserMinus.view(13.0, ACCENT_CRIMSON),
                             Space::with_width(6),
-                            text(format!("Echar temporalmente ({dur_label})")).size(12),
+                            text(format!(
+                                "{} ({dur_label})",
+                                state.tr("Echar temporalmente", "Timeout member")
+                            ))
+                            .size(12),
                         ]
                         .align_y(Alignment::Center)
                     )
@@ -1921,7 +1956,7 @@ fn render_call_participant_context_menu<'a>(
 }
 
 fn render_image_context_menu<'a>(
-    _state: &'a EchoUiState,
+    state: &'a EchoUiState,
     file_path: &str,
     file_name: &str,
     msg_id: Option<&str>,
@@ -1946,7 +1981,7 @@ fn render_image_context_menu<'a>(
         context_menu_item(
             Icon::Download,
             ACCENT_EMERALD_SYNC,
-            "Guardar imagen...",
+            state.tr("Guardar imagen...", "Save image..."),
             EchoUiMessage::SaveImageAs {
                 source_path: file_path.to_owned(),
                 suggested_name: file_name.to_owned(),
@@ -1955,13 +1990,13 @@ fn render_image_context_menu<'a>(
         context_menu_item(
             Icon::Copy,
             ACCENT_RESONANCE_CYAN,
-            "Copiar imagen",
+            state.tr("Copiar imagen", "Copy image"),
             EchoUiMessage::CopyImageToClipboard(file_path.to_owned()),
         ),
         context_menu_item(
             Icon::Maximize,
             INDIGO_400,
-            "Ver en pantalla completa",
+            state.tr("Ver en pantalla completa", "View fullscreen"),
             EchoUiMessage::OpenImageLightbox {
                 file_path: file_path.to_owned(),
                 file_name: file_name.to_owned(),
@@ -2001,459 +2036,6 @@ fn context_menu_item<'a>(
 }
 
 #[allow(clippy::too_many_lines)]
-/// Live Discord-style microphone input sensitivity bar showing:
-/// - Below-threshold amber zone (left of threshold) and active emerald green zone (right)
-/// - Real-time animated microphone waveform level shadow extending from `-100 dB` to `0 dB`
-/// - Crisp white threshold marker line when manual sensitivity is active.
-struct MicSensitivityMeterCanvas {
-    level_db: f32,
-    threshold_db: f32,
-    auto_mode: bool,
-    gate_open: bool,
-}
-
-impl canvas::Program<EchoUiMessage> for MicSensitivityMeterCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        _theme: &iced::Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let w = bounds.width.max(1.0);
-        let h = bounds.height.max(1.0);
-        let r = (h * 0.5).min(8.0);
-
-        let level_t = ((self.level_db + 100.0) / 100.0).clamp(0.0, 1.0);
-        let thresh_t = ((self.threshold_db + 100.0) / 100.0).clamp(0.0, 1.0);
-
-        let make_rounded = |x: f32, y: f32, rw: f32, rh: f32, rad: f32| -> canvas::Path {
-            let rad = rad.min(rw * 0.5).min(rh * 0.5).max(0.0);
-            canvas::Path::new(|b| {
-                b.move_to(Point::new(x + rad, y));
-                b.line_to(Point::new(x + rw - rad, y));
-                b.quadratic_curve_to(Point::new(x + rw, y), Point::new(x + rw, y + rad));
-                b.line_to(Point::new(x + rw, y + rh - rad));
-                b.quadratic_curve_to(Point::new(x + rw, y + rh), Point::new(x + rw - rad, y + rh));
-                b.line_to(Point::new(x + rad, y + rh));
-                b.quadratic_curve_to(Point::new(x, y + rh), Point::new(x, y + rh - rad));
-                b.line_to(Point::new(x, y + rad));
-                b.quadratic_curve_to(Point::new(x, y), Point::new(x + rad, y));
-                b.close();
-            })
-        };
-
-        // 1. Base track (dark obsidian surface)
-        frame.fill(
-            &make_rounded(0.0, 0.0, w, h, r),
-            Color::from_rgb(0.060, 0.064, 0.084),
-        );
-
-        // 2. Subtle Discord-style zones: muted amber left of threshold, deep emerald right of threshold
-        if !self.auto_mode {
-            let tx = (w * thresh_t).clamp(0.0, w);
-            if tx > 2.0 {
-                frame.fill(
-                    &make_rounded(1.0, 1.0, (tx - 1.0).max(0.0), (h - 2.0).max(1.0), r),
-                    Color::from_rgba(0.96, 0.62, 0.04, 0.16),
-                );
-            }
-            if w - tx > 2.0 {
-                frame.fill(
-                    &make_rounded(tx, 1.0, (w - tx - 1.0).max(0.0), (h - 2.0).max(1.0), r),
-                    Color::from_rgba(0.06, 0.73, 0.51, 0.16),
-                );
-            }
-        } else {
-            frame.fill(
-                &make_rounded(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(1.0), r),
-                Color::from_rgba(0.06, 0.73, 0.51, 0.10),
-            );
-        }
-
-        // 3. Real-time live microphone waveform shadow bar (shows exact live mic reach!)
-        let fill_w = (w * level_t).clamp(0.0, w);
-        if fill_w > 1.5 {
-            let shadow_col = if self.gate_open {
-                Color::from_rgba(0.063, 0.725, 0.506, 0.78) // bright emerald green when voice triggers
-            } else {
-                Color::from_rgba(0.961, 0.620, 0.043, 0.68) // warm amber while below threshold
-            };
-            frame.fill(
-                &make_rounded(1.0, 1.0, (fill_w - 1.0).max(1.0), (h - 2.0).max(1.0), r),
-                shadow_col,
-            );
-            // Soft bright leading-edge wave highlight
-            let tip_x = (fill_w - 4.0).max(1.0);
-            let tip_w = (fill_w - tip_x).min(4.0).max(1.0);
-            let tip_col = if self.gate_open {
-                Color::from_rgba(0.55, 0.98, 0.80, 0.90)
-            } else {
-                Color::from_rgba(0.99, 0.82, 0.35, 0.85)
-            };
-            frame.fill(
-                &canvas::Path::rectangle(
-                    Point::new(tip_x, 2.0),
-                    Size::new(tip_w, (h - 4.0).max(1.0)),
-                ),
-                tip_col,
-            );
-        }
-
-        // 4. Crisp threshold indicator notch in manual mode
-        if !self.auto_mode {
-            let tx = (w * thresh_t).clamp(2.0, (w - 2.0).max(2.0));
-            frame.fill(
-                &canvas::Path::rectangle(Point::new(tx - 1.5, 0.0), Size::new(3.0, h)),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.92),
-            );
-        }
-
-        // 5. Crisp outer capsule border
-        frame.stroke(
-            &make_rounded(0.5, 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), r),
-            canvas::Stroke::default()
-                .with_width(1.0)
-                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
-        );
-
-        vec![frame.into_geometry()]
-    }
-}
-
-fn render_profile_voice_and_mic_section(state: &EchoUiState) -> Element<'_, EchoUiMessage> {
-    let ns_on = state.noise_suppression_enabled;
-    let auto_on = state.input_sensitivity_auto;
-    let thresh_db = state.input_sensitivity_db.clamp(-100.0, 0.0);
-    let live_db = state.live_mic_db.clamp(-100.0, 0.0);
-    let gate_open = state.live_mic_gate_open;
-
-    let ns_row = row![
-        column![
-            text("Supresión de ruido inteligente")
-                .size(12)
-                .color(TEXT_PRIMARY),
-            text("Filtra teclado y ventiladores sin cortar tu voz (RNNoise)")
-                .size(10)
-                .color(TEXT_MUTED),
-        ]
-        .spacing(2)
-        .width(Length::Fill),
-        button(
-            row![
-                Icon::Shield.view(12.0, if ns_on { ACCENT_EMERALD_SYNC } else { TEXT_MUTED }),
-                Space::with_width(5),
-                text(if ns_on { "Activada" } else { "Desactivada" })
-                    .size(11)
-                    .color(if ns_on { ACCENT_EMERALD_SYNC } else { TEXT_MUTED }),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 10])
-        .style(move |theme, status| {
-            if ns_on {
-                emerald_pill_button_style(theme, status)
-            } else {
-                subtle_pill_button_style(false)(theme, status)
-            }
-        })
-        .on_press(EchoUiMessage::ToggleNoiseSuppression),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let auto_row = row![
-        column![
-            text("Sensibilidad de entrada automática")
-                .size(12)
-                .color(TEXT_PRIMARY),
-            text(if auto_on {
-                "Ajuste automático inteligente. Mueve el deslizador para fijar un umbral manual."
-            } else {
-                "Umbral manual activo: solo se transmite cuando la onda supera la marca blanca."
-            })
-            .size(10)
-            .color(TEXT_MUTED),
-        ]
-        .spacing(2)
-        .width(Length::Fill),
-        button(
-            text(if auto_on { "Automático" } else { "Manual" })
-                .size(11)
-                .color(if auto_on {
-                    ACCENT_RESONANCE_CYAN
-                } else {
-                    ACCENT_HARMONIC_AMBER
-                }),
-        )
-        .padding([5, 10])
-        .style(subtle_pill_button_style(auto_on))
-        .on_press(EchoUiMessage::ToggleInputSensitivityAuto),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let meter_canvas = Canvas::new(MicSensitivityMeterCanvas {
-        level_db: live_db,
-        threshold_db: thresh_db,
-        auto_mode: auto_on,
-        gate_open,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(16.0));
-
-    let status_label = if gate_open {
-        "Detectando voz"
-    } else if live_db > -95.0 {
-        "Por debajo del umbral"
-    } else {
-        "Habla para probar tu micrófono"
-    };
-
-    let meter_header = row![
-        Icon::Mic.view(
-            12.0,
-            if gate_open {
-                ACCENT_EMERALD_SYNC
-            } else {
-                TEXT_MUTED
-            },
-        ),
-        Space::with_width(6),
-        text(status_label).size(11).color(if gate_open {
-            ACCENT_EMERALD_SYNC
-        } else {
-            TEXT_MUTED
-        }),
-        Space::with_width(Length::Fill),
-        text(if auto_on {
-            format!("Nivel: {live_db:.0} dB")
-        } else {
-            format!("Umbral: {thresh_db:.0} dB  •  Nivel: {live_db:.0} dB")
-        })
-        .size(10)
-        .color(ACCENT_RESONANCE_CYAN),
-    ]
-    .align_y(Alignment::Center);
-
-    let sensitivity_slider = slider(-100.0..=0.0, thresh_db, EchoUiMessage::InputSensitivityDbChanged)
-        .step(1.0_f32);
-
-    let scale_row = row![
-        text("-100 dB (más sensible)").size(9).color(TEXT_ZINC_500),
-        Space::with_width(Length::Fill),
-        text("-50 dB").size(9).color(TEXT_ZINC_500),
-        Space::with_width(Length::Fill),
-        text("0 dB (estricto)").size(9).color(TEXT_ZINC_500),
-    ];
-
-    let card_col = column![
-        text("VOZ Y MICRÓFONO")
-            .size(10)
-            .color(ACCENT_RESONANCE_CYAN),
-        ns_row,
-        horizontal_rule(1).style(subtle_rule_style),
-        auto_row,
-        meter_header,
-        meter_canvas,
-        sensitivity_slider,
-        scale_row,
-    ]
-    .spacing(7)
-    .width(Length::Fill);
-
-    container(card_col)
-        .padding([10, 12])
-        .width(Length::Fill)
-        .clip(true)
-        .style(resonance_card_style)
-        .into()
-}
-
-fn render_profile_sounds_and_notifications_section(
-    state: &EchoUiState,
-) -> Element<'_, EchoUiMessage> {
-    use echo_media::audio::AppSoundKind;
-
-    let app_sound_toggle = row![
-        column![
-            text("Sonidos de la aplicación")
-                .size(12)
-                .color(TEXT_PRIMARY),
-            text("Silencia timbres, avisos y eventos de llamada (no afecta a las voces)")
-                .size(10)
-                .color(TEXT_MUTED),
-        ]
-        .spacing(2)
-        .width(Length::Fill),
-        Space::with_width(8),
-        button(
-            row![
-                if state.app_sounds_muted {
-                    Icon::VolumeOff.view(12.0, ACCENT_CRIMSON)
-                } else {
-                    Icon::Volume.view(12.0, ACCENT_EMERALD_SYNC)
-                },
-                Space::with_width(5),
-                text(if state.app_sounds_muted {
-                    "Silenciados"
-                } else {
-                    "Activados"
-                })
-                .size(11),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 11])
-        .style(if state.app_sounds_muted {
-            danger_pill_button_style
-        } else {
-            emerald_pill_button_style
-        })
-        .on_press(EchoUiMessage::ToggleAppSoundsMuted),
-    ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-
-    let win_notif_toggle = row![
-        column![
-            text("Notificaciones de Windows")
-                .size(12)
-                .color(TEXT_PRIMARY),
-            text("Muestra avisos nativos del escritorio con foto y botones de llamada")
-                .size(10)
-                .color(TEXT_MUTED),
-        ]
-        .spacing(2)
-        .width(Length::Fill),
-        Space::with_width(8),
-        button(
-            row![
-                if state.windows_notifications_enabled {
-                    Icon::Bell.view(12.0, ACCENT_EMERALD_SYNC)
-                } else {
-                    Icon::BellOff.view(12.0, ACCENT_HARMONIC_AMBER)
-                },
-                Space::with_width(5),
-                text(if state.windows_notifications_enabled {
-                    "Activadas"
-                } else {
-                    "Desactivadas"
-                })
-                .size(11),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 11])
-        .style(move |t, s| {
-            if state.windows_notifications_enabled {
-                emerald_pill_button_style(t, s)
-            } else {
-                subtle_pill_button_style(false)(t, s)
-            }
-        })
-        .on_press(EchoUiMessage::ToggleWindowsNotificationsEnabled),
-    ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-
-    let mut slots_col = column![
-        text("Sonidos personalizados (WAV, MP3, OGG, FLAC, M4A)")
-            .size(11)
-            .color(ACCENT_RESONANCE_CYAN),
-    ]
-    .spacing(6)
-    .width(Length::Fill);
-
-    for kind in AppSoundKind::ALL {
-        let custom_path = state.custom_sound_paths.get(kind.storage_key());
-        let file_label = custom_path
-            .and_then(|p| {
-                std::path::Path::new(p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "Por defecto".to_owned());
-        let is_custom = custom_path.is_some();
-
-        let mut row_controls = row![
-            column![
-                text(kind.display_label()).size(11).color(TEXT_PRIMARY),
-                text(file_label).size(10).color(if is_custom {
-                    ACCENT_EMERALD_SYNC
-                } else {
-                    TEXT_ZINC_500
-                }),
-            ]
-            .spacing(1)
-            .width(Length::Fill),
-            button(
-                container(Icon::Play.view(11.0, ACCENT_RESONANCE_CYAN))
-                    .width(Length::Fixed(24.0))
-                    .height(Length::Fixed(24.0))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .padding(0)
-            .style(subtle_pill_button_style(false))
-            .on_press(EchoUiMessage::PreviewAppSound(kind)),
-            button(text("Elegir").size(10))
-                .padding([5, 9])
-                .style(subtle_pill_button_style(is_custom))
-                .on_press(EchoUiMessage::PickCustomSoundFile(kind)),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-
-        if is_custom {
-            row_controls = row_controls.push(
-                button(text("Restaurar").size(10))
-                    .padding([5, 8])
-                    .style(danger_pill_button_style)
-                    .on_press(EchoUiMessage::ResetCustomSound(kind)),
-            );
-        }
-
-        slots_col = slots_col.push(row_controls);
-    }
-
-    let mut card_col = column![
-        text("SONIDOS Y NOTIFICACIONES")
-            .size(11)
-            .color(INDIGO_400),
-        app_sound_toggle,
-        win_notif_toggle,
-        horizontal_rule(1).style(subtle_rule_style),
-        slots_col,
-    ]
-    .spacing(8)
-    .width(Length::Fill);
-
-    if let Some((is_err, ref msg)) = state.sound_feedback {
-        card_col = card_col.push(
-            text(msg).size(11).color(if is_err {
-                ACCENT_CRIMSON
-            } else {
-                ACCENT_EMERALD_SYNC
-            }),
-        );
-    }
-
-    container(card_col)
-        .padding([10, 12])
-        .width(Length::Fill)
-        .clip(true)
-        .style(resonance_card_style)
-        .into()
-}
-
-#[allow(clippy::too_many_lines)]
 fn render_my_profile_modal(
     state: &EchoUiState,
     cur_w: f32,
@@ -2461,7 +2043,13 @@ fn render_my_profile_modal(
     cur_radius: f32,
     anim_t: f32,
 ) -> Element<'_, EchoUiMessage> {
-    let header = modal_header("Mi Perfil y Ajustes", "Editar tu cuenta, foto de perfil y sesión");
+    let header = modal_header(
+        state.tr("Mi Perfil", "My Profile"),
+        state.tr(
+            "Editar tu cuenta, foto de perfil y sesión",
+            "Edit your account, profile photo, and session",
+        ),
+    );
 
     let avatar_preview: Element<'_, EchoUiMessage> = crate::views::render_user_avatar(
         state,
@@ -2472,9 +2060,9 @@ fn render_my_profile_modal(
     );
 
     let upload_label = if state.profile_avatar_uploading {
-        "Subiendo foto..."
+        state.tr("Subiendo foto...", "Uploading photo...")
     } else {
-        "Subir foto de perfil"
+        state.tr("Subir foto de perfil", "Upload profile photo")
     };
     let mut upload_photo_btn = button(
         row![
@@ -2501,7 +2089,9 @@ fn render_my_profile_modal(
     ]
     .spacing(6);
 
-    let mut color_row = row![text("Color de avatar:").size(12).color(TEXT_MUTED)]
+    let mut color_row = row![text(state.tr("Color de avatar:", "Avatar color:"))
+        .size(12)
+        .color(TEXT_MUTED)]
         .spacing(8)
         .align_y(Alignment::Center);
 
@@ -2555,12 +2145,13 @@ fn render_my_profile_modal(
         container(
             row![
                 text(format!(
-                    "Servidor: {} • {}",
+                    "{}: {} • {}",
+                    state.tr("Servidor", "Server"),
                     state.api.base_url(),
                     if state.ws_connected {
-                        "En línea (tiempo real)"
+                        state.tr("En línea (tiempo real)", "Online (real-time)")
                     } else {
-                        "Reconectando..."
+                        state.tr("Reconectando...", "Reconnecting...")
                     }
                 ))
                 .size(11)
@@ -2577,38 +2168,91 @@ fn render_my_profile_modal(
         .clip(true)
         .style(resonance_card_style),
         render_profile_update_row(state),
-        text("Estado de presencia").size(12).color(TEXT_MUTED),
+        text(state.tr("Estado de presencia", "Presence status"))
+            .size(12)
+            .color(TEXT_MUTED),
         status_row,
-        text("Nombre visible").size(12).color(TEXT_MUTED),
-        text_input("Tu nombre...", &state.profile_name_input)
+        text(state.tr("Nombre visible", "Display name"))
+            .size(12)
+            .color(TEXT_MUTED),
+        text_input(state.tr("Tu nombre...", "Your name..."), &state.profile_name_input)
             .on_input(EchoUiMessage::ProfileNameChanged)
             .padding([9, 12])
             .size(13)
             .style(floating_input_style),
-        text("Identificador público (@usuario)")
-            .size(12)
-            .color(TEXT_MUTED),
-        text_input("usuario_publico", &state.profile_handle_input)
+        text(state.tr(
+            "Identificador público (@usuario)",
+            "Public handle (@username)"
+        ))
+        .size(12)
+        .color(TEXT_MUTED),
+        text_input(
+            state.tr("usuario_publico", "public_handle"),
+            &state.profile_handle_input,
+        )
             .on_input(EchoUiMessage::ProfileHandleChanged)
             .padding([9, 12])
             .size(13)
             .style(floating_input_style),
-        text("Correo electrónico").size(12).color(TEXT_MUTED),
-        text_input("correo@echo.chat", &state.profile_email_input)
+        text(state.tr("Correo electrónico", "Email address"))
+            .size(12)
+            .color(TEXT_MUTED),
+        text_input(state.tr("correo@echo.chat", "email@echo.chat"), &state.profile_email_input)
             .on_input(EchoUiMessage::ProfileEmailChanged)
             .padding([9, 12])
             .size(13)
             .style(floating_input_style),
-        text("Descripción / Biografía").size(12).color(TEXT_MUTED),
-        text_input("Tu rol o estado personalizado...", &state.profile_bio_input)
+        text(state.tr("Descripción / Biografía", "Bio / Description"))
+            .size(12)
+            .color(TEXT_MUTED),
+        text_input(
+            state.tr("Tu rol o estado personalizado...", "Your role or custom bio..."),
+            &state.profile_bio_input,
+        )
             .on_input(EchoUiMessage::ProfileBioChanged)
             .padding([9, 12])
             .size(13)
             .style(floating_input_style),
         Space::with_height(4),
-        render_profile_voice_and_mic_section(state),
-        Space::with_height(4),
-        render_profile_sounds_and_notifications_section(state),
+        container(
+            row![
+                Icon::Settings.view(16.0, INDIGO_400),
+                Space::with_width(10),
+                column![
+                    text(state.tr("Ajustes de la aplicación", "Application Settings"))
+                        .size(12)
+                        .color(TEXT_PRIMARY),
+                    text(state.tr(
+                        "Audio, dispositivos, notificaciones, tamaño de interfaz e idioma",
+                        "Audio, devices, notifications, interface scale, and language"
+                    ))
+                    .size(10)
+                    .color(TEXT_MUTED),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                Space::with_width(8),
+                button(
+                    row![
+                        Icon::Settings.view(12.0, Color::WHITE),
+                        Space::with_width(6),
+                        text(state.tr("Abrir Ajustes", "Open Settings")).size(11),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 12])
+                .style(primary_pill_button_style)
+                .on_press(EchoUiMessage::SwitchWorkspacePane(
+                    crate::message::ActiveWorkspacePane::Settings
+                )),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
+        .clip(true)
+        .style(resonance_card_style),
     ]
     .spacing(8);
 
@@ -2617,7 +2261,7 @@ fn render_my_profile_modal(
             row![
                 Icon::LogOut.view(13.0, ACCENT_CRIMSON),
                 Space::with_width(6),
-                text("Cerrar Sesión").size(12),
+                text(state.tr("Cerrar Sesión", "Sign Out")).size(12),
             ]
             .align_y(Alignment::Center)
         )
@@ -2625,7 +2269,7 @@ fn render_my_profile_modal(
         .style(danger_pill_button_style)
         .on_press(EchoUiMessage::LogoutRequested),
         Space::with_width(Length::Fill),
-        button(text("Cancelar").size(13))
+        button(text(state.tr("Cancelar", "Cancel")).size(13))
             .padding([8, 16])
             .style(subtle_pill_button_style(false))
             .on_press(EchoUiMessage::CloseModal),
@@ -2633,7 +2277,7 @@ fn render_my_profile_modal(
             row![
                 Icon::Check.view(14.0, Color::WHITE),
                 Space::with_width(6),
-                text("Guardar Cambios").size(13),
+                text(state.tr("Guardar Cambios", "Save Changes")).size(13),
             ]
             .align_y(Alignment::Center)
         )
@@ -2697,14 +2341,17 @@ fn render_user_profile_modal<'a>(
 
     let header = modal_header(
         if show_cal {
-            "Disponibilidad Mutua"
+            state.tr("Disponibilidad Mutua", "Mutual Availability")
         } else {
-            "Perfil de Usuario"
+            state.tr("Perfil de Usuario", "User Profile")
         },
         if show_cal {
-            "Contraste de días y horas libres entre ambos (solo lectura)"
+            state.tr(
+                "Contraste de días y horas libres entre ambos (solo lectura)",
+                "Shared free days and hours comparison (read-only)",
+            )
         } else {
-            "Información de contacto"
+            state.tr("Información de contacto", "Contact information")
         },
     );
     let dot_col = status_dot_color(&user.estado_id);
@@ -2716,7 +2363,7 @@ fn render_user_profile_modal<'a>(
                     row![
                         Icon::User.view(13.0, if !show_cal { INDIGO_400 } else { TEXT_MUTED }),
                         Space::with_width(6),
-                        text("Perfil").size(12),
+                        text(state.tr("Perfil", "Profile")).size(12),
                     ]
                     .align_y(Alignment::Center)
                 )
@@ -2734,7 +2381,7 @@ fn render_user_profile_modal<'a>(
                             }
                         ),
                         Space::with_width(6),
-                        text("Calendario Mutuo").size(12),
+                        text(state.tr("Calendario Mutuo", "Shared Calendar")).size(12),
                     ]
                     .align_y(Alignment::Center)
                 )
@@ -2793,16 +2440,18 @@ fn render_user_profile_modal<'a>(
             .align_y(Alignment::Center),
             container(
                 column![
-                    text("ACERCA DE").size(10).color(TEXT_ZINC_500),
+                    text(state.tr("ACERCA DE", "ABOUT")).size(10).color(TEXT_ZINC_500),
                     text(
                         user.descripcion
                             .as_deref()
-                            .unwrap_or("Sin biografía registrada.")
+                            .unwrap_or_else(|| {
+                                state.tr("Sin biografía registrada.", "No bio set.")
+                            })
                     )
                     .size(13)
                     .color(TEXT_PRIMARY),
                     Space::with_height(4),
-                    text("CORREO").size(10).color(TEXT_ZINC_500),
+                    text(state.tr("CORREO", "EMAIL")).size(10).color(TEXT_ZINC_500),
                     text(&user.correo).size(12).color(TEXT_MUTED),
                 ]
                 .spacing(4)
@@ -2826,7 +2475,7 @@ fn render_user_profile_modal<'a>(
                 row![
                     Icon::Edit.view(14.0, Color::WHITE),
                     Space::with_width(6),
-                    text("Editar Mi Perfil").size(13),
+                    text(state.tr("Editar Mi Perfil", "Edit My Profile")).size(13),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -2841,7 +2490,7 @@ fn render_user_profile_modal<'a>(
                     row![
                         Icon::UserMinus.view(14.0, ACCENT_CRIMSON),
                         Space::with_width(6),
-                        text("Eliminar Amigo").size(12),
+                        text(state.tr("Eliminar Amigo", "Remove Friend")).size(12),
                     ]
                     .align_y(Alignment::Center),
                 )
@@ -2855,7 +2504,7 @@ fn render_user_profile_modal<'a>(
                     row![
                         Icon::UserPlus.view(14.0, ACCENT_EMERALD_SYNC),
                         Space::with_width(6),
-                        text("Añadir Amigo").size(12),
+                        text(state.tr("Añadir Amigo", "Add Friend")).size(12),
                     ]
                     .align_y(Alignment::Center),
                 )
@@ -2872,7 +2521,7 @@ fn render_user_profile_modal<'a>(
                 row![
                     Icon::Chat.view(14.0, Color::WHITE),
                     Space::with_width(6),
-                    text("Mensaje Directo").size(13),
+                    text(state.tr("Mensaje Directo", "Direct Message")).size(13),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -2911,17 +2560,26 @@ fn render_create_group_modal(
     anim_t: f32,
 ) -> Element<'_, EchoUiMessage> {
     let header = modal_header(
-        "Nuevo Chat o Grupo",
-        "Elige los contactos que deseas incluir en el grupo o inicia un chat 1 a 1",
+        state.tr("Nuevo Chat o Grupo", "New Chat or Group"),
+        state.tr(
+            "Elige los contactos que deseas incluir en el grupo o inicia un chat 1 a 1",
+            "Choose contacts to add to the group or start a 1-on-1 chat",
+        ),
     );
 
     let inputs = column![
-        text_input("Nombre del nuevo grupo...", &state.new_group_name)
+        text_input(
+            state.tr("Nombre del nuevo grupo...", "New group name..."),
+            &state.new_group_name,
+        )
             .on_input(EchoUiMessage::NewGroupNameChanged)
             .padding([9, 12])
             .size(13)
             .style(floating_input_style),
-        text_input("Descripción o propósito del grupo...", &state.new_group_desc)
+        text_input(
+            state.tr("Descripción o propósito del grupo...", "Group description or purpose..."),
+            &state.new_group_desc,
+        )
             .on_input(EchoUiMessage::NewGroupDescChanged)
             .padding([9, 12])
             .size(13)
@@ -2931,10 +2589,15 @@ fn render_create_group_modal(
 
     let selected_count = state.selected_group_members.len();
     let count_header = row![
-        text("SELECCIONA PARTICIPANTES").size(11).color(TEXT_MUTED),
+        text(state.tr("SELECCIONA PARTICIPANTES", "SELECT PARTICIPANTS"))
+            .size(11)
+            .color(TEXT_MUTED),
         Space::with_width(Length::Fill),
         container(
-            text(format!("{selected_count} seleccionados"))
+            text(format!(
+                "{selected_count} {}",
+                state.tr("seleccionados", "selected")
+            ))
                 .size(11)
                 .color(INDIGO_400)
         )
@@ -3098,16 +2761,16 @@ fn render_group_info_modal(
     let is_group = conv_opt.is_some_and(echo_storage::models::ConversacionSummary::es_grupo);
     let my_role = state.my_role_in_active_group();
     let role_badge_text = match my_role {
-        RolGrupoNivel::Propietario => "Tu rango: Propietario",
-        RolGrupoNivel::Admin => "Tu rango: Administrador",
-        RolGrupoNivel::Miembro => "Tu rango: Miembro (Solo lectura)",
+        RolGrupoNivel::Propietario => state.tr("Tu rango: Propietario", "Your role: Owner"),
+        RolGrupoNivel::Admin => state.tr("Tu rango: Administrador", "Your role: Administrator"),
+        RolGrupoNivel::Miembro => state.tr("Tu rango: Miembro (Solo lectura)", "Your role: Member (Read-only)"),
     };
 
     let header = modal_header(
         if is_group {
-            "Información y Permisos del Grupo"
+            state.tr("Información y Permisos del Grupo", "Group Info & Permissions")
         } else {
-            "Detalles de la Conversación"
+            state.tr("Detalles de la Conversación", "Conversation Details")
         },
         role_badge_text,
     );
@@ -3514,10 +3177,24 @@ fn render_group_info_modal(
         );
     }
 
+    let hist_conv_id = state.active_conversacion_id.clone();
     footer_row = footer_row
+        .push(
+            button(
+                row![
+                    Icon::Refresh.view(12.0, ACCENT_RESONANCE_CYAN),
+                    Space::with_width(6),
+                    text(state.tr("Solicitar historial", "Request history")).size(12),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 13])
+            .style(subtle_pill_button_style(false))
+            .on_press(EchoUiMessage::RequestConversationHistory(hist_conv_id)),
+        )
         .push(Space::with_width(Length::Fill))
         .push(
-            button(text("Cerrar").size(13))
+            button(text(state.tr("Cerrar", "Close")).size(13))
                 .padding([8, 18])
                 .style(subtle_pill_button_style(false))
                 .on_press(EchoUiMessage::CloseModal),
@@ -3659,20 +3336,47 @@ fn render_shared_availability_calendar<'a>(
         state.modal_cal_year
     );
 
+    let legend_dot = |color: Color| {
+        container(Space::new(Length::Fixed(7.0), Length::Fixed(7.0))).style(move |_| {
+            container::Style {
+                background: Some(iced::Background::Color(color)),
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+    };
+
+    let legend = row![
+        row![legend_dot(ACCENT_EMERALD_SYNC), text("Libre").size(10).color(TEXT_MUTED)]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        row![legend_dot(ACCENT_HARMONIC_AMBER), text("Parcial").size(10).color(TEXT_MUTED)]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        row![legend_dot(ACCENT_CRIMSON), text("Ocupado").size(10).color(TEXT_MUTED)]
+            .spacing(4)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
     let month_nav = row![
-        Icon::Calendar.view(14.0, ACCENT_EMERALD_SYNC),
-        Space::with_width(6),
-        text(subtitle.to_owned()).size(11).color(TEXT_MUTED),
-        Space::with_width(Length::Fill),
         button(Icon::ChevronLeft.view(14.0, TEXT_PRIMARY))
             .padding([4, 8])
             .style(subtle_pill_button_style(false))
             .on_press(EchoUiMessage::NavigateModalCalendarMonth(-1)),
-        container(text(month_title).size(12).color(TEXT_PRIMARY)).padding([2, 8]),
+        container(text(month_title).size(13).color(TEXT_PRIMARY)).padding([2, 8]),
         button(Icon::ChevronRight.view(14.0, TEXT_PRIMARY))
             .padding([4, 8])
             .style(subtle_pill_button_style(false))
             .on_press(EchoUiMessage::NavigateModalCalendarMonth(1)),
+        Space::with_width(8),
+        text(subtitle.to_owned()).size(11).color(TEXT_MUTED),
+        Space::with_width(Length::Fill),
+        legend,
     ]
     .spacing(5)
     .align_y(Alignment::Center);
@@ -3713,16 +3417,16 @@ fn render_shared_availability_calendar<'a>(
                     members,
                 );
                 let cell_style = if is_sel {
-                    primary_pill_button_style
+                    calendar_cell_selected_style
                 } else {
                     match avail.status {
-                        DayAvailabilityStatus::Free => emerald_pill_button_style,
-                        DayAvailabilityStatus::Partial => amber_pill_button_style,
-                        DayAvailabilityStatus::Full => danger_pill_button_style,
+                        DayAvailabilityStatus::Free => calendar_cell_free_style,
+                        DayAvailabilityStatus::Partial => calendar_cell_partial_style,
+                        DayAvailabilityStatus::Full => calendar_cell_full_style,
                     }
                 };
                 let badge_col = if is_sel {
-                    Color::WHITE
+                    Color::from_rgb(0.878, 0.906, 1.0)
                 } else {
                     match avail.status {
                         DayAvailabilityStatus::Free => ACCENT_EMERALD_SYNC,
@@ -3741,10 +3445,10 @@ fn render_shared_availability_calendar<'a>(
                             }),
                             text(status_lbl).size(9).color(badge_col),
                         ]
-                        .spacing(1)
+                        .spacing(2)
                         .align_x(Alignment::Center),
                     )
-                    .padding([5, 4])
+                    .padding([6, 4])
                     .width(Length::FillPortion(1))
                     .style(cell_style)
                     .on_press(EchoUiMessage::SelectModalCalendarDay(d)),
@@ -3780,29 +3484,55 @@ fn render_shared_availability_calendar<'a>(
         events_col = events_col.push(
             container(
                 column![
-                    Icon::Calendar.view(22.0, TEXT_ZINC_500),
-                    text("No hay eventos para este día.")
-                        .size(12)
-                        .color(TEXT_PRIMARY),
                     text(if members.len() > 1 {
-                        "Todos tenéis las 24 horas libres."
+                        "★ Día óptimo para quedar"
                     } else {
-                        "Tienes las 24 horas libres."
+                        "★ Día totalmente libre"
+                    })
+                    .size(12)
+                    .color(ACCENT_RESONANCE_CYAN),
+                    text(if members.len() > 1 {
+                        "Ningún integrante tiene eventos ni rutinas activas este día. ¡24 horas libres en común!"
+                    } else {
+                        "No hay eventos ni rutinas activas este día. ¡24 horas libres!"
                     })
                     .size(11)
-                    .color(ACCENT_EMERALD_SYNC),
+                    .color(TEXT_MUTED),
                 ]
-                .spacing(5)
-                .align_x(Alignment::Center),
+                .spacing(5),
             )
-            .padding([24, 14])
+            .padding([12, 13])
             .width(Length::Fill)
-            .align_x(Alignment::Center)
             .clip(true)
-            .style(resonance_card_style),
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgb(0.075, 0.106, 0.149))),
+                border: iced::Border {
+                    color: Color::from_rgb(0.133, 0.267, 0.400),
+                    width: 1.0,
+                    radius: 13.0.into(),
+                },
+                ..Default::default()
+            }),
         );
     } else {
         for ev in day_events {
+            let accent = if ev.is_recurring {
+                ACCENT_HARMONIC_AMBER
+            } else if sel_avail.status == DayAvailabilityStatus::Full {
+                ACCENT_CRIMSON
+            } else {
+                ACCENT_HARMONIC_AMBER
+            };
+            let accent_bar = container(Space::new(Length::Fixed(4.0), Length::Fixed(32.0)))
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(accent)),
+                    border: iced::Border {
+                        radius: 999.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+
             let mut title_row = row![text(ev.title).size(12).color(TEXT_PRIMARY)]
                 .spacing(6)
                 .align_y(Alignment::Center);
@@ -3828,7 +3558,7 @@ fn render_shared_availability_calendar<'a>(
             }
             meta_row = meta_row.push(
                 row![
-                    Icon::Clock.view(10.0, ACCENT_HARMONIC_AMBER),
+                    Icon::Clock.view(10.0, accent),
                     Space::with_width(4),
                     text(ev.time_range).size(10).color(TEXT_MUTED),
                 ]
@@ -3836,11 +3566,28 @@ fn render_shared_availability_calendar<'a>(
             );
 
             events_col = events_col.push(
-                container(column![title_row.wrap(), meta_row.wrap()].spacing(4))
-                    .padding([8, 10])
-                    .width(Length::Fill)
-                    .clip(true)
-                    .style(resonance_card_style),
+                container(
+                    row![
+                        accent_bar,
+                        Space::with_width(9),
+                        column![title_row.wrap(), meta_row.wrap()].spacing(3),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 10])
+                .width(Length::Fill)
+                .clip(true)
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgb(
+                        0.071, 0.071, 0.086,
+                    ))),
+                    border: iced::Border {
+                        color: Color::from_rgb(0.145, 0.145, 0.188),
+                        width: 1.0,
+                        radius: 13.0.into(),
+                    },
+                    ..Default::default()
+                }),
             );
         }
     }
@@ -4133,7 +3880,7 @@ pub fn render_update_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMe
                         }),
                     Space::with_width(10),
                     column![
-                        text("Nueva versión disponible")
+                        text(state.tr("Nueva versión disponible", "New version available"))
                             .size(14)
                             .color(TEXT_PRIMARY),
                         text(format!(
@@ -4172,7 +3919,7 @@ pub fn render_update_overlay(state: &EchoUiState) -> Option<Element<'_, EchoUiMe
                     row![
                         Icon::Download.view(13.0, ACCENT_EMERALD_SYNC),
                         Space::with_width(6),
-                        text("Actualizar ahora").size(12),
+                        text(state.tr("Actualizar ahora", "Update now")).size(12),
                     ]
                     .align_y(Alignment::Center),
                 )
@@ -4419,12 +4166,17 @@ pub fn render_nat_conflict_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
             }),
         Space::with_width(12),
         column![
-            text("Red conflictiva detectada (NAT simétrico)")
-                .size(15)
-                .color(TEXT_PRIMARY),
-            text(format!(
-                "Puertos aleatorios detectados ({port_a} → {port_b}) • Sin IPv6"
+            text(state.tr(
+                "Red conflictiva detectada (NAT simétrico)",
+                "Conflicting network detected (Symmetric NAT)"
             ))
+            .size(15)
+            .color(TEXT_PRIMARY),
+            text(if state.language == crate::i18n::AppLanguage::Es {
+                format!("Puertos aleatorios detectados ({port_a} → {port_b}) • Sin IPv6")
+            } else {
+                format!("Random ports detected ({port_a} → {port_b}) • No IPv6")
+            })
             .size(11)
             .color(ACCENT_HARMONIC_AMBER),
         ]
@@ -4439,23 +4191,35 @@ pub fn render_nat_conflict_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
 
     let body = column![
         header,
-        text("Echo Chat conecta todas las llamadas y retransmisiones en P2P directo (sin pasar tráfico por el servidor ni abrir puertos automáticamente). Tu router o tu operadora cambia de puerto aleatoriamente en cada conexión, lo que puede impedir que las llamadas y directos conecten con otros usuarios.")
-            .size(12)
-            .color(TEXT_MUTED),
+        text(state.tr(
+            "Echo Chat conecta todas las llamadas y retransmisiones en P2P directo (sin pasar tráfico por el servidor ni abrir puertos automáticamente). Tu router o tu operadora cambia de puerto aleatoriamente en cada conexión, lo que puede impedir que las llamadas y directos conecten con otros usuarios.",
+            "Echo Chat connects all calls and screen shares over direct P2P (zero server relay traffic and zero automatically opened ports). Your router or ISP randomizes UDP ports on each connection, which can prevent calls and streams from connecting to other peers."
+        ))
+        .size(12)
+        .color(TEXT_MUTED),
         container(
             column![
-                text("Cómo solucionarlo en tu red:")
+                text(state.tr("Cómo solucionarlo en tu red:", "How to fix it on your network:"))
                     .size(12)
                     .color(TEXT_PRIMARY),
-                text("1. Activa IPv6 en tu router (recomendado: evita el CGNAT sin abrir puertos).")
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-                text("2. En tu router, cambia el filtrado NAT de Estricto/Simétrico a Normal (Cone), o activa UPnP si lo prefieres.")
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-                text("3. Si el aviso persiste tras esto, tu operadora aplica CGNAT y tendrás que pedirles que lo desactiven.")
-                    .size(11.5)
-                    .color(TEXT_MUTED),
+                text(state.tr(
+                    "1. Activa IPv6 en tu router (recomendado: evita el CGNAT sin abrir puertos).",
+                    "1. Enable IPv6 on your router (recommended: bypasses CGNAT without opening ports)."
+                ))
+                .size(11.5)
+                .color(TEXT_MUTED),
+                text(state.tr(
+                    "2. En tu router, cambia el filtrado NAT de Estricto/Simétrico a Normal (Cone), o activa UPnP si lo prefieres.",
+                    "2. In your router settings, change NAT Filtering from Strict/Symmetric to Normal (Cone), or enable UPnP if preferred."
+                ))
+                .size(11.5)
+                .color(TEXT_MUTED),
+                text(state.tr(
+                    "3. Si el aviso persiste tras esto, tu operadora aplica CGNAT y tendrás que pedirles que lo desactiven.",
+                    "3. If this notice persists afterwards, your ISP uses CGNAT and you can ask them to opt out."
+                ))
+                .size(11.5)
+                .color(TEXT_MUTED),
             ]
             .spacing(6),
         )
@@ -4465,7 +4229,7 @@ pub fn render_nat_conflict_overlay(state: &EchoUiState) -> Option<Element<'_, Ec
         .style(resonance_card_style),
         row![
             Space::with_width(Length::Fill),
-            button(text("Entendido").size(12))
+            button(text(state.tr("Entendido", "Got it")).size(12))
                 .padding([8, 20])
                 .style(amber_pill_button_style)
                 .on_press(EchoUiMessage::DismissNatConflictAlert),

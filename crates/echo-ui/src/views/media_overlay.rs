@@ -263,7 +263,7 @@ pub fn render_image_lightbox(state: &EchoUiState) -> Option<Element<'_, EchoUiMe
             row![
                 Icon::Copy.view(12.0, ACCENT_RESONANCE_CYAN),
                 Space::with_width(5),
-                text("Copiar").size(11),
+                text(state.tr("Copiar", "Copy")).size(11),
             ]
             .align_y(Alignment::Center),
         )
@@ -274,7 +274,7 @@ pub fn render_image_lightbox(state: &EchoUiState) -> Option<Element<'_, EchoUiMe
             row![
                 Icon::Download.view(12.0, ACCENT_EMERALD_SYNC),
                 Space::with_width(5),
-                text("Guardar").size(11),
+                text(state.tr("Guardar", "Save")).size(11),
             ]
             .align_y(Alignment::Center),
         )
@@ -293,7 +293,7 @@ pub fn render_image_lightbox(state: &EchoUiState) -> Option<Element<'_, EchoUiMe
         row![
             Icon::Close.view(12.0, ACCENT_RESONANCE_CYAN),
             Space::with_width(5),
-            text("Salir").size(11),
+            text(state.tr("Salir", "Close")).size(11),
         ]
         .align_y(Alignment::Center),
     )
@@ -688,10 +688,10 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         Option<&LiveVideoFrame>,
     ) = match target {
         CallFullscreenTarget::LocalWebcam => (
-            "Tu Cámara HD".to_owned(),
+            state.tr("Tu Cámara HD", "Your HD Camera").to_owned(),
             None,
             state.local_webcam_frame.as_ref(),
-            "Tu Pantalla".to_owned(),
+            state.tr("Tu Pantalla", "Your Screen").to_owned(),
             None,
             state.local_screen_frame.as_ref(),
         ),
@@ -705,13 +705,13 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 state.device_config.res_captura_alto,
             );
             (
-                "Tu Pantalla".to_owned(),
+                state.tr("Tu Pantalla", "Your Screen").to_owned(),
                 Some(format!(
                     "{ew}×{eh} · {live_fps} FPS · {} Mbps",
                     state.device_config.bitrate_mbps,
                 )),
                 state.local_screen_frame.as_ref(),
-                "Tu Cámara HD".to_owned(),
+                state.tr("Tu Cámara HD", "Your HD Camera").to_owned(),
                 None,
                 state.local_webcam_frame.as_ref(),
             )
@@ -721,12 +721,17 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 .spatial_avatars
                 .iter()
                 .find(|p| p.user_id == *uid)
-                .map_or("Participante", |p| p.nombre.as_str());
+                .map_or_else(|| state.tr("Participante", "Participant"), |p| p.nombre.as_str());
+            let (cam_t, scr_t) = if state.language == crate::i18n::AppLanguage::Es {
+                (format!("Cámara de {name}"), format!("Pantalla de {name}"))
+            } else {
+                (format!("{name}'s Camera"), format!("{name}'s Screen"))
+            };
             (
-                format!("Cámara de {name}"),
+                cam_t,
                 None,
                 state.remote_webcam_frames.get(uid),
-                format!("Pantalla de {name}"),
+                scr_t,
                 None,
                 state.remote_screen_frames.get(uid),
             )
@@ -736,7 +741,7 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 .spatial_avatars
                 .iter()
                 .find(|p| p.user_id == *uid)
-                .map_or("Participante", |p| p.nombre.as_str());
+                .map_or_else(|| state.tr("Participante", "Participant"), |p| p.nombre.as_str());
             let live_frame = state.remote_screen_frames.get(uid);
             let fallback_preview = state
                 .remote_screen_tiles
@@ -755,13 +760,18 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                     Some(format!("{}×{}", f.width, f.height))
                 }
             } else {
-                Some("Sincronizando vídeo...".to_owned())
+                Some(state.tr("Sincronizando vídeo...", "Syncing video...").to_owned())
+            };
+            let (scr_t, cam_t) = if state.language == crate::i18n::AppLanguage::Es {
+                (format!("Pantalla de {name}"), format!("Cámara de {name}"))
+            } else {
+                (format!("{name}'s Screen"), format!("{name}'s Camera"))
             };
             (
-                format!("Pantalla de {name}"),
+                scr_t,
                 meta,
                 live_frame.or(fallback_preview),
-                format!("Cámara de {name}"),
+                cam_t,
                 None,
                 state.remote_webcam_frames.get(uid),
             )
@@ -869,7 +879,7 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                         row![
                             Icon::Swap.view(11.0, ACCENT_RESONANCE_CYAN),
                             Space::with_width(4),
-                            text("Intercambiar").size(10),
+                            text(state.tr("Intercambiar", "Swap")).size(10),
                         ]
                         .align_y(Alignment::Center),
                     )
@@ -885,9 +895,9 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                             },
                             Space::with_width(4),
                             text(if state.call_pip.hidden {
-                                "Mostrar PiP"
+                                state.tr("Mostrar PiP", "Show PiP")
                             } else {
-                                "Ocultar PiP"
+                                state.tr("Ocultar PiP", "Hide PiP")
                             })
                             .size(10),
                         ]
@@ -1070,9 +1080,9 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                     },
                     Space::with_width(4),
                     text(if stream_muted {
-                        "Silenciado".to_owned()
+                        state.tr("Silenciado", "Muted").to_owned()
                     } else {
-                        format!("Directo {stream_vol:.0}%")
+                        format!("{} {stream_vol:.0}%", state.tr("Directo", "Stream"))
                     })
                     .size(11),
                 ]
@@ -1115,7 +1125,7 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                     },
                     Space::with_width(4),
                     text(if state.is_deafened {
-                        "Ensordecido"
+                        state.tr("Ensordecido", "Deafened")
                     } else {
                         "Audio"
                     })
@@ -1161,9 +1171,9 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 },
                 Space::with_width(4),
                 text(if state.call_os_fullscreen {
-                    "Ventana"
+                    state.tr("Ventana", "Windowed")
                 } else {
-                    "Pantalla total"
+                    state.tr("Pantalla total", "Fullscreen")
                 })
                 .size(11),
             ]
@@ -1182,7 +1192,7 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
                 row![
                     Icon::EyeOff.view(12.0, ACCENT_HARMONIC_AMBER),
                     Space::with_width(4),
-                    text("Dejar de ver").size(11),
+                    text(state.tr("Dejar de ver", "Stop watching")).size(11),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -1198,7 +1208,7 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             row![
                 Icon::Close.view(12.0, ACCENT_RESONANCE_CYAN),
                 Space::with_width(5),
-                text("Salir").size(11),
+                text(state.tr("Salir", "Exit")).size(11),
             ]
             .align_y(Alignment::Center),
         )
@@ -1209,7 +1219,7 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
             row![
                 Icon::PhoneOff.view(12.0, ACCENT_CRIMSON),
                 Space::with_width(5),
-                text("Colgar").size(11),
+                text(state.tr("Colgar", "Leave")).size(11),
             ]
             .align_y(Alignment::Center),
         )
@@ -1354,13 +1364,19 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         container(
             column![
                 Icon::Video.view(36.0, ACCENT_RESONANCE_CYAN),
-                text("Conectando vídeo de la transmisión...")
-                    .size(14)
-                    .color(TEXT_PRIMARY),
-                text("Sincronizando fotograma clave con el emisor...")
-                    .size(12)
-                    .color(TEXT_MUTED),
-                button(text("Volver a la llamada").size(12))
+                text(state.tr(
+                    "Conectando vídeo de la transmisión...",
+                    "Connecting stream video..."
+                ))
+                .size(14)
+                .color(TEXT_PRIMARY),
+                text(state.tr(
+                    "Sincronizando fotograma clave con el emisor...",
+                    "Syncing keyframe with broadcaster..."
+                ))
+                .size(12)
+                .color(TEXT_MUTED),
+                button(text(state.tr("Volver a la llamada", "Back to call")).size(12))
                     .padding([8, 16])
                     .style(subtle_pill_button_style(true))
                     .on_press(EchoUiMessage::CloseCallVideoFullscreen),
@@ -1377,10 +1393,13 @@ pub fn render_call_fullscreen_overlay(state: &EchoUiState) -> Option<Element<'_,
         container(
             column![
                 Icon::Video.view(36.0, TEXT_MUTED),
-                text("Esta transmisión ya no está activa.")
-                    .size(14)
-                    .color(TEXT_MUTED),
-                button(text("Volver a la llamada").size(12))
+                text(state.tr(
+                    "Esta transmisión ya no está activa.",
+                    "This stream is no longer active."
+                ))
+                .size(14)
+                .color(TEXT_MUTED),
+                button(text(state.tr("Volver a la llamada", "Back to call")).size(12))
                     .padding([8, 16])
                     .style(subtle_pill_button_style(true))
                     .on_press(EchoUiMessage::CloseCallVideoFullscreen),

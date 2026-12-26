@@ -1,0 +1,706 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Echo Chat — Habla, juega y comparte pantalla a 120 FPS sin límites</title>
+  <meta name="description" content="Echo Chat es la aplicación de código abierto, nativa y ultraligera para Windows creada para tus grupos de amigos: chat cifrado, audio espacial 3D, supresión de ruido inteligente, retransmisiones GPU Zero-Copy a 120 FPS con mínimo consumo y calendario de grupo con semáforo.">
+  <meta name="theme-color" content="#09090b">
+
+  <!-- Open Graph / Compartir enlace -->
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Echo Chat — Habla, juega y comparte pantalla a 120 FPS sin límites">
+  <meta property="og:description" content="App nativa y de código abierto en Rust para Windows: llamadas P2P directas, audio 3D posicional, retransmisiones hasta 120 FPS y 120 Mbps en GPU gratis, y calendario inteligente.">
+  <meta property="og:image" content="./assets/screenshots/screen-chat.png">
+  <meta name="twitter:card" content="summary_large_image">
+
+  <!-- Favicon oficial -->
+  <link rel="icon" type="image/x-icon" href="./assets/echo-icon.ico">
+  <link rel="icon" type="image/png" href="./assets/echo-icon.png">
+  <link rel="apple-touch-icon" href="./assets/echo-icon.png">
+
+  <!-- Tipografía moderna con fallback de sistema instantáneo -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <!-- Fondo ambiental Echo Glass (ondas acústicas sutiles) -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-indigo"></div>
+    <div class="ambient-orb orb-cyan"></div>
+    <div class="ambient-orb orb-emerald"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <!-- Navegación flotante inspirada en la píldora superior real de Echo Chat -->
+  <header class="site-header" id="siteHeader">
+    <nav class="nav-pill" aria-label="Navegación principal">
+      <a href="#inicio" class="brand" aria-label="Inicio de Echo Chat">
+        <img src="./assets/echo-icon.png" alt="Logo de Echo Chat" class="brand-logo" width="32" height="32">
+        <span class="brand-name">Echo Chat</span>
+      </a>
+
+      <div class="nav-links" id="navLinks">
+        <a href="#funciones" data-i18n="nav.features">Funciones</a>
+        <a href="#rendimiento" data-i18n="nav.performance">Rendimiento</a>
+        <a href="#seguridad" data-i18n="nav.security">Seguridad</a>
+        <a href="#como-funciona" data-i18n="nav.start">Cómo empezar</a>
+        <a href="#faq" data-i18n="nav.faq">Dudas</a>
+      </div>
+
+      <div class="nav-actions">
+        <div class="lang-switch" role="group" aria-label="Language / Idioma">
+          <button type="button" class="lang-btn is-active js-lang-btn" data-lang="es" aria-pressed="true">ES</button>
+          <button type="button" class="lang-btn js-lang-btn" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+        <a
+          href="https://github.com/Edsonbs/Echo-Chat/releases/latest/download/echo-chat.exe"
+          download="echo-chat.exe"
+          class="btn btn-primary btn-sm js-download-exe"
+          aria-label="Descargar la última versión de Echo Chat para Windows"
+        >
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+          <span data-i18n="nav.download">Descargar .exe</span>
+        </a>
+        <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Abrir menú" aria-expanded="false" aria-controls="mobileDrawer">
+          <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" x2="20" y1="7" y2="7"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="17" y2="17"/></svg>
+        </button>
+      </div>
+    </nav>
+
+    <!-- Menú desplegable móvil -->
+    <div class="mobile-drawer" id="mobileDrawer" hidden>
+      <a href="#funciones" data-i18n="nav.features">Funciones</a>
+      <a href="#rendimiento" data-i18n="nav.performance_long">Rendimiento ultraligero</a>
+      <a href="#seguridad" data-i18n="nav.security_long">Privacidad y código abierto</a>
+      <a href="#como-funciona" data-i18n="nav.start">Cómo empezar</a>
+      <a href="#faq" data-i18n="nav.faq_long">Preguntas frecuentes</a>
+      <div class="mobile-lang-row">
+        <span data-i18n="nav.language">Idioma</span>
+        <div class="lang-switch" role="group" aria-label="Language / Idioma">
+          <button type="button" class="lang-btn is-active js-lang-btn" data-lang="es" aria-pressed="true">ES</button>
+          <button type="button" class="lang-btn js-lang-btn" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+      </div>
+      <a
+        href="https://github.com/Edsonbs/Echo-Chat/releases/latest/download/echo-chat.exe"
+        download="echo-chat.exe"
+        class="btn btn-primary js-download-exe"
+        data-i18n="nav.download_long"
+      >
+        Descargar Echo Chat (.exe)
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <!-- =========================================================
+         HERO SECTION
+    ========================================================= -->
+    <section class="hero" id="inicio">
+      <div class="container hero-inner">
+        <div class="release-pill reveal">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span>Windows 10 / 11 (64-bit)</span>
+          <span class="pill-sep" aria-hidden="true">·</span>
+          <span class="js-version-badge">v1.9.0</span>
+          <span class="pill-sep" aria-hidden="true">·</span>
+          <span class="pill-free" data-i18n="hero.free">100% Gratis</span>
+          <span class="pill-sep" aria-hidden="true">·</span>
+          <span class="pill-free" data-i18n="hero.opensource">Código Abierto</span>
+        </div>
+
+        <h1 class="hero-title reveal" data-i18n-html="hero.title">
+          Habla, juega y comparte pantalla
+          <span class="text-gradient">sin límites ni lag.</span>
+        </h1>
+
+        <p class="hero-subtitle reveal" data-i18n-html="hero.subtitle">
+          <strong>Echo Chat</strong> es una aplicación 100% nativa en Rust, de <strong>código abierto</strong> y ultraligera para Windows:
+          mensajes y llamadas <strong>cifrados</strong>, <strong>audio espacial 3D</strong>, retransmisiones en GPU hasta
+          <strong>120 FPS y 120 Mbps</strong> con impacto mínimo en tu PC y un calendario inteligente para quedar con tus amigos en segundos.
+        </p>
+
+        <div class="hero-cta reveal">
+          <a
+            href="https://github.com/Edsonbs/Echo-Chat/releases/latest/download/echo-chat.exe"
+            download="echo-chat.exe"
+            class="btn btn-primary btn-lg js-download-exe"
+          >
+            <svg class="ic-win" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M3 5.55 10.65 4.5v7.05H3V5.55Zm8.6-1.18L21 3v8.55h-9.4V4.37ZM3 12.45h7.65v7.05L3 18.45v-6Zm8.6 0H21V21l-9.4-1.37v-7.18Z"/>
+            </svg>
+            <span data-i18n="hero.download_win">Descargar para Windows</span>
+            <span class="btn-tag js-version-tag">v1.9.0</span>
+          </a>
+
+          <a href="#capturas" class="btn btn-glass btn-lg">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span data-i18n="hero.preview">Ver la app por dentro</span>
+          </a>
+        </div>
+
+        <p class="hero-meta reveal" data-i18n-html="hero.meta">
+          Descarga directa de <code>echo-chat.exe</code>
+          <span class="meta-sep">·</span>
+          <span class="js-size-badge">~25 MB</span>
+          <span class="meta-sep">·</span>
+          Código abierto verificable · Sin suscripciones · Auto-actualizable
+        </p>
+
+        <!-- Visor interactivo de la interfaz real de Echo Chat -->
+        <div class="showcase-shell reveal" id="capturas">
+          <div class="showcase-tabs" role="tablist" aria-label="Vistas de la aplicación Echo Chat">
+            <button type="button" class="tab-btn is-active" role="tab" aria-selected="true" data-shot="chat">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span data-i18n="tabs.chat">Chat y Notas de Voz</span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot="call3d">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M6.3 6.3a8 8 0 0 0 0 11.4"/><path d="M17.7 6.3a8 8 0 0 1 0 11.4"/></svg>
+              <span data-i18n="tabs.call3d">Llamadas y Audio 3D</span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot="stream">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+              <span data-i18n="tabs.stream">Directos 120 FPS</span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot="calendar">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="4" rx="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/></svg>
+              <span data-i18n="tabs.calendar">Calendario Semáforo</span>
+            </button>
+          </div>
+
+          <div class="showcase-frame">
+            <button
+              type="button"
+              class="showcase-zoom-trigger"
+              id="heroZoomBtn"
+              aria-label="Ampliar captura de pantalla"
+            >
+              <img
+                id="heroShotImg"
+                src="./assets/screenshots/screen-chat.png"
+                alt="Interfaz de chat en grupo de Echo Chat mostrando notas de voz de estudio, fotos compartidas y píldora de llamada activa"
+                width="2160"
+                height="1350"
+              >
+              <span class="zoom-hint-pill">
+                <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>
+                <span data-i18n="showcase.zoom">Click para ampliar</span>
+              </span>
+            </button>
+
+            <div class="showcase-caption-bar">
+              <div class="caption-badge" id="heroShotBadge">Chat y Notas de Voz</div>
+              <p class="caption-text" id="heroShotCaption">
+                Islas flotantes limpias, fotos con visor a pantalla completa, notas de voz con calidad de estudio (hasta 48 kHz · 24 bits PCM sin compresión) y botón verde unificado para unirte a la llamada del grupo al instante.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         TIRA DE 4 PILARES CLAVE
+    ========================================================= -->
+    <section class="highlights-strip" aria-label="Puntos clave de Echo Chat">
+      <div class="container">
+        <div class="highlights-grid">
+          <div class="highlight-item reveal">
+            <div class="hi-icon hi-cyan">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            </div>
+            <div>
+              <strong data-i18n="hi.1.title">Consumo ultraligero</strong>
+              <span data-i18n="hi.1.desc">Nativa en Rust + GPU Zero-Copy: sin navegadores ocultos ni caídas de FPS al jugar.</span>
+            </div>
+          </div>
+
+          <div class="highlight-item reveal">
+            <div class="hi-icon hi-indigo">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M6.3 6.3a8 8 0 0 0 0 11.4"/><path d="M17.7 6.3a8 8 0 0 1 0 11.4"/></svg>
+            </div>
+            <div>
+              <strong data-i18n="hi.2.title">Hasta 120 FPS y Audio 3D</strong>
+              <span data-i18n="hi.2.desc">Vídeo nativo hasta 120 Mbps y sonido espacial inmersivo 3D / multicanal gratis.</span>
+            </div>
+          </div>
+
+          <div class="highlight-item reveal">
+            <div class="hi-icon hi-emerald">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </div>
+            <div>
+              <strong data-i18n="hi.3.title">Cifrado y Código Abierto</strong>
+              <span data-i18n="hi.3.desc">Llamadas E2EE (X25519 + ChaCha20), mensajes cifrados y 100% código auditable.</span>
+            </div>
+          </div>
+
+          <div class="highlight-item reveal">
+            <div class="hi-icon hi-amber">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/></svg>
+            </div>
+            <div>
+              <strong data-i18n="hi.4.title">Calendario Semáforo</strong>
+              <span data-i18n="hi.4.desc">Verde, amarillo y rojo para encontrar al instante qué día estáis todos libres.</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         ¿QUÉ PUEDES HACER CON ECHO? (BENTO EDITORIAL)
+    ========================================================= -->
+    <section class="section" id="funciones">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow" data-i18n="feat.eyebrow">Todo en un solo lugar</span>
+          <h2 data-i18n-html="feat.title">Diseñada para que todo funcione <span class="text-gradient">fluido, bonito y sin enredos.</span></h2>
+          <p data-i18n="feat.sub">
+            Ya sea para echar unas partidas, compartir proyectos en alta definición, charlar toda la tarde o cuadrar una quedada,
+            Echo Chat cuida cada detalle sin pedirte conocimientos técnicos ni suscripciones.
+          </p>
+        </div>
+
+        <div class="bento-grid">
+          <!-- Tarjeta 1: Retransmisiones Zero-Copy 120 FPS -->
+          <article class="bento-card bento-wide reveal">
+            <div class="bento-copy">
+              <span class="chip chip-cyan" data-i18n="b1.chip">Retransmisión de pantalla</span>
+              <h3 data-i18n="b1.title">Comparte tu pantalla como si estuvieran frente a tu monitor</h3>
+              <p data-i18n-html="b1.desc">
+                Elige resolución nativa (incluso monitores ultrawide <strong>3440×1440</strong>), de <strong>24 a 120 FPS</strong> y hasta
+                <strong>120 Mbps</strong> en AV1, HEVC o H.264. Todo corre directamente dentro de tu tarjeta gráfica (<strong>Zero-Copy</strong>),
+                sin copiar fotogramas a RAM ni restar fluidez a tus partidas.
+              </p>
+              <ul class="feature-bullets">
+                <li data-i18n-html="b1.li1"><strong>Audio espacial inmersivo multicanal:</strong> compatible con sonido estéreo de alta fidelidad y audio envolvente discreto <strong>5.1 / 7.1</strong> para videojuegos y contenido multimedia.</li>
+                <li data-i18n-html="b1.li2"><strong>Audio limpio y sin ecos:</strong> aísla automáticamente tu llamada del sonido del escritorio para que tus amigos solo escuchen lo que compartes con total nitidez.</li>
+                <li data-i18n-html="b1.li3"><strong>Activación bajo demanda:</strong> cada amigo elige con un clic si quiere abrir tu directo en pantalla completa, ahorrando batería, GPU y datos cuando no lo está mirando.</li>
+              </ul>
+            </div>
+            <button type="button" class="bento-media js-open-lightbox" data-shot="stream" aria-label="Ampliar captura de retransmisión 120 FPS">
+              <img src="./assets/screenshots/screen-stream-hq.jpg" alt="Retransmisión a pantalla completa en Echo Chat a 120 FPS en AV1 con panel de estadísticas técnicas">
+              <span class="media-badge" data-i18n="b1.badge">AV1 · 120 FPS · 0.00% pérdida</span>
+            </button>
+          </article>
+
+          <!-- Tarjeta 2: Llamadas P2P + Audio Espacial 3D + Supresión -->
+          <article class="bento-card bento-wide bento-reverse reveal">
+            <div class="bento-copy">
+              <span class="chip chip-indigo" data-i18n="b2.chip">Voz y Audio Espacial 3D</span>
+              <h3 data-i18n="b2.title">Escucha a cada amigo alrededor de ti, sin teclados de fondo</h3>
+              <p data-i18n-html="b2.desc">
+                Activa el <strong>modo 3D</strong> y muévete por la sala con un clic para situar a tus amigos a izquierda, derecha o detrás con sensación realista de distancia, o vuelve al modo 2D clásico en cualquier instante.
+              </p>
+              <ul class="feature-bullets">
+                <li data-i18n-html="b2.li1"><strong>Supresión de ruido inteligente:</strong> elimina golpes de teclado mecánico y ventiladores sin cortarte el principio ni el final de las frases.</li>
+                <li data-i18n-html="b2.li2"><strong>Volúmenes que se recuerdan:</strong> ajusta a cada amigo o retransmisión hasta el 200% y Echo guarda tus preferencias automáticamente.</li>
+                <li data-i18n-html="b2.li3"><strong>Una única llamada por grupo:</strong> si alguien se desconecta, vuelve a entrar en un clic con el botón verde <em>«Unirse»</em> sin molestar a nadie.</li>
+              </ul>
+            </div>
+            <button type="button" class="bento-media js-open-lightbox" data-shot="call3d" aria-label="Ampliar captura de sala de llamada y audio espacial 3D">
+              <img src="./assets/screenshots/screen-call-3d.png" alt="Sala de llamada en Echo Chat con mosaico redondeado, radar de audio espacial 3D y controles agrupados">
+              <span class="media-badge" data-i18n="b2.badge">Sala 3D Interactiva · P2P Directo</span>
+            </button>
+          </article>
+
+          <!-- Tarjeta 3: Calendario Semáforo -->
+          <article class="bento-card bento-half reveal">
+            <div class="bento-copy">
+              <span class="chip chip-emerald" data-i18n="b3.chip">Organización sin dramas</span>
+              <h3 data-i18n="b3.title">Calendario Semáforo para quedar con tus amigos</h3>
+              <p data-i18n="b3.desc">
+                Guarda una sola vez tus horarios recurrentes (trabajo, clases, gimnasio) o días ocupados. Cuando abras cualquier grupo, Echo cruza los horarios de todos y colorea el mes al instante:
+              </p>
+              <div class="traffic-legend">
+                <span class="tl-pill tl-green"><i></i> <span data-i18n="b3.green">Verde · Todos libres</span></span>
+                <span class="tl-pill tl-amber"><i></i> <span data-i18n="b3.amber">Amarillo · Hueco parcial</span></span>
+                <span class="tl-pill tl-red"><i></i> <span data-i18n="b3.red">Rojo · Día ocupado</span></span>
+              </div>
+            </div>
+            <button type="button" class="bento-media js-open-lightbox" data-shot="calendar" aria-label="Ampliar captura del calendario social con semáforo">
+              <img src="./assets/screenshots/screen-calendar.png" alt="Calendario social de Echo Chat con código de colores verde, amarillo y rojo y panel de eventos">
+            </button>
+          </article>
+
+          <!-- Tarjeta 4: Chat moderno + Notas de voz + Personalización -->
+          <article class="bento-card bento-half reveal">
+            <div class="bento-copy">
+              <span class="chip chip-purple" data-i18n="b4.chip">Mensajería y Personalización</span>
+              <h3 data-i18n="b4.title">Chat ágil, notas de voz de estudio y tus propios sonidos</h3>
+              <p data-i18n-html="b4.desc">
+                Responde citando mensajes, pega fotos con <code>Ctrl + V</code>, envía <strong>notas de voz con calidad de estudio (hasta 48 kHz · 24 bits PCM sin compresión)</strong> que puedes acelerar sin roboteo, y personaliza el idioma (ES/EN), el tamaño de la interfaz y los sonidos a tu gusto.
+              </p>
+              <div class="mini-chips">
+                <span data-i18n="b4.c1">Notas de voz hasta 48 kHz · 24 bits</span>
+                <span data-i18n="b4.c2">Visor de fotos con zoom</span>
+                <span data-i18n="b4.c3">Sonidos personalizados</span>
+                <span data-i18n="b4.c4">Accesibilidad e idioma ES / EN</span>
+              </div>
+            </div>
+            <button type="button" class="bento-media js-open-lightbox" data-shot="chat" aria-label="Ampliar captura de chat de Echo Chat">
+              <img src="./assets/screenshots/screen-chat.png" alt="Chat de Echo Chat con burbujas limpias, foto compartida y reproductor de nota de voz">
+            </button>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         RENDIMIENTO ULTRALIGERO (MÍNIMO IMPACTO EN TU PC)
+    ========================================================= -->
+    <section class="section section-alt" id="rendimiento">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow" data-i18n="perf.eyebrow">Ingeniería nativa en Rust</span>
+          <h2 data-i18n-html="perf.title">Diseñada para no robarle <span class="text-gradient">ni un FPS a tu PC.</span></h2>
+          <p data-i18n-html="perf.sub">
+            A diferencia de aplicaciones basadas en navegadores web ocultos que devoran gigas de RAM y saturan el procesador,
+            Echo Chat es un binario nativo en <strong>Rust</strong> con renderizado GPU bajo demanda y captura Zero-Copy.
+          </p>
+        </div>
+
+        <div class="perf-metrics reveal">
+          <div class="perf-stat">
+            <span class="perf-val text-gradient">~0% CPU</span>
+            <strong data-i18n="perf.1.title">En reposo y segundo plano</strong>
+            <p data-i18n="perf.1.desc">La interfaz solo dibuja fotogramas cuando interactúas o hay animaciones activas.</p>
+          </div>
+          <div class="perf-stat">
+            <span class="perf-val text-gradient">Zero-Copy</span>
+            <strong data-i18n="perf.2.title">100% en memoria de GPU</strong>
+            <p data-i18n="perf.2.desc">Captura DXGI, escalado y codificación AV1/HEVC/H.264 sin copiar vídeo por la RAM ni cargar la CPU.</p>
+          </div>
+          <div class="perf-stat">
+            <span class="perf-val text-gradient" data-i18n="perf.3.val">Auto-Pausa</span>
+            <strong data-i18n="perf.3.title">Ahorro al jugar en pantalla completa</strong>
+            <p data-i18n="perf.3.desc">Al cambiar de ventana, la previsualización local se pausa automáticamente mientras sigues retransmitiendo a tope.</p>
+          </div>
+          <div class="perf-stat">
+            <span class="perf-val text-gradient" data-i18n="perf.4.val">100% Nativa</span>
+            <strong data-i18n="perf.4.title">Sin Electron ni Chromium</strong>
+            <p data-i18n="perf.4.desc">Arranque casi instantáneo, consumo mínimo de memoria y supresión de ruido ultraligera en tiempo real.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         PRIVACIDAD, SEGURIDAD Y CÓDIGO ABIERTO
+    ========================================================= -->
+    <section class="section" id="seguridad">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow" data-i18n="sec.eyebrow">Privacidad, Seguridad y Transparencia</span>
+          <h2 data-i18n-html="sec.title">Tus conversaciones, voz y pantalla, <span class="text-gradient">siempre cifradas y auditables.</span></h2>
+          <p data-i18n="sec.sub">
+            Cada capa de Echo Chat está protegida con criptografía moderna verificada y publicada como software de código abierto para que tengas tranquilidad total sobre lo que ejecuta tu PC.
+          </p>
+        </div>
+
+        <div class="compare-grid reveal">
+          <div class="compare-card">
+            <div class="cc-top">
+              <span class="cc-num">E2EE</span>
+              <h3 data-i18n="sec.1.title">Llamadas y pantallas cifradas de extremo a extremo</h3>
+            </div>
+            <p data-i18n-html="sec.1.desc">
+              Al iniciar una llamada se negocian claves efímeras <strong>X25519</strong> y cada paquete de voz, cámara y pantalla viaja cifrado con <strong>ChaCha20-Poly1305 AEAD</strong> directamente entre los participantes (P2P).
+            </p>
+          </div>
+
+          <div class="compare-card">
+            <div class="cc-top">
+              <span class="cc-num">AEAD</span>
+              <h3 data-i18n="sec.2.title">Mensajes y adjuntos cifrados en tránsito y en reposo</h3>
+            </div>
+            <p data-i18n-html="sec.2.desc">
+              Todo el chat circula sobre <strong>HTTPS / WSS (TLS)</strong> y se almacena cifrado en la base de datos y en disco con <strong>ChaCha20-Poly1305 (256 bits)</strong> autenticado por conversación, impidiendo accesos no autorizados.
+            </p>
+          </div>
+
+          <div class="compare-card">
+            <div class="cc-top">
+              <span class="cc-num">AUTH</span>
+              <h3 data-i18n="sec.3.title">Contraseñas Argon2id, 2FA y sesiones protegidas</h3>
+            </div>
+            <p data-i18n-html="sec.3.desc">
+              Las contraseñas jamás se guardan en texto plano: usan hash <strong>Argon2id</strong> con sal criptográfica, verificación en dos pasos por correo, tokens de sesión <strong>SHA-256</strong> y defensa contra fuerza bruta.
+            </p>
+          </div>
+
+          <div class="compare-card">
+            <div class="cc-top">
+              <span class="cc-num">SAFE</span>
+              <h3 data-i18n="sec.4.title">Cero puertos abiertos y actualizaciones verificadas</h3>
+            </div>
+            <p data-i18n-html="sec.4.desc">
+              Echo Chat nunca abre puertos en tu router ni expone tu red local. Además, cada actualización automática verifica su firma <strong>SHA-256</strong> y reemplaza el ejecutable de forma atómica y segura.
+            </p>
+          </div>
+        </div>
+
+        <!-- Bloque destacado de Código Abierto y Transparencia Total -->
+        <aside class="opensource-banner reveal" aria-label="Transparencia y Código Abierto">
+          <div class="opensource-left">
+            <div class="opensource-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            </div>
+            <div class="opensource-copy">
+              <span class="opensource-tag" data-i18n="oss.tag">100% CÓDIGO ABIERTO · TRANSPARENCIA TOTAL</span>
+              <h3 data-i18n="oss.title">Sin secretos ni telemetría oculta: puedes auditar cada línea</h3>
+              <p data-i18n-html="oss.desc">
+                Echo Chat es una aplicación <strong>100% código abierto</strong>. Tanto el cliente nativo en Rust como el servidor son completamente públicos en GitHub para que cualquier usuario o desarrollador pueda comprobar exactamente cómo se cifran tus datos, cómo funciona el audio P2P y verificar que no existe rastreo ni comportamiento oculto.
+              </p>
+            </div>
+          </div>
+          <div class="opensource-actions">
+            <a
+              href="https://github.com/Edsonbs/Echo-Chat"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-glass btn-sm"
+            >
+              <svg class="ic" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.16 1.18a10.95 10.95 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.39-5.26 5.67.42.36.79 1.07.79 2.15 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+              <span data-i18n="oss.btn">Ver código fuente en GitHub</span>
+            </a>
+          </div>
+        </aside>
+
+        <!-- Disclaimer transparente sobre redes P2P / CGNAT / NAT simétrica -->
+        <aside class="p2p-notice reveal" aria-label="Aviso sobre conectividad P2P y operadoras">
+          <div class="p2p-notice-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
+          </div>
+          <div class="p2p-notice-body">
+            <strong data-i18n="p2p.title">Nota sobre conexiones directas P2P y operadoras de Internet</strong>
+            <p data-i18n-html="p2p.desc">
+              Para ofrecer llamadas y retransmisiones de máxima calidad sin servidores intermedios ni abrir puertos en tu router, Echo Chat utiliza <strong>conexiones directas P2P</strong> entre participantes.
+              Algunas operadoras de Internet aplican restricciones de red (como <strong>CGNAT</strong> o routers con <strong>NAT simétrica</strong> que cambian el puerto en cada envío) que pueden impedir el enlace directo con ciertos amigos.
+              Si tu conexión tiene esta limitación, <strong>Echo Chat la detecta automáticamente al iniciarse</strong> y te avisa de forma clara para que sepas el motivo (y cómo solucionarlo activando IPv6 o pidiendo a tu operadora salir de CGNAT).
+            </p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         CÓMO FUNCIONA (3 PASOS CLAROS PARA USUARIOS INEXPERTOS)
+    ========================================================= -->
+    <section class="section section-alt" id="como-funciona">
+      <div class="container">
+        <div class="section-head reveal">
+          <span class="eyebrow" data-i18n="steps.eyebrow">Fácil desde el primer clic</span>
+          <h2 data-i18n="steps.title">Empieza a usar Echo Chat en menos de 1 minuto.</h2>
+          <p data-i18n="steps.sub">No necesitas instalar programas extra, ni abrir puertos en tu router, ni tocar configuraciones complicadas.</p>
+        </div>
+
+        <div class="steps-grid">
+          <div class="step-card reveal">
+            <div class="step-num">1</div>
+            <h3 data-i18n-html="steps.1.title">Descarga y abre <code>echo-chat.exe</code></h3>
+            <p data-i18n="steps.1.desc">
+              Pulsa el botón de descarga para bajar el ejecutable más reciente. Es un único archivo listo para abrirse al momento.
+            </p>
+            <div class="step-tip" data-i18n-html="steps.1.tip">
+              <strong>¿Ves el aviso azul de Windows?</strong> Al ser una app independiente de código abierto, la primera vez pulsa
+              <em>«Más información» → «Ejecutar de todas formas»</em>.
+            </div>
+          </div>
+
+          <div class="step-card reveal">
+            <div class="step-num">2</div>
+            <h3 data-i18n="steps.2.title">Crea tu perfil y añade a tus amigos</h3>
+            <p data-i18n-html="steps.2.desc">
+              Elige idioma (Español o English), tu nombre, foto de perfil y tu <code>@usuario</code>. Envía solicitudes de amistad o crea un grupo con todos tus amigos en segundos.
+            </p>
+            <div class="step-tip" data-i18n-html="steps.2.tip">
+              <strong>Tip rápido:</strong> Abre el icono de <em>Ajustes (engranaje)</em> arriba para probar tu micro en directo, ajustar el tamaño de la interfaz y elegir tus sonidos.
+            </div>
+          </div>
+
+          <div class="step-card reveal">
+            <div class="step-num">3</div>
+            <h3 data-i18n="steps.3.title">Habla, retransmite o planea quedadas</h3>
+            <p data-i18n="steps.3.desc">
+              Inicia una llamada con un clic, activa el audio espacial 3D, comparte tu pantalla hasta a 120 FPS o abre el calendario para ver qué días estáis todos libres.
+            </p>
+            <div class="step-tip" data-i18n-html="steps.3.tip">
+              <strong>Sin cortes:</strong> Si te sales de una llamada por error, vuelve a entrar cuando quieras desde el botón verde <em>«Unirse»</em>.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         PREGUNTAS FRECUENTES (FAQ)
+    ========================================================= -->
+    <section class="section" id="faq">
+      <div class="container faq-container">
+        <div class="section-head reveal">
+          <span class="eyebrow" data-i18n="faq.eyebrow">Preguntas frecuentes</span>
+          <h2 data-i18n="faq.title">Resolvemos tus dudas en segundos.</h2>
+        </div>
+
+        <div class="faq-list reveal">
+          <details class="faq-item" open>
+            <summary data-i18n="faq.1.q">¿Echo Chat es gratis y de código abierto de verdad?</summary>
+            <p data-i18n-html="faq.1.a">
+              Sí, es <strong>100% gratis y de código abierto</strong>. Todas las funciones —compartir pantalla en resolución nativa hasta 120 FPS y 120 Mbps,
+              audio espacial 3D, sonido multicanal inmersivo, notas de voz hasta 48 kHz · 24 bits y calendario grupal— están disponibles sin suscripciones, y todo el código fuente puede revisarse públicamente en GitHub.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq.2.q">¿Por qué a veces una llamada P2P puede fallar con ciertas operadoras de Internet?</summary>
+            <p data-i18n-html="faq.2.a">
+              Echo Chat conecta las llamadas y directos de forma <strong>100% directa entre ordenadores (P2P)</strong> sin servidores intermedios ni abrir puertos en tu router.
+              En algunas compañías de Internet el router o la operadora aplica <strong>CGNAT</strong> o <strong>NAT simétrica</strong> (asignando un puerto aleatorio distinto en cada conexión), lo que puede impedir que dos usuarios se alcancen directamente.
+              Si tu red tiene ese comportamiento, <strong>Echo Chat lo detecta automáticamente al abrirse</strong> y te avisa de inmediato para que sepas que se debe a la configuración de tu operadora y no a un fallo de la aplicación (suele resolverse activando IPv6 en el router o solicitando a tu operadora salir de CGNAT).
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq.3.q">¿Qué privacidad y cifrado ofrece Echo Chat?</summary>
+            <p data-i18n-html="faq.3.a">
+              Todas las llamadas de voz, cámaras y retransmisiones P2P están cifradas de extremo a extremo con <strong>X25519 + ChaCha20-Poly1305 AEAD</strong>.
+              Los mensajes y adjuntos viajan por <strong>TLS</strong> y se almacenan cifrados en reposo con <strong>ChaCha20-Poly1305 (256 bits)</strong>, y las contraseñas se protegen con <strong>Argon2id</strong> más verificación en dos pasos (2FA) por correo.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq.4.q">¿Consume mucha RAM o quita FPS mientras juego?</summary>
+            <p data-i18n-html="faq.4.a">
+              Al contrario: al estar programada de forma nativa en <strong>Rust</strong> (sin navegador web embebido), consume muy poca memoria,
+              se mantiene cerca del <strong>0% de CPU en reposo</strong> y usa captura <strong>Zero-Copy</strong> directamente en el chip de vídeo de tu GPU.
+              Además, al pasar a tu juego en pantalla completa, pausa la previsualización local para reservar el máximo rendimiento a tu partida.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq.5.q">¿Por qué Windows puede mostrar un aviso de SmartScreen al abrirla por primera vez?</summary>
+            <p data-i18n-html="faq.5.a">
+              Windows Defender SmartScreen muestra por defecto una alerta preventiva con cualquier aplicación independiente nueva que no pague un certificado corporativo anual.
+              Como Echo Chat es <strong>100% código abierto</strong>, puedes revisar su código fuente completo en GitHub antes de ejecutarlo. La primera vez solo pulsa <strong>«Más información»</strong> → <strong>«Ejecutar de todas formas»</strong>; cada futura actualización verifica su firma criptográfica <strong>SHA-256</strong> automáticamente.
+            </p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq.6.q">¿Cómo actualizo Echo Chat cuando sale una nueva versión?</summary>
+            <p data-i18n-html="faq.6.a">
+              No hace falta volver a descargar nada manualmente. La propia aplicación detecta cuando existe una versión nueva,
+              te muestra un aviso discreto y, si aceptas, la descarga, comprueba su SHA-256 y se reinicia actualizada en pocos segundos conservando tu sesión y ajustes.
+            </p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         CTA FINAL DE DESCARGA
+    ========================================================= -->
+    <section class="section cta-section">
+      <div class="container">
+        <div class="cta-island reveal">
+          <div class="cta-glow" aria-hidden="true"></div>
+          <img src="./assets/echo-icon.png" alt="Icono de Echo Chat" class="cta-logo" width="64" height="64">
+          <h2 data-i18n="cta.title">¿Listo para hablar y ver a tus amigos como nunca?</h2>
+          <p data-i18n="cta.desc">
+            Descarga ahora la última versión de Echo Chat para Windows y empieza a disfrutar de llamadas cristalinas,
+            audio 3D y retransmisiones a 120 FPS sin coste y con total transparencia open source.
+          </p>
+          <div class="cta-actions">
+            <a
+              href="https://github.com/Edsonbs/Echo-Chat/releases/latest/download/echo-chat.exe"
+              download="echo-chat.exe"
+              class="btn btn-primary btn-lg js-download-exe"
+            >
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+              <span data-i18n="cta.btn">Descargar echo-chat.exe</span>
+              <span class="btn-tag js-version-tag">v1.9.0</span>
+            </a>
+          </div>
+          <div class="cta-footnote">
+            <span>Windows 10 / 11 (x64)</span>
+            <span>·</span>
+            <span class="js-size-badge">~25 MB</span>
+            <span>·</span>
+            <a href="https://github.com/Edsonbs/Echo-Chat/releases/latest/download/SHA256SUMS.txt" download="SHA256SUMS.txt" class="hash-link" data-i18n="cta.sha">Verificar SHA-256</a>
+            <span>·</span>
+            <a href="https://github.com/Edsonbs/Echo-Chat" target="_blank" rel="noopener noreferrer" class="hash-link" data-i18n="cta.github">Código en GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- =========================================================
+       FOOTER
+  ========================================================= -->
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="./assets/echo-icon.png" alt="Echo Chat" width="26" height="26">
+        <div>
+          <strong>Echo Chat</strong>
+          <span data-i18n="footer.tag">Mensajería cifrada, audio espacial 3D y retransmisiones open source en Rust.</span>
+        </div>
+      </div>
+      <div class="footer-links">
+        <a href="#funciones" data-i18n="nav.features">Funciones</a>
+        <a href="#rendimiento" data-i18n="nav.performance">Rendimiento</a>
+        <a href="#seguridad" data-i18n="nav.security">Seguridad</a>
+        <a href="#como-funciona" data-i18n="nav.start">Cómo empezar</a>
+        <a href="#faq" data-i18n="nav.faq">Dudas</a>
+        <a href="https://github.com/Edsonbs/Echo-Chat" target="_blank" rel="noopener noreferrer" data-i18n="footer.source">Código abierto</a>
+        <a href="https://github.com/Edsonbs/Echo-Chat/releases/latest/download/echo-chat.exe" download="echo-chat.exe" class="js-download-exe" data-i18n="footer.download">Descargar última versión</a>
+      </div>
+    </div>
+    <div class="container footer-bottom">
+      <span>© <span id="currentYear">2026</span> Echo Chat · <span data-i18n="footer.version_prefix">Versión actual</span> <strong class="js-version-badge">v1.9.0</strong></span>
+      <span data-i18n="footer.love">Hecho en Rust de código abierto para tus grupos de amigos.</span>
+    </div>
+  </footer>
+
+  <!-- =========================================================
+       LIGHTBOX ESTILO ECHO CHAT (FONDO NEGRO + CABECERA OPACA + ZOOM)
+  ========================================================= -->
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Visor ampliado de captura de Echo Chat">
+    <div class="lb-toolbar">
+      <span class="lb-title" id="lbTitle">Chat y Notas de Voz</span>
+      <span class="lb-sep" aria-hidden="true"></span>
+      <div class="lb-zoom-capsule">
+        <button type="button" class="lb-zoom-btn" id="lbZoomOut" aria-label="Alejar">−</button>
+        <span class="lb-zoom-val" id="lbZoomVal">100%</span>
+        <button type="button" class="lb-zoom-btn" id="lbZoomIn" aria-label="Acercar">+</button>
+      </div>
+      <span class="lb-sep" aria-hidden="true"></span>
+      <button type="button" class="lb-nav-btn" id="lbPrev" aria-label="Captura anterior">‹</button>
+      <button type="button" class="lb-nav-btn" id="lbNext" aria-label="Captura siguiente">›</button>
+      <button type="button" class="lb-close-btn" id="lbClose" aria-label="Cerrar visor" data-i18n="lb.close">Cerrar</button>
+    </div>
+
+    <div class="lb-stage" id="lbStage">
+      <img id="lbImg" src="./assets/screenshots/screen-chat.png" alt="Captura ampliada de Echo Chat">
+    </div>
+  </div>
+
+  <!-- Notificación sutil al iniciar descarga -->
+  <div class="download-toast" id="downloadToast" role="status" aria-live="polite" hidden>
+    <span class="toast-dot" aria-hidden="true"></span>
+    <div class="toast-body">
+      <strong id="toastTitle">Descargando Echo Chat…</strong>
+      <span id="toastDesc" data-i18n-html="toast.desc">Si Windows muestra SmartScreen la primera vez, pulsa <em>«Más información → Ejecutar de todas formas»</em>.</span>
+    </div>
+    <button type="button" class="toast-close" id="toastClose" aria-label="Cerrar aviso">✕</button>
+  </div>
+
+  <script src="./js/main.js" defer></script>
+</body>
+</html>

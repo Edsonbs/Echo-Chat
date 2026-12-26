@@ -194,6 +194,43 @@ pub const PG_SCHEMA_STATEMENTS: &[&str] = &[
         hora_fin TEXT NOT NULL
     )",
     "CREATE INDEX IF NOT EXISTS idx_horarios_u ON horarios_semanales (id_usuario, seq)",
+    // 20. Store-and-Forward ephemeral delivery queue (WhatsApp/Signal model, 30-day TTL)
+    //     + per-account encrypted backup secret + decoupled reply/read references.
+    "ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS backup_secret TEXT",
+    "ALTER TABLE mensajes DROP CONSTRAINT IF EXISTS mensajes_id_mensaje_respondido_fkey",
+    "ALTER TABLE participantes DROP CONSTRAINT IF EXISTS participantes_id_ultimo_mensaje_leido_fkey",
+    "ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS respuesta_autor_snap TEXT",
+    "ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS respuesta_preview_snap TEXT",
+    "CREATE TABLE IF NOT EXISTS mensaje_entregas_pendientes (
+        id_mensaje TEXT NOT NULL REFERENCES mensajes(id) ON DELETE CASCADE,
+        id_conversacion TEXT NOT NULL REFERENCES conversacion(id) ON DELETE CASCADE,
+        id_destinatario TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+        id_autor TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+        creado_en TEXT NOT NULL,
+        expira_en TEXT NOT NULL,
+        PRIMARY KEY (id_mensaje, id_destinatario)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_entregas_dest_conv ON mensaje_entregas_pendientes (id_destinatario, id_conversacion)",
+    "CREATE INDEX IF NOT EXISTS idx_entregas_expira ON mensaje_entregas_pendientes (expira_en)",
+    "CREATE TABLE IF NOT EXISTS mensaje_errores_entrega (
+        id TEXT PRIMARY KEY,
+        id_autor TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+        id_mensaje TEXT NOT NULL,
+        id_conversacion TEXT NOT NULL REFERENCES conversacion(id) ON DELETE CASCADE,
+        id_destinatario TEXT NOT NULL,
+        destinatario_nombre TEXT NOT NULL,
+        creado_en TEXT NOT NULL,
+        expira_en TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_errores_entrega_autor ON mensaje_errores_entrega (id_autor)",
+    "CREATE INDEX IF NOT EXISTS idx_errores_entrega_expira ON mensaje_errores_entrega (expira_en)",
+    "CREATE TABLE IF NOT EXISTS adjunto_descargas_pendientes (
+        archivo_id TEXT NOT NULL REFERENCES adjuntos(archivo_id) ON DELETE CASCADE,
+        id_destinatario TEXT NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+        expira_en TEXT NOT NULL,
+        PRIMARY KEY (archivo_id, id_destinatario)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_adj_desc_expira ON adjunto_descargas_pendientes (expira_en)",
 ];
 
 /// Applies the full idempotent PostgreSQL schema and seeds ONLY static reference catalogs

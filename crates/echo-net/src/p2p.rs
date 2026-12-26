@@ -51,11 +51,15 @@ const MAX_AUDIO_DATAGRAM_BYTES: usize = 1_200;
 /// Direct UDP route is considered healthy while verified RX packets arrive within this window.
 const UDP_HEALTHY_TIMEOUT: Duration = Duration::from_secs(6);
 /// Delay before launching Tailscale-style Birthday-Paradox multi-port spray for unverified NAT peers.
-const BIRTHDAY_SPRAY_DELAY: Duration = Duration::from_millis(1_200);
+const BIRTHDAY_SPRAY_DELAY: Duration = Duration::from_millis(900);
 /// Maximum duration of a Symmetric-NAT multi-socket Birthday-Paradox burst before auto-cleanup.
-const BIRTHDAY_BURST_MAX_DURATION: Duration = Duration::from_secs(12);
-/// Ephemeral probe sockets opened on the Symmetric-NAT side during a Birthday-Paradox burst.
-const BIRTHDAY_BURST_SOCKETS: usize = 48;
+const BIRTHDAY_BURST_MAX_DURATION: Duration = Duration::from_secs(14);
+/// Minimum cooldown between successive multi-socket Birthday-Paradox bursts for the same peer.
+const BIRTHDAY_BURST_COOLDOWN: Duration = Duration::from_secs(20);
+/// Ephemeral probe sockets opened during a Birthday-Paradox burst (160 sockets × 192 ports/0.7s -> >99.8% hit in <10s).
+const BIRTHDAY_BURST_SOCKETS: usize = 160;
+/// Number of pseudo-random remote ports sprayed per Birthday-Paradox round (~10 KB/s total).
+const BIRTHDAY_SPRAY_PORTS_PER_ROUND: usize = 192;
 /// Target OS UDP receive socket buffer (16 MB — absorbs 2–5 simultaneous 120 FPS / 100 Mbps streams).
 const UDP_RECV_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// Target OS UDP send socket buffer (8 MB — absorbs 50–100 Mbps IDR bursts cleanly).
@@ -250,13 +254,16 @@ struct PeerTxState {
     /// Dedicated winning UDP socket promoted from a Birthday-Paradox Symmetric-NAT burst (if any).
     override_socket: Option<Arc<UdpSocket>>,
     registered_at: Instant,
+    /// Updated whenever a fresh `P2pOffer` arrives for an unhealthy peer so fast-punching & audio
+    /// candidate probing re-arm automatically if a peer joined late or their NAT port rotated.
+    last_reoffer_at: Instant,
     last_udp_rx_at: Option<Instant>,
     /// Deterministic PRNG seed for Birthday-Paradox spray rounds.
     spray_seed: u64,
     /// Number of Birthday-Paradox spray rounds executed for this peer.
     spray_round: u32,
-    /// Whether the Symmetric-NAT multi-socket burst worker was already launched for this peer.
-    birthday_burst_started: bool,
+    /// Timestamp of the last launched multi-socket Birthday-Paradox burst worker (if any).
+    last_birthday_burst_at: Option<Instant>,
 }
 
 impl PeerTxState {
@@ -958,8 +965,11 @@ impl P2pMediaSession {
                             existing.probe_addrs.push(sa);
                         }
                     }
-                    if existing.public_ipv4.is_none() {
-                        existing.public_ipv4 = public_ipv4;
+                    if let Some(v4) = public_ipv4 {
+                        existing.public_ipv4 = Some(v4);
+                    }
+                    if !existing.is_udp_healthy() {
+                        existing.last_reoffer_at = Instant::now();
                     }
                     let peer_snap = existing.clone();
                     drop(guard);
@@ -989,6 +999,7 @@ impl P2pMediaSession {
             shared_b[7],
         ]) ^ 0x9E37_79B9_7F4A_7C15;
 
+        let now = Instant::now();
         let new_tx = PeerTxState {
             user_id: user_id.to_owned(),
             remote_pubkey_hex: trimmed_hex.to_owned(),
@@ -998,11 +1009,12 @@ impl P2pMediaSession {
             public_ipv4,
             verified_addr: None,
             override_socket: None,
-            registered_at: Instant::now(),
+            registered_at: now,
+            last_reoffer_at: now,
             last_udp_rx_at: None,
             spray_seed,
             spray_round: 0,
-            birthday_burst_started: false,
+            last_birthday_burst_at: None,
         };
         let peer_snap = new_tx.clone();
 
@@ -1163,7 +1175,7 @@ impl P2pMediaSession {
         datagram.extend_from_slice(&ciphertext);
 
         let mut x = peer.spray_seed ^ u64::from(round).wrapping_mul(0x517C_C1B7_2722_0A95);
-        for _ in 0..64 {
+        for _ in 0..BIRTHDAY_SPRAY_PORTS_PER_ROUND {
             // SplitMix64 fast deterministic step
             x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = x;
@@ -1256,6 +1268,27 @@ impl P2pMediaSession {
                                     let _ = win_sock.set_nonblocking(false);
                                     let _ = win_sock.set_read_timeout(Some(Duration::from_millis(40)));
                                     let arc_win = Arc::new(win_sock);
+                                    // Immediately reply 3 encrypted ACKs out of the winning socket so the
+                                    // remote peer locks onto this exact NAT port pair within < 50 ms!
+                                    let mut ack_plain = [0_u8; 11];
+                                    ack_plain[0] = PKT_KEEPALIVE;
+                                    ack_plain[1..11].copy_from_slice(b"echo-ack!!");
+                                    for _ in 0..3 {
+                                        let ack_seq =
+                                            session.nonce_counter.fetch_add(1, Ordering::Relaxed);
+                                        let mut ack_nb = [0_u8; 12];
+                                        ack_nb[4..12].copy_from_slice(&ack_seq.to_le_bytes());
+                                        if let Ok(ack_ct) = peer
+                                            .cipher
+                                            .encrypt(Nonce::from_slice(&ack_nb), ack_plain.as_ref())
+                                        {
+                                            let mut ack_dg = Vec::with_capacity(12 + ack_ct.len());
+                                            ack_dg.extend_from_slice(&ack_nb);
+                                            ack_dg.extend_from_slice(&ack_ct);
+                                            let _ = arc_win.send_to(&ack_dg, src_addr);
+                                        }
+                                    }
+
                                     // Promote winning socket & immediately dispatch first decrypted packet
                                     if let Ok(mut g) = session.peers_tx.write() {
                                         if let Some(p) = g.get_mut(&target_uid) {
@@ -1274,6 +1307,7 @@ impl P2pMediaSession {
                                         &plain,
                                         len,
                                         Some(src_addr),
+                                        Some(&arc_win),
                                     );
                                     winning = Some((arc_win, src_addr));
                                     break;
@@ -1302,6 +1336,7 @@ impl P2pMediaSession {
         plain: &[u8],
         wire_len: usize,
         from_udp_addr: Option<SocketAddr>,
+        from_override_socket: Option<&Arc<UdpSocket>>,
     ) {
         if plain.is_empty() {
             return;
@@ -1499,7 +1534,7 @@ impl P2pMediaSession {
         }
 
         if let Some(src_addr) = from_udp_addr {
-            self.record_peer_udp_rx(&uid, src_addr);
+            self.record_peer_udp_rx(&uid, src_addr, from_override_socket);
         }
         if let Some((u, sr, samples)) = direct_audio {
             self.dispatch_incoming_audio(&u, sr, samples);
@@ -1967,7 +2002,7 @@ impl P2pMediaSession {
                         continue;
                     }
                 }
-                if peer.registered_at.elapsed() < Duration::from_secs(4) {
+                if peer.last_reoffer_at.elapsed() < Duration::from_secs(6) {
                     if let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext.as_ref()) {
                         let mut datagram = Vec::with_capacity(12 + ciphertext.len());
                         datagram.extend_from_slice(&nonce_bytes);
@@ -2125,11 +2160,18 @@ impl P2pMediaSession {
                 datagram.extend_from_slice(&nonce_bytes);
                 datagram.extend_from_slice(&ciphertext);
 
-                if let Some(verified) = peer.verified_addr {
-                    self.send_udp_datagram(peer, &datagram, verified);
+                if peer.is_udp_healthy() {
+                    if let Some(verified) = peer.verified_addr {
+                        self.send_udp_datagram(peer, &datagram, verified);
+                    }
                 } else {
+                    if let Some(verified) = peer.verified_addr {
+                        self.send_udp_datagram(peer, &datagram, verified);
+                    }
                     for &addr in &peer.candidate_addrs {
-                        self.send_udp_datagram(peer, &datagram, addr);
+                        if peer.verified_addr != Some(addr) {
+                            self.send_udp_datagram(peer, &datagram, addr);
+                        }
                     }
                 }
                 total_wire_bytes += datagram.len() as u64;
@@ -2202,44 +2244,84 @@ impl P2pMediaSession {
                 let mut datagram = Vec::with_capacity(12 + ciphertext.len());
                 datagram.extend_from_slice(&nonce_bytes);
                 datagram.extend_from_slice(&ciphertext);
-                if let Some(verified) = peer.verified_addr {
-                    self.send_udp_datagram(peer, &datagram, verified);
+                if peer.is_udp_healthy() {
+                    if let Some(verified) = peer.verified_addr {
+                        self.send_udp_datagram(peer, &datagram, verified);
+                    }
                 } else {
+                    if let Some(verified) = peer.verified_addr {
+                        self.send_udp_datagram(peer, &datagram, verified);
+                    }
                     for &addr in &peer.candidate_addrs {
-                        self.send_udp_datagram(peer, &datagram, addr);
+                        if peer.verified_addr != Some(addr) {
+                            self.send_udp_datagram(peer, &datagram, addr);
+                        }
                     }
                 }
             }
         }
     }
 
-    fn record_peer_udp_rx(&self, user_id: &str, src_addr: SocketAddr) {
+    fn record_peer_udp_rx(
+        &self,
+        user_id: &str,
+        src_addr: SocketAddr,
+        from_override_socket: Option<&Arc<UdpSocket>>,
+    ) {
         let needs_tx_update = self.peers_tx.read().is_ok_and(|g| {
             g.get(user_id).is_some_and(|p| {
-                p.verified_addr != Some(src_addr)
+                let socket_mismatch = match (from_override_socket, p.override_socket.as_ref()) {
+                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+                    (Some(_), None) => true,
+                    (None, Some(_)) => src_addr.is_ipv4(),
+                    (None, None) => false,
+                };
+                socket_mismatch
+                    || p.verified_addr != Some(src_addr)
                     || p.last_udp_rx_at
                         .map_or(true, |t| t.elapsed() >= Duration::from_millis(750))
             })
         });
         if needs_tx_update {
+            let mut ack_peer: Option<PeerTxState> = None;
             if let Ok(mut g) = self.peers_tx.write() {
                 if let Some(p) = g.get_mut(user_id) {
                     let upgraded = !p.is_udp_healthy();
+                    let route_changed = p.verified_addr != Some(src_addr);
+                    if let Some(ov) = from_override_socket {
+                        p.override_socket = Some(Arc::clone(ov));
+                    } else if src_addr.is_ipv4() {
+                        // Packet arrived on the primary IPv4 socket -> reply on the SAME primary
+                        // socket so TX and RX stay 100% symmetric through the remote NAT!
+                        p.override_socket = None;
+                    }
                     p.verified_addr = Some(src_addr);
                     p.last_udp_rx_at = Some(Instant::now());
-                    if upgraded {
+                    if upgraded || route_changed {
+                        ack_peer = Some(p.clone());
                         info!(
                             peer = %user_id,
                             addr = %src_addr,
+                            via_override = from_override_socket.is_some(),
                             "Direct P2P UDP route verified (0 bytes on server)"
                         );
                     }
                 }
             }
+            if let Some(ref peer_snap) = ack_peer {
+                // Immediately echo a keepalive back along the exact verified socket/endpoint so
+                // the remote peer completes bidirectional verification in < 50 ms!
+                self.punch_single_peer(peer_snap, false);
+            }
         }
     }
 
-    fn decrypt_and_dispatch_datagram(&self, buf: &[u8], src_addr: SocketAddr) {
+    fn decrypt_and_dispatch_datagram(
+        &self,
+        buf: &[u8],
+        src_addr: SocketAddr,
+        from_override_socket: Option<&Arc<UdpSocket>>,
+    ) {
         if buf.len() < 29 {
             return;
         }
@@ -2284,7 +2366,13 @@ impl P2pMediaSession {
         };
 
         if let Some((uid, plain)) = decrypted {
-            self.dispatch_decrypted_peer_packet(uid, &plain, buf.len(), Some(src_addr));
+            self.dispatch_decrypted_peer_packet(
+                uid,
+                &plain,
+                buf.len(),
+                Some(src_addr),
+                from_override_socket,
+            );
         }
     }
 
@@ -2294,6 +2382,7 @@ impl P2pMediaSession {
         bound_peer_uid: Option<String>,
     ) {
         let mut buf = vec![0_u8; 2_048];
+        let is_override_v4 = bound_peer_uid.is_some();
         while self.running.load(Ordering::Relaxed) {
             if let Some(ref uid) = bound_peer_uid {
                 if !self.has_registered_peer(uid) {
@@ -2303,7 +2392,8 @@ impl P2pMediaSession {
             let Ok((len, src_addr)) = sock.recv_from(&mut buf) else {
                 continue;
             };
-            self.decrypt_and_dispatch_datagram(&buf[..len], src_addr);
+            let ov = if is_override_v4 { Some(&sock) } else { None };
+            self.decrypt_and_dispatch_datagram(&buf[..len], src_addr, ov);
         }
     }
 
@@ -2314,7 +2404,7 @@ impl P2pMediaSession {
         let mut last_full_keepalive = Instant::now();
 
         while self.running.load(Ordering::Relaxed) {
-            // 1. Rapid 200 ms hole-punching burst for freshly added / unverified peers (first 4 s)
+            // 1. Rapid 200 ms hole-punching burst for freshly added or freshly re-offered unverified peers
             if last_fast_punch.elapsed() >= Duration::from_millis(200) {
                 let unverified_new: Vec<PeerTxState> = self
                     .peers_tx
@@ -2324,7 +2414,7 @@ impl P2pMediaSession {
                         g.values()
                             .filter(|p| {
                                 !p.is_udp_healthy()
-                                    && p.registered_at.elapsed() < Duration::from_secs(4)
+                                    && p.last_reoffer_at.elapsed() < Duration::from_secs(5)
                             })
                             .cloned()
                             .collect()
@@ -2336,8 +2426,10 @@ impl P2pMediaSession {
                 last_fast_punch = Instant::now();
             }
 
-            // 2. Tailscale-style Birthday-Paradox multi-port spray for peers still punching after 1.2 s
-            if last_bday_spray.elapsed() >= Duration::from_millis(1_200) {
+            // 2. Tailscale-style Birthday-Paradox multi-port spray (192 ports / 700 ms) +
+            //    160-socket ephemeral burst for Symmetric / Port-Restricted NAT traversal.
+            //    Self-heals automatically (re-arms after cooldown) so late joiners NEVER get stuck!
+            if last_bday_spray.elapsed() >= Duration::from_millis(700) {
                 let mut to_spray: Vec<(PeerTxState, u32)> = Vec::new();
                 let mut to_burst: Vec<String> = Vec::new();
                 if let Ok(mut g) = self.peers_tx.write() {
@@ -2346,13 +2438,26 @@ impl P2pMediaSession {
                             continue;
                         }
                         let age = peer.registered_at.elapsed();
-                        if age >= BIRTHDAY_SPRAY_DELAY && age <= Duration::from_secs(25) {
+                        let since_reoffer = peer.last_reoffer_at.elapsed();
+                        let active_window =
+                            age >= BIRTHDAY_SPRAY_DELAY && (age <= Duration::from_secs(30) || since_reoffer <= Duration::from_secs(18));
+                        let steady_probe = age > Duration::from_secs(30) && (peer.spray_round % 4 == 0);
+                        if active_window || steady_probe {
                             peer.spray_round = peer.spray_round.saturating_add(1);
                             to_spray.push((peer.clone(), peer.spray_round));
-                            if self.symmetric_nat && !peer.birthday_burst_started {
-                                peer.birthday_burst_started = true;
+                            let burst_cooldown_ok = peer
+                                .last_birthday_burst_at
+                                .map_or(true, |t| t.elapsed() >= BIRTHDAY_BURST_COOLDOWN);
+                            // Launch 160-socket burst immediately on confirmed Symmetric NAT, or
+                            // after 3.0 s if still unconnected (catches Unknown/per-peer Symmetric NATs!).
+                            let should_burst = burst_cooldown_ok
+                                && (self.symmetric_nat || age >= Duration::from_secs(3));
+                            if should_burst {
+                                peer.last_birthday_burst_at = Some(Instant::now());
                                 to_burst.push(peer.user_id.clone());
                             }
+                        } else if age > Duration::from_secs(30) {
+                            peer.spray_round = peer.spray_round.saturating_add(1);
                         }
                     }
                 }
@@ -2391,7 +2496,7 @@ impl P2pMediaSession {
             let Ok((len, src_addr)) = self.socket.recv_from(&mut buf) else {
                 continue;
             };
-            self.decrypt_and_dispatch_datagram(&buf[..len], src_addr);
+            self.decrypt_and_dispatch_datagram(&buf[..len], src_addr, None);
         }
     }
 }
@@ -2539,6 +2644,8 @@ fn discover_stun_public_addr_and_nat(socket: &UdpSocket) -> (Option<SocketAddr>,
         "stun.cloudflare.com:3478",
         "stun.l.google.com:19302",
         "stun1.l.google.com:19302",
+        "stun2.l.google.com:19302",
+        "stun3.l.google.com:19302",
     ];
 
     let mut targets: Vec<(SocketAddr, [u8; 12])> = Vec::with_capacity(stun_hosts.len());
@@ -2579,7 +2686,7 @@ fn discover_stun_public_addr_and_nat(socket: &UdpSocket) -> (Option<SocketAddr>,
     let started = Instant::now();
     let mut retried = false;
 
-    while started.elapsed() < Duration::from_millis(550) && answers.len() < 2 {
+    while started.elapsed() < Duration::from_millis(750) && answers.len() < 2 {
         if !retried && started.elapsed() >= Duration::from_millis(240) {
             retried = true;
             for (idx, &(sa, ref tx_id)) in targets.iter().enumerate() {
@@ -3116,5 +3223,101 @@ mod tests {
             })
             .is_conflicting()
         );
+    }
+
+    #[test]
+    fn three_peer_mesh_exchanges_bidirectional_audio_and_screen_frames() {
+        let a = P2pMediaSession::start().expect("p2p A");
+        let b = P2pMediaSession::start().expect("p2p B");
+        let c = P2pMediaSession::start().expect("p2p C");
+
+        let addr_a = format!("127.0.0.1:{}", a.socket.local_addr().expect("a addr").port());
+        let addr_b = format!("127.0.0.1:{}", b.socket.local_addr().expect("b addr").port());
+        let addr_c = format!("127.0.0.1:{}", c.socket.local_addr().expect("c addr").port());
+
+        // Full 3-way mesh registration (A<->B, A<->C, B<->C)
+        a.register_peer("u_b", None, Some(&addr_b), &b.public_key_hex);
+        a.register_peer("u_c", None, Some(&addr_c), &c.public_key_hex);
+        b.register_peer("u_a", None, Some(&addr_a), &a.public_key_hex);
+        b.register_peer("u_c", None, Some(&addr_c), &c.public_key_hex);
+        c.register_peer("u_a", None, Some(&addr_a), &a.public_key_hex);
+        c.register_peer("u_b", None, Some(&addr_b), &b.public_key_hex);
+
+        // Wait until all 6 directed links verify bidirectionally
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !(a.has_verified_peer("u_b")
+            && a.has_verified_peer("u_c")
+            && b.has_verified_peer("u_a")
+            && b.has_verified_peer("u_c")
+            && c.has_verified_peer("u_a")
+            && c.has_verified_peer("u_b"))
+            && Instant::now() < deadline
+        {
+            a.punch_keepalive();
+            b.punch_keepalive();
+            c.punch_keepalive();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(b.has_verified_peer("u_c"), "B must verify C");
+        assert!(c.has_verified_peer("u_b"), "C must verify B");
+        assert!(a.has_verified_peer("u_b") && a.has_verified_peer("u_c"));
+
+        // B and C subscribe to each other's screen streams + exchange encrypted audio & screen keyframes
+        b.set_watching_remote_screen("u_c", true);
+        c.set_watching_remote_screen("u_b", true);
+
+        let keyframe_b = make_wire(true, 0xB1);
+        let keyframe_c = make_wire(true, 0xC2);
+        let pcm_tone: Vec<f32> = (0..480).map(|i| (i as f32 * 0.1).sin() * 0.4).collect();
+
+        let mut c_got_b_audio = false;
+        let mut b_got_c_audio = false;
+        let mut c_got_b_screen = false;
+        let mut b_got_c_screen = false;
+
+        let media_deadline = Instant::now() + Duration::from_secs(3);
+        while !(c_got_b_audio && b_got_c_audio && c_got_b_screen && b_got_c_screen)
+            && Instant::now() < media_deadline
+        {
+            b.send_audio_pcm(&pcm_tone);
+            c.send_audio_pcm(&pcm_tone);
+            b.send_video_jpeg(true, &keyframe_b);
+            c.send_video_jpeg(true, &keyframe_c);
+
+            for evt in c.drain_incoming() {
+                match evt {
+                    P2pIncomingMedia::AudioPcm { user_id, .. } if user_id == "u_b" => {
+                        c_got_b_audio = true;
+                    }
+                    P2pIncomingMedia::ScreenFrame {
+                        user_id,
+                        jpeg_bytes,
+                    } if user_id == "u_b" && jpeg_bytes == keyframe_b => {
+                        c_got_b_screen = true;
+                    }
+                    _ => {}
+                }
+            }
+            for evt in b.drain_incoming() {
+                match evt {
+                    P2pIncomingMedia::AudioPcm { user_id, .. } if user_id == "u_c" => {
+                        b_got_c_audio = true;
+                    }
+                    P2pIncomingMedia::ScreenFrame {
+                        user_id,
+                        jpeg_bytes,
+                    } if user_id == "u_c" && jpeg_bytes == keyframe_c => {
+                        b_got_c_screen = true;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(c_got_b_audio, "C must receive encrypted audio from B");
+        assert!(b_got_c_audio, "B must receive encrypted audio from C");
+        assert!(c_got_b_screen, "C must receive encrypted screen keyframe from B");
+        assert!(b_got_c_screen, "B must receive encrypted screen keyframe from C");
     }
 }

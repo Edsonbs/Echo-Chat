@@ -145,6 +145,17 @@ pub struct ActiveCallRoomDto {
     pub participants: Vec<CallParticipantSummaryDto>,
 }
 
+/// Delivery failure notification emitted to the original sender when a message expired after 30 days undelivered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryFailureDto {
+    pub id: String,
+    pub message_id: String,
+    pub conversacion_id: String,
+    pub recipient_id: String,
+    pub recipient_name: String,
+    pub expired_at: String,
+}
+
 /// Complete workspace snapshot returned by `GET /api/v1/sync` (minimizes roundtrips on slow networks).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceSnapshotDto {
@@ -163,6 +174,8 @@ pub struct WorkspaceSnapshotDto {
     pub llamadas_activas: Vec<ActiveCallRoomDto>,
     #[serde(default)]
     pub server_date: String,
+    #[serde(default)]
+    pub errores_entrega: Vec<DeliveryFailureDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +281,33 @@ pub struct SendMessageRequest {
     pub contenido: String,
     pub id_mensaje_respondido: Option<String>,
     pub id_tipo_mensaje: Option<String>,
+    #[serde(default)]
+    pub reply_author_hint: Option<String>,
+    #[serde(default)]
+    pub reply_preview_hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AckMessagesRequest {
+    pub message_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AckMessagesResponse {
+    pub acknowledged: usize,
+    pub purged_messages: usize,
+    pub purged_files: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AckDeliveryFailuresRequest {
+    pub failure_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccountBackupKeyResponse {
+    pub user_id: String,
+    pub backup_key_hex: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,6 +446,71 @@ pub enum WsPacket {
         msg_id: String,
         conversacion_id: String,
         tombstone_text: String,
+    },
+    /// Server -> Client (original author): all recipients confirmed local receipt and the server purged the transient copy.
+    MessageDelivered {
+        msg_id: String,
+        conversacion_id: String,
+    },
+    /// Server -> Client (original author): a pending message expired after 30 days offline and was purged undelivered.
+    MessageDeliveryExpired {
+        failure: DeliveryFailureDto,
+    },
+    /// Client -> Server: request optional redundant conversation history from any willing online member.
+    HistorySyncRequest {
+        request_id: String,
+        conversacion_id: String,
+        requester_pubkey_hex: String,
+    },
+    /// Server -> Client (online conversation members): prompt asking whether they want to donate local history.
+    HistorySyncOfferPrompt {
+        request_id: String,
+        conversacion_id: String,
+        requester_id: String,
+        requester_name: String,
+        requester_pubkey_hex: String,
+    },
+    /// Client -> Server: volunteer to donate local history for `request_id` (first becomes active; extras become failover standby).
+    HistorySyncAccept {
+        request_id: String,
+        conversacion_id: String,
+        donor_pubkey_hex: String,
+    },
+    /// Server -> Client (donor): informs donor whether they are `"active"`, `"standby"`, or `"failover_active"`.
+    HistorySyncRoleAssigned {
+        request_id: String,
+        conversacion_id: String,
+        role: String,
+        requester_id: String,
+        requester_name: String,
+        requester_pubkey_hex: String,
+        standby_position: usize,
+    },
+    /// Server -> Client (requester): announces the currently active donor (and automatic failover promotions).
+    HistorySyncDonorSelected {
+        request_id: String,
+        conversacion_id: String,
+        donor_id: String,
+        donor_name: String,
+        donor_pubkey_hex: String,
+        standby_count: usize,
+        is_failover: bool,
+    },
+    /// Client <-> Client (relayed in RAM only, 0 bytes on server disk): end-to-end ChaCha20-Poly1305 encrypted history chunk.
+    HistorySyncPayload {
+        request_id: String,
+        conversacion_id: String,
+        from_user_id: String,
+        to_user_id: String,
+        seq: u64,
+        nonce_hex: String,
+        ciphertext_hex: String,
+    },
+    /// Client <-> Server: cancel or finish a history sync session (if active donor cancels, server promotes next standby donor!).
+    HistorySyncCancel {
+        request_id: String,
+        conversacion_id: String,
+        reason: String,
     },
     /// Client <-> Server: call moderation event (`kick`, `mute`, `unmute`, `deafen`, `undeafen`, `timeout`, `lift_timeout`).
     CallModeration {

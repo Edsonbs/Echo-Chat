@@ -2,7 +2,7 @@
 //! and `echo-media` (`cpal` ringtone & 2D/3D HRTF audio, `nokhwa` webcams, `xcap` screen share).
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use echo_media::capture::{
     show_incoming_call_notification, update_windows_ime_caret_position, DesktopNotificationAction,
     EncodedPacketSink, ScreenCaptureHandle, WatcherCapsFn, WatchersCheckFn, WebcamCaptureHandle,
 };
-use echo_net::client::EchoApiClient;
+use echo_net::client::{compute_sha256_hex, EchoApiClient};
 use echo_net::p2p::{P2pIncomingMedia, P2pMediaSession};
 use echo_net::protocol::{
     ActiveCallRoomDto, AuthChallengeResponse, AuthResponse, AuthStepResponse,
@@ -56,11 +56,17 @@ use crate::state::{
     build_blurred_backdrop_levels, build_circular_avatar_handle, build_rounded_chat_image_handle,
     crop_screenshot_to_handle, dto_to_mensaje, dto_to_participante, dto_to_usuario,
     is_safe_inline_image_name, prepare_avatar_png_bytes, probe_hardware_devices,
-    round_rgba_corners, ActiveCallDropdown, ActiveModal, CallPipState, CallSessionPhase,
-    DecodedGifFrames, EchoUiState, FriendMorphSection, FriendMorphSource, ImageLightboxState,
-    LiveVideoFrame, ModalOriginRect, ModalSourceKind, NestedMemberMorphSource,
+    round_rgba_corners, ActiveCallDropdown, ActiveMediaChunkTx, ActiveModal, CallPipState,
+    CallSessionPhase, DecodedGifFrames, DonorHistorySyncState, EchoUiState, FriendMorphSection,
+    FriendMorphSource, ImageLightboxState, IncomingHistorySyncOffer, LiveVideoFrame,
+    ModalOriginRect, ModalSourceKind, NestedMemberMorphSource, OutgoingHistorySyncState,
     PendingAuthChallenge, PendingCalendarSlide, PendingChatSlide, PendingPaneSlide,
-    SendingMessageAnimation, StagedAttachment, MAX_ATTACHMENT_BYTES, TIMEOUT_LEVELS,
+    PendingSyncMedia, SendingMessageAnimation, SettingsCategory, StagedAttachment,
+    MAX_ATTACHMENT_BYTES, TIMEOUT_LEVELS,
+};
+use crate::vault::{
+    decrypt_history_sync_frame, encrypt_history_sync_frame, HistorySyncFrame, HistorySyncKeypair,
+    LocalDeliveryStatus, HISTORY_SYNC_MEDIA_CHUNK_BYTES,
 };
 use crate::theme::{
     acoustic_resonance_theme, modal_card_style, obsidian_backdrop_style,
@@ -83,6 +89,7 @@ use crate::views::modals::{
     render_active_modal, render_context_menu_overlay, render_nat_conflict_overlay,
     render_nested_user_modal, render_update_overlay,
 };
+use crate::views::settings_panel::render_settings_view;
 use crate::views::sidebar::{render_sidebar, render_top_nav_island};
 use crate::views::spatial_room::{
     render_active_call_dropdown_overlay, render_spatial_room_view,
@@ -177,6 +184,13 @@ impl EchoApp {
                 EchoUiMessage::WorkspaceSynced,
             ));
 
+            // Fetch/refresh this account's 256-bit backup encryption key in parallel.
+            let api_bk = state.api.clone();
+            tasks.push(Task::perform(
+                async move { api_bk.fetch_account_backup_key().await },
+                EchoUiMessage::AccountBackupKeyLoaded,
+            ));
+
             // Hydrate cached avatars from local disk immediately for Frame 0 chats.
             for url in state.uncached_avatar_urls() {
                 tasks.push(spawn_download_avatar(state.api.clone(), url));
@@ -225,6 +239,12 @@ impl EchoApp {
     #[must_use]
     pub fn theme(&self) -> Theme {
         acoustic_resonance_theme()
+    }
+
+    /// Returns the user-configured global UI & text accessibility scale factor (`0.85..=1.45`).
+    #[must_use]
+    pub fn scale_factor(&self) -> f64 {
+        f64::from(self.state.ui_scale_factor.clamp(0.85, 1.45))
     }
 
     /// Pure unidirectional state reducer (`Message -> State + Async Task -> View`).
@@ -376,11 +396,15 @@ impl EchoApp {
                         .entry(conv_id.clone())
                         .or_insert(mapped_msgs.len() >= 50);
                     self.state
-                        .cached_messages_by_conv
-                        .insert(conv_id.clone(), mapped_msgs);
-                    self.state
                         .cached_participants_by_conv
-                        .insert(conv_id, mapped_parts);
+                        .insert(conv_id.clone(), mapped_parts);
+                    let mut tasks = Vec::new();
+                    self.persist_incoming_and_schedule_acks(&mapped_msgs, &mut tasks);
+                    self.state.reload_conversation_from_vault(&conv_id);
+                    self.state.merge_vault_previews_into_conversaciones();
+                    if !tasks.is_empty() {
+                        return Task::batch(tasks);
+                    }
                 }
             }
             EchoUiMessage::CheckForUpdates { manual } => {
@@ -581,7 +605,33 @@ impl EchoApp {
                 }
             }
             EchoUiMessage::AttachmentCached(url, local_path) => {
-                let path_str = local_path.display().to_string();
+                let mut tasks = Vec::new();
+                let mut effective_path = local_path.clone();
+
+                // Durably ingest downloaded media into `%LOCALAPPDATA%\EchoChat\vault_<uid>\media\`
+                // BEFORE confirming delivery ACK to `echo-server` (zero data loss!).
+                if local_path.exists() && url.starts_with("/api/v1/attachments/") {
+                    if let Some(ref vault) = self.state.local_vault {
+                        let orig_name = local_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("media.bin");
+                        if let Ok((_lname, vault_media_path, _sha)) =
+                            vault.ingest_media_file(&url, orig_name, &local_path)
+                        {
+                            effective_path = vault_media_path;
+                            // Media is now 100% durable inside the user's vault — safe to ACK!
+                            if let Some(pending_ids) = self.state.pending_ack_media_msgs.remove(&url)
+                            {
+                                if !pending_ids.is_empty() {
+                                    tasks.push(self.spawn_ack_messages(pending_ids));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let path_str = effective_path.display().to_string();
                 let lower = path_str.to_lowercase();
                 let url_lower = url.to_lowercase();
                 let is_gif = lower.ends_with(".gif") || url_lower.ends_with(".gif");
@@ -593,16 +643,21 @@ impl EchoApp {
                     || url_lower.ends_with(".jpg")
                     || url_lower.ends_with(".jpeg")
                     || url_lower.ends_with(".webp");
-                self.state.attachment_cache.insert(url, local_path.clone());
+                self.state
+                    .attachment_cache
+                    .insert(url, effective_path.clone());
                 if is_gif && !self.state.gif_animations.contains_key(&path_str) {
                     self.state.gif_animations.insert(path_str.clone(), None);
-                    return spawn_decode_gif_frames(path_str, local_path);
-                }
-                if is_raster_img && !self.state.rounded_image_handles.contains_key(&path_str) {
+                    tasks.push(spawn_decode_gif_frames(path_str, effective_path));
+                } else if is_raster_img && !self.state.rounded_image_handles.contains_key(&path_str)
+                {
                     self.state
                         .rounded_image_handles
                         .insert(path_str.clone(), None);
-                    return spawn_build_rounded_image(path_str, local_path);
+                    tasks.push(spawn_build_rounded_image(path_str, effective_path));
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
                 }
             }
             EchoUiMessage::GifDecoded(path_key, frames) => {
@@ -990,6 +1045,7 @@ impl EchoApp {
             }
             EchoUiMessage::RefreshMicrophones => {
                 self.state.available_microphones = list_available_microphones();
+                self.state.available_audio_outputs = list_available_output_devices();
             }
             EchoUiMessage::SelectMicrophone(mic_opt) => {
                 self.state.selected_microphone.clone_from(&mic_opt);
@@ -1707,7 +1763,45 @@ impl EchoApp {
 
             // ---------------- CORE WORKSPACE, ANIMATIONS & RESPONSIVE ----------------
             EchoUiMessage::SwitchWorkspacePane(pane) => {
+                if !matches!(self.state.active_modal, ActiveModal::None) {
+                    self.close_all_modals_animated();
+                }
+                if pane == ActiveWorkspacePane::Settings {
+                    let monitor_on = self.state.active_settings_category == SettingsCategory::Audio;
+                    self.state.audio_engine.set_mic_monitor_active(monitor_on);
+                    if !monitor_on {
+                        self.state.live_mic_db = -100.0;
+                        self.state.live_mic_gate_open = false;
+                    }
+                } else {
+                    self.state.audio_engine.set_mic_monitor_active(false);
+                    self.state.live_mic_db = -100.0;
+                    self.state.live_mic_gate_open = false;
+                }
                 return self.transition_to_pane(pane);
+            }
+            EchoUiMessage::SelectSettingsCategory(cat) => {
+                self.state.active_settings_category = cat;
+                let monitor_on = self.state.active_pane == ActiveWorkspacePane::Settings
+                    && cat == SettingsCategory::Audio;
+                self.state.audio_engine.set_mic_monitor_active(monitor_on);
+                if !monitor_on {
+                    self.state.live_mic_db = -100.0;
+                    self.state.live_mic_gate_open = false;
+                }
+            }
+            EchoUiMessage::SetAppLanguage(lang) => {
+                if self.state.language != lang {
+                    self.state.language = lang;
+                    self.state.persist_audio_prefs();
+                }
+            }
+            EchoUiMessage::SetUiScaleFactor(scale) => {
+                let clamped = (scale.clamp(0.85, 1.45) * 20.0).round() / 20.0;
+                if (self.state.ui_scale_factor - clamped).abs() > 0.001 {
+                    self.state.ui_scale_factor = clamped;
+                    self.state.persist_audio_prefs();
+                }
             }
             EchoUiMessage::ToggleLeftSidebar => {
                 self.state.left_sidebar_open = !self.state.left_sidebar_open;
@@ -2499,7 +2593,9 @@ impl EchoApp {
             subs.push(window::frames().map(EchoUiMessage::ChatAutoScrollTick));
         }
 
-        if matches!(self.state.active_modal, ActiveModal::MyProfile) {
+        if self.state.active_pane == ActiveWorkspacePane::Settings
+            && self.state.active_settings_category == SettingsCategory::Audio
+        {
             subs.push(
                 iced::time::every(Duration::from_millis(33)).map(|_| EchoUiMessage::MicMeterTick),
             );
@@ -2617,6 +2713,7 @@ impl EchoApp {
             ActiveWorkspacePane::FriendsAndRequests => render_friends_view(&self.state),
             ActiveWorkspacePane::SpatialRoom3D => render_spatial_room_view(&self.state),
             ActiveWorkspacePane::SocialCalendar => render_calendar_view(&self.state),
+            ActiveWorkspacePane::Settings => render_settings_view(&self.state),
         };
 
         // Apply horizontal top-tab slide transitions EXCLUSIVELY to the right panel so the left
@@ -2975,6 +3072,7 @@ impl EchoApp {
                     token: auth.token.clone(),
                     user_id: auth.user.id.clone(),
                     cached_user: Some(auth.user.clone()),
+                    backup_key_hex: None,
                 });
 
                 self.state.auth_error = None;
@@ -2986,6 +3084,9 @@ impl EchoApp {
                 self.state.auth_avatar_file = None;
                 self.state.auth_avatar_preview_handle = None;
                 self.state.local_user = dto_to_usuario(auth.user);
+                self.state.account_backup_key_hex = None;
+                let uid = self.state.local_user.id.clone();
+                self.state.init_local_vault_for_user(&uid);
                 self.state.api = EchoApiClient::new(&server_url, Some(auth.token.clone()));
                 self.state.ws = Some(WsConnectionHandle::spawn(
                     self.state.api.ws_url(),
@@ -2993,7 +3094,10 @@ impl EchoApp {
                 ));
                 self.state.is_authenticated = true;
                 info!(user = %self.state.local_user.id_publico, "Authenticated with echo-server");
-                self.spawn_sync_workspace()
+                Task::batch([
+                    self.spawn_sync_workspace(),
+                    self.spawn_fetch_account_backup_key(),
+                ])
             }
             Err(err) => {
                 self.state.auth_error = Some(err);
@@ -3016,6 +3120,7 @@ impl EchoApp {
                         token: tok.clone(),
                         user_id: user_dto.id.clone(),
                         cached_user: Some(user_dto.clone()),
+                        backup_key_hex: self.state.account_backup_key_hex.clone(),
                     });
                     if self.state.ws.is_none() {
                         self.state.ws =
@@ -3023,14 +3128,16 @@ impl EchoApp {
                     }
                 }
                 self.state.local_user = dto_to_usuario(user_dto);
+                let uid = self.state.local_user.id.clone();
+                self.state.init_local_vault_for_user(&uid);
                 self.state.is_authenticated = true;
                 self.state.auth_error = None;
                 info!(user = %self.state.local_user.id_publico, "Restored saved session");
+                let mut tasks = vec![self.spawn_fetch_account_backup_key()];
                 if self.state.conversaciones.is_empty() {
-                    self.spawn_sync_workspace()
-                } else {
-                    Task::none()
+                    tasks.push(self.spawn_sync_workspace());
                 }
+                Task::batch(tasks)
             }
             Err(err) => {
                 if is_auth_rejection_error(&err) {
@@ -3128,19 +3235,45 @@ impl EchoApp {
         match res {
             Ok(snap) => {
                 save_workspace_cache_snapshot_async(snap.clone());
+                let delivery_failures = snap.errores_entrega.clone();
                 let was_empty = self.state.active_conversacion_id.is_empty();
                 self.state.apply_workspace_snapshot(snap);
                 let mut tasks = Vec::new();
+
+                if !delivery_failures.is_empty() {
+                    let mut ack_failure_ids = Vec::with_capacity(delivery_failures.len());
+                    for fail in &delivery_failures {
+                        if let Some(ref vault) = self.state.local_vault {
+                            vault.mark_message_expired(fail);
+                        }
+                        self.state.message_delivery_statuses.insert(
+                            fail.message_id.clone(),
+                            LocalDeliveryStatus::Expired(fail.recipient_name.clone()),
+                        );
+                        ack_failure_ids.push(fail.id.clone());
+                    }
+                    let api_f = self.state.api.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            let _ = api_f.ack_delivery_failures(&ack_failure_ids).await;
+                            Ok(None)
+                        },
+                        EchoUiMessage::NetworkActionResult,
+                    ));
+                }
+
                 for url in self.state.uncached_avatar_urls() {
                     tasks.push(spawn_download_avatar(self.state.api.clone(), url));
                 }
                 if !self.state.active_conversacion_id.is_empty() {
+                    let active_id = self.state.active_conversacion_id.clone();
+                    self.state.reload_conversation_from_vault(&active_id);
                     tasks.push(self.spawn_load_active_conversation());
                     if was_empty && self.state.search_query.is_empty() {
                         tasks.push(self.focus_composer_task());
                     }
-                    // Quietly prefetch other sidebar conversations into RAM cache so vertical
-                    // chat-to-chat slide transitions reveal real messages at 0 ms with zero pop-in.
+                    // Quietly prefetch other sidebar conversations to drain any pending
+                    // ephemeral messages from the server into our durable local vault!
                     for c in self.state.conversaciones.iter().take(12) {
                         if c.id != self.state.active_conversacion_id
                             && !self.state.cached_messages_by_conv.contains_key(&c.id)
@@ -3224,57 +3357,42 @@ impl EchoApp {
         }
         let mapped_older: Vec<MensajeDetail> =
             older_dtos.into_iter().map(dto_to_mensaje).collect();
-
-        if let Some(cached) = self.state.cached_messages_by_conv.get_mut(conv_id) {
-            let mut merged = Vec::with_capacity(mapped_older.len() + cached.len());
-            for m in &mapped_older {
-                if !cached.iter().any(|e| e.id == m.id) {
-                    merged.push(m.clone());
-                }
-            }
-            merged.append(cached);
-            *cached = merged;
-        }
+        let prev_len = self.state.mensajes.len();
+        let mut tasks = Vec::new();
+        self.persist_incoming_and_schedule_acks(&mapped_older, &mut tasks);
+        self.state.reload_conversation_from_vault(conv_id);
+        self.state.merge_vault_previews_into_conversaciones();
 
         if conv_id != self.state.active_conversacion_id {
-            return Task::none();
+            return if tasks.is_empty() {
+                Task::none()
+            } else {
+                Task::batch(tasks)
+            };
         }
 
-        let mut added = 0_usize;
-        let mut merged = Vec::with_capacity(mapped_older.len() + self.state.mensajes.len());
-        for m in mapped_older {
-            if !self.state.mensajes.iter().any(|e| e.id == m.id) {
-                merged.push(m);
-                added += 1;
-            }
-        }
+        let added = self.state.mensajes.len().saturating_sub(prev_len);
         if added == 0 {
             self.state
                 .has_more_older_by_conv
                 .insert(conv_id.to_owned(), false);
-            return Task::none();
+            return if tasks.is_empty() {
+                Task::none()
+            } else {
+                Task::batch(tasks)
+            };
         }
-        merged.append(&mut self.state.mensajes);
-        self.state.mensajes = merged;
 
-        // Rebuild cluster tags & known users cleanly with the prepended history
-        let mut clusters = BTreeSet::new();
-        for m in &self.state.mensajes {
-            for tag in &m.etiquetas_cluster {
-                clusters.insert(tag.clone());
-            }
-        }
-        self.state.available_clusters = clusters.into_iter().collect();
         self.state.rebuild_known_users();
 
         // Keep viewport anchored near what the user was reading so prepending older history
         // doesn't snap back to y=0 and chain-load the entire database automatically.
         #[allow(clippy::cast_precision_loss)]
         let keep_y = self.state.viewport.scroll_offset_px + (added as f32 * 58.0);
-        let mut tasks = vec![scrollable::scroll_to(
+        tasks.push(scrollable::scroll_to(
             self.state.chat_scroll_id.clone(),
             scrollable::AbsoluteOffset { x: 0.0, y: keep_y },
-        )];
+        ));
         for url in self.state.uncached_avatar_urls() {
             tasks.push(spawn_download_avatar(self.state.api.clone(), url));
         }
@@ -3313,96 +3431,52 @@ impl EchoApp {
                 .or_insert(initial_has_more);
         }
 
-        // Preserve any already-loaded older paginated history when a background refresh brings
-        // only the newest recent page for the SAME conversation!
-        let merge_with_existing = |existing: &[MensajeDetail], fresh: Vec<MensajeDetail>| {
-            if existing.is_empty() || fresh.is_empty() {
-                return fresh;
-            }
-            let first_fresh_id = fresh[0].id.as_str();
-            if let Some(split_idx) = existing.iter().position(|m| m.id == first_fresh_id) {
-                if split_idx > 0 {
-                    let mut combined = Vec::with_capacity(split_idx + fresh.len());
-                    combined.extend_from_slice(&existing[..split_idx]);
-                    combined.extend(fresh);
-                    return combined;
-                }
-            }
-            fresh
-        };
+        let mut tasks = Vec::new();
+        let prev_last_id = self.state.mensajes.last().map(|m| m.id.clone());
+        let prev_empty = self.state.mensajes.is_empty();
+        let prev_len = self.state.mensajes.len();
 
-        let merged_for_cache = if self.state.active_cluster_filter.is_none() {
-            let merged = self
-                .state
-                .cached_messages_by_conv
-                .get(conv_id)
-                .map_or_else(
-                    || mapped_msgs.clone(),
-                    |prev| merge_with_existing(prev, mapped_msgs.clone()),
-                );
-            self.state
-                .cached_messages_by_conv
-                .insert(conv_id.to_owned(), merged.clone());
-            merged
-        } else {
-            mapped_msgs
-        };
+        // Persist all server messages durably into the local account vault & schedule Store-and-Forward ACKs!
+        self.persist_incoming_and_schedule_acks(&mapped_msgs, &mut tasks);
+
         self.state
             .cached_participants_by_conv
             .insert(conv_id.to_owned(), mapped_parts.clone());
+
+        // Reload strictly chronologically from local vault so server-purged delivered history
+        // and newly arrived pending messages merge cleanly by exact send timestamp!
+        self.state.reload_conversation_from_vault(conv_id);
+        self.state.merge_vault_previews_into_conversaciones();
 
         if conv_id != self.state.active_conversacion_id {
             if conv_id == self.state.calendar_compare_conv_id {
                 self.state.comparison_participantes = mapped_parts;
             }
-            return Task::none();
+            return if tasks.is_empty() {
+                Task::none()
+            } else {
+                Task::batch(tasks)
+            };
         }
 
-        let mut mapped_msgs = if self.state.active_cluster_filter.is_none() {
-            merge_with_existing(&self.state.mensajes, merged_for_cache)
-        } else {
-            merged_for_cache
-        };
-        // Preserve any optimistically-inserted local messages still awaiting HTTP confirmation,
-        // or smoothly remap an active send-flight's message ID if the server copy already arrived.
-        let pending_optimistics: Vec<MensajeDetail> = self
-            .state
-            .mensajes
-            .iter()
-            .filter(|m| m.id.starts_with("optimistic_"))
-            .cloned()
-            .collect();
-        for opt in pending_optimistics {
-            if let Some(confirmed) = mapped_msgs
-                .iter()
-                .rev()
-                .take(12)
-                .find(|m| m.id_autor == opt.id_autor && m.contenido == opt.contenido)
-            {
-                if let Some(flight) = self.state.sending_flight.as_mut() {
-                    if flight.message_id == opt.id {
+        // Remap active send-flight message ID if its optimistic placeholder just got confirmed
+        if let Some(flight) = self.state.sending_flight.as_mut() {
+            if flight.message_id.starts_with("optimistic_") {
+                if let Some(confirmed) = mapped_msgs
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .find(|m| m.id_autor == self.state.local_user.id)
+                {
+                    if self.state.mensajes.iter().any(|m| m.id == confirmed.id) {
                         flight.message_id = confirmed.id.clone();
                     }
                 }
-            } else {
-                mapped_msgs.push(opt);
             }
         }
 
-        let msgs_unchanged = !self.state.mensajes.is_empty()
-            && self.state.mensajes.len() == mapped_msgs.len()
-            && self
-                .state
-                .mensajes
-                .iter()
-                .zip(mapped_msgs.iter())
-                .all(|(a, b)| a.id == b.id && a.contenido == b.contenido);
-        let prev_last_id = self.state.mensajes.last().map(|m| m.id.clone());
-        let prev_empty = self.state.mensajes.is_empty();
-        if !msgs_unchanged {
-            self.state.mensajes = mapped_msgs;
-        }
         let new_last_id = self.state.mensajes.last().map(|m| m.id.clone());
+        let msgs_unchanged = prev_len == self.state.mensajes.len() && prev_last_id == new_last_id;
         let should_snap_bottom = !msgs_unchanged && (prev_empty || prev_last_id != new_last_id);
         self.state.participantes = mapped_parts;
         if self.state.calendar_compare_conv_id == conv_id
@@ -3414,17 +3488,9 @@ impl EchoApp {
         }
 
         if !msgs_unchanged {
-            let mut clusters = BTreeSet::new();
-            for m in &self.state.mensajes {
-                for tag in &m.etiquetas_cluster {
-                    clusters.insert(tag.clone());
-                }
-            }
-            self.state.available_clusters = clusters.into_iter().collect();
             self.state.rebuild_known_users();
         }
 
-        let mut tasks = Vec::new();
         for url in self.state.uncached_avatar_urls() {
             tasks.push(spawn_download_avatar(self.state.api.clone(), url));
         }
@@ -3506,21 +3572,17 @@ impl EchoApp {
             Ok(msg_dto) => {
                 let detail = dto_to_mensaje(msg_dto);
                 let msg_id = detail.id.clone();
-
-                if let Some(cached) = self
+                let conv_id = detail.id_conversacion.clone();
+                let initial_status = self.initial_sent_delivery_status(&conv_id);
+                let _ = self
                     .state
-                    .cached_messages_by_conv
-                    .get_mut(&detail.id_conversacion)
-                {
-                    if !cached.iter().any(|m| m.id == detail.id) {
-                        cached.push(detail.clone());
-                    }
-                }
+                    .persist_messages_to_vault(std::slice::from_ref(&detail), Some(initial_status));
+                self.state.refresh_vault_stats();
+                self.state.reload_conversation_from_vault(&conv_id);
+                self.state.merge_vault_previews_into_conversaciones();
+
                 let mut flight_task = Task::none();
-                if detail.id_conversacion == self.state.active_conversacion_id {
-                    if !self.state.mensajes.iter().any(|m| m.id == detail.id) {
-                        self.state.mensajes.push(detail.clone());
-                    }
+                if conv_id == self.state.active_conversacion_id {
                     flight_task = self.start_send_flight_animation(msg_id);
                 }
 
@@ -3533,11 +3595,31 @@ impl EchoApp {
                     if att.file_path.starts_with("/api/v1/attachments/")
                         && should_auto_download_attachment(&att)
                     {
-                        tasks.push(spawn_download_attachment(
-                            self.state.api.clone(),
-                            att.file_path,
-                            att.file_name,
-                        ));
+                        if let Some(local_p) = self.state.attachment_cache.get(&att.file_path).cloned() {
+                            let path_str = local_p.display().to_string();
+                            let fmt = att.format_label();
+                            if fmt == "GIF" && !self.state.gif_animations.contains_key(&path_str) {
+                                self.state.gif_animations.insert(path_str.clone(), None);
+                                tasks.push(spawn_decode_gif_frames(path_str, local_p));
+                            } else if att.is_image
+                                && fmt != "GIF"
+                                && fmt != "SVG"
+                                && fmt != "HEIC"
+                                && fmt != "JPEG-XL"
+                                && !self.state.rounded_image_handles.contains_key(&path_str)
+                            {
+                                self.state
+                                    .rounded_image_handles
+                                    .insert(path_str.clone(), None);
+                                tasks.push(spawn_build_rounded_image(path_str, local_p));
+                            }
+                        } else {
+                            tasks.push(spawn_download_attachment(
+                                self.state.api.clone(),
+                                att.file_path,
+                                att.file_name,
+                            ));
+                        }
                     }
                 } else {
                     for url in extract_urls_from_text(&detail.contenido) {
@@ -3565,30 +3647,27 @@ impl EchoApp {
         fallback_caption: String,
         res: Result<echo_net::protocol::MensajeDto, String>,
     ) -> Task<EchoUiMessage> {
-        let replace_in_vec = |vec: &mut Vec<MensajeDetail>, detail: &MensajeDetail| {
-            let already_confirmed = vec.iter().any(|m| m.id == detail.id);
-            if already_confirmed {
-                vec.retain(|m| m.id != optimistic_id);
-            } else if let Some(slot) = vec.iter_mut().find(|m| m.id == optimistic_id) {
-                *slot = detail.clone();
-            } else {
-                vec.push(detail.clone());
-            }
-        };
-
         match res {
             Ok(msg_dto) => {
                 let detail = dto_to_mensaje(msg_dto);
+                let initial_status = self.initial_sent_delivery_status(&detail.id_conversacion);
                 if let Some(cached) = self
                     .state
                     .cached_messages_by_conv
                     .get_mut(&detail.id_conversacion)
                 {
-                    replace_in_vec(cached, &detail);
+                    cached.retain(|m| m.id != optimistic_id);
                 }
                 if detail.id_conversacion == self.state.active_conversacion_id {
-                    replace_in_vec(&mut self.state.mensajes, &detail);
+                    self.state.mensajes.retain(|m| m.id != optimistic_id);
                 }
+                let _ = self
+                    .state
+                    .persist_messages_to_vault(std::slice::from_ref(&detail), Some(initial_status));
+                self.state
+                    .reload_conversation_from_vault(&detail.id_conversacion);
+                self.state.merge_vault_previews_into_conversaciones();
+
                 if let Some(flight) = self.state.sending_flight.as_mut() {
                     if flight.message_id == optimistic_id {
                         flight.message_id = detail.id.clone();
@@ -4102,6 +4181,9 @@ impl EchoApp {
             download_tasks.push(self.restore_windowed_mode_task(was_os_max));
         }
 
+        // Advance paced E2EE History Sync donor streaming (~1 batch/chunk per 70 ms -> <300 KB/s)
+        self.step_active_donor_history_syncs();
+
         if need_sync {
             download_tasks.push(self.spawn_sync_workspace());
         }
@@ -4198,39 +4280,46 @@ impl EchoApp {
                     }
                 }
 
-                if let Some(cached) = self
-                    .state
-                    .cached_messages_by_conv
-                    .get_mut(&detail.id_conversacion)
-                {
-                    if !cached.iter().any(|m| m.id == detail.id) {
-                        if !is_incoming {
-                            if let Some(slot) = cached.iter_mut().find(|m| {
-                                m.id.starts_with("optimistic_") && m.contenido == detail.contenido
-                            }) {
-                                *slot = detail.clone();
-                            } else {
-                                cached.push(detail.clone());
+                let is_active_chat = detail.id_conversacion == self.state.active_conversacion_id;
+                let msg_already_in_active =
+                    is_active_chat && self.state.mensajes.iter().any(|m| m.id == detail.id);
+
+                // Durably store into local account vault and schedule Store-and-Forward ACK!
+                if is_incoming {
+                    self.persist_incoming_and_schedule_acks(
+                        std::slice::from_ref(&detail),
+                        download_tasks,
+                    );
+                } else {
+                    let st = self.initial_sent_delivery_status(&detail.id_conversacion);
+                    let _ = self
+                        .state
+                        .persist_messages_to_vault(std::slice::from_ref(&detail), Some(st));
+                }
+
+                if !is_incoming && is_active_chat {
+                    if let Some(slot) = self.state.mensajes.iter_mut().find(|m| {
+                        m.id.starts_with("optimistic_") && m.contenido == detail.contenido
+                    }) {
+                        let old_id = slot.id.clone();
+                        if let Some(flight) = self.state.sending_flight.as_mut() {
+                            if flight.message_id == old_id {
+                                flight.message_id = detail.id.clone();
                             }
-                        } else {
-                            cached.push(detail.clone());
                         }
                     }
+                    self.state.mensajes.retain(|m| {
+                        !(m.id.starts_with("optimistic_") && m.contenido == detail.contenido)
+                    });
                 }
-                if detail.id_conversacion == self.state.active_conversacion_id {
-                    if !self.state.mensajes.iter().any(|m| m.id == detail.id) {
-                        if let Some(att) = detail.parsed_attachment() {
-                            if att.file_path.starts_with("/api/v1/attachments/")
-                                && should_auto_download_attachment(&att)
-                                && !self.state.attachment_cache.contains_key(&att.file_path)
-                            {
-                                download_tasks.push(spawn_download_attachment(
-                                    self.state.api.clone(),
-                                    att.file_path,
-                                    att.file_name,
-                                ));
-                            }
-                        } else {
+
+                self.state
+                    .reload_conversation_from_vault(&detail.id_conversacion);
+                self.state.merge_vault_previews_into_conversaciones();
+
+                if is_active_chat {
+                    if !msg_already_in_active {
+                        if detail.parsed_attachment().is_none() {
                             for url in extract_urls_from_text(&detail.contenido) {
                                 if is_rich_social_platform(&url)
                                     && !self.state.link_previews.contains_key(&url)
@@ -4240,23 +4329,7 @@ impl EchoApp {
                                 }
                             }
                         }
-                        let mut replaced_optimistic = false;
-                        if !is_incoming {
-                            if let Some(slot) = self.state.mensajes.iter_mut().find(|m| {
-                                m.id.starts_with("optimistic_") && m.contenido == detail.contenido
-                            }) {
-                                let old_id = slot.id.clone();
-                                *slot = detail.clone();
-                                if let Some(flight) = self.state.sending_flight.as_mut() {
-                                    if flight.message_id == old_id {
-                                        flight.message_id = detail.id.clone();
-                                    }
-                                }
-                                replaced_optimistic = true;
-                            }
-                        }
-                        if !replaced_optimistic {
-                            self.state.mensajes.push(detail);
+                        if is_incoming {
                             *need_scroll = true;
                         }
                     }
@@ -5009,6 +5082,120 @@ impl EchoApp {
                     *need_sync = true;
                 }
             }
+            WsPacket::MessageDelivered {
+                msg_id,
+                ..
+            } => {
+                if let Some(ref vault) = self.state.local_vault {
+                    vault.mark_message_delivered(&msg_id);
+                }
+                self.state
+                    .message_delivery_statuses
+                    .insert(msg_id, LocalDeliveryStatus::Delivered);
+            }
+            WsPacket::MessageDeliveryExpired { failure } => {
+                if let Some(ref vault) = self.state.local_vault {
+                    vault.mark_message_expired(&failure);
+                }
+                self.state.message_delivery_statuses.insert(
+                    failure.message_id.clone(),
+                    LocalDeliveryStatus::Expired(failure.recipient_name.clone()),
+                );
+                let fid = failure.id;
+                let api_f = self.state.api.clone();
+                download_tasks.push(Task::perform(
+                    async move {
+                        let _ = api_f.ack_delivery_failures(&[fid]).await;
+                        Ok(None)
+                    },
+                    EchoUiMessage::NetworkActionResult,
+                ));
+            }
+            WsPacket::HistorySyncOfferPrompt {
+                request_id,
+                conversacion_id,
+                requester_id,
+                requester_name,
+                requester_pubkey_hex,
+            } => {
+                if requester_id != self.state.local_user.id
+                    && !self
+                        .state
+                        .incoming_history_sync_offers
+                        .iter()
+                        .any(|o| o.request_id == request_id)
+                {
+                    self.state
+                        .incoming_history_sync_offers
+                        .push(IncomingHistorySyncOffer {
+                            request_id,
+                            conversacion_id,
+                            requester_id,
+                            requester_name,
+                            requester_pubkey_hex,
+                        });
+                }
+            }
+            WsPacket::HistorySyncRoleAssigned {
+                request_id,
+                conversacion_id,
+                role,
+                standby_position,
+                ..
+            } => {
+                self.handle_ws_history_sync_role_assigned(
+                    &request_id,
+                    &conversacion_id,
+                    &role,
+                    standby_position,
+                );
+            }
+            WsPacket::HistorySyncDonorSelected {
+                request_id,
+                conversacion_id,
+                donor_id,
+                donor_name,
+                donor_pubkey_hex,
+                is_failover,
+                standby_count,
+            } => {
+                self.handle_ws_history_sync_donor_selected(
+                    &request_id,
+                    &conversacion_id,
+                    donor_id,
+                    donor_name,
+                    &donor_pubkey_hex,
+                    is_failover,
+                    standby_count,
+                );
+            }
+            WsPacket::HistorySyncPayload {
+                request_id,
+                conversacion_id,
+                from_user_id,
+                to_user_id: _,
+                seq,
+                nonce_hex,
+                ciphertext_hex,
+            } => {
+                self.handle_ws_history_sync_payload(
+                    &request_id,
+                    &conversacion_id,
+                    &from_user_id,
+                    seq,
+                    &nonce_hex,
+                    &ciphertext_hex,
+                    download_tasks,
+                );
+            }
+            WsPacket::HistorySyncCancel {
+                request_id,
+                conversacion_id: _,
+                reason,
+            } => {
+                self.handle_ws_history_sync_cancel(&request_id, &reason);
+            }
+            WsPacket::HistorySyncRequest { .. } | WsPacket::HistorySyncAccept { .. } => {}
         }
     }
 
@@ -5818,7 +6005,6 @@ impl EchoApp {
                     .unwrap_or_else(|| "#6366F1".to_owned());
                 self.state.profile_avatar_uploading = false;
                 self.state.profile_avatar_feedback = None;
-                self.state.audio_engine.set_mic_monitor_active(true);
                 let origin = self.clicked_origin(
                     self.state.window_width * 0.5 - 64.0,
                     34.0,
@@ -6329,6 +6515,8 @@ impl EchoApp {
                 } else {
                     self.state.active_cluster_filter = tag_opt;
                 }
+                let active_cid = self.state.active_conversacion_id.clone();
+                self.state.reload_conversation_from_vault(&active_cid);
                 return self.spawn_load_active_conversation();
             }
             EchoUiMessage::ToggleRightInspector => {
@@ -6967,7 +7155,9 @@ impl EchoApp {
                 self.state.persist_audio_prefs();
             }
             EchoUiMessage::MicMeterTick => {
-                if matches!(self.state.active_modal, ActiveModal::MyProfile) {
+                if self.state.active_pane == ActiveWorkspacePane::Settings
+                    && self.state.active_settings_category == SettingsCategory::Audio
+                {
                     self.state.live_mic_db = self.state.audio_engine.live_mic_level_db();
                     self.state.live_mic_gate_open = self.state.audio_engine.live_mic_gate_open();
                 } else {
@@ -7596,9 +7786,1162 @@ impl EchoApp {
                         .to_owned(),
                 );
             }
+            other => {
+                return self.update_vault_and_sync_actions(other);
+            }
+        }
+        Task::none()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn update_vault_and_sync_actions(&mut self, message: EchoUiMessage) -> Task<EchoUiMessage> {
+        match message {
+            EchoUiMessage::AccountBackupKeyLoaded(res) => match res {
+                Ok(resp) => {
+                    if !resp.backup_key_hex.is_empty() {
+                        self.state.account_backup_key_hex = Some(resp.backup_key_hex.clone());
+                        if let Some(tok) = self.state.api.token().map(str::to_owned) {
+                            let cached_dto = Some(echo_net::protocol::UsuarioDto {
+                                id: self.state.local_user.id.clone(),
+                                nombre: self.state.local_user.nombre.clone(),
+                                correo: self.state.local_user.correo.clone(),
+                                fecha_creacion: self.state.local_user.fecha_creacion.clone(),
+                                descripcion: self.state.local_user.descripcion.clone(),
+                                estado_id: self.state.local_user.estado_id.clone(),
+                                estado_nombre: self.state.local_user.estado_nombre.clone(),
+                                url_foto_perfil: self.state.local_user.url_foto_perfil.clone(),
+                                id_publico: self.state.local_user.id_publico.clone(),
+                                ultima_conexion: self.state.local_user.ultima_conexion.clone(),
+                            });
+                            save_session(&SavedSession {
+                                server_url: DEFAULT_SERVER_URL.to_owned(),
+                                token: tok,
+                                user_id: self.state.local_user.id.clone(),
+                                cached_user: cached_dto,
+                                backup_key_hex: Some(resp.backup_key_hex),
+                            });
+                        }
+                        // If the user queued an `.echobackup` on the Login screen, import it NOW!
+                        if let Some(queued_path) = self.state.login_import_backup_path.take() {
+                            return self.spawn_import_backup(queued_path);
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to fetch account backup key");
+                    if self.state.login_import_backup_path.is_some() {
+                        self.state.status_banner = Some(format!(
+                            "No se pudo obtener la clave de copia de seguridad para importar: {err}"
+                        ));
+                    }
+                }
+            },
+            EchoUiMessage::PickLoginBackupFile => {
+                return Task::perform(
+                    pick_backup_open_dialog(),
+                    EchoUiMessage::LoginBackupFilePicked,
+                );
+            }
+            EchoUiMessage::LoginBackupFilePicked(path_opt) => {
+                if let Some(p) = path_opt {
+                    self.state.login_import_backup_path = Some(p);
+                }
+            }
+            EchoUiMessage::ClearLoginBackupFile => {
+                self.state.login_import_backup_path = None;
+            }
+            EchoUiMessage::ExportEncryptedBackupRequested => {
+                if self.state.backup_busy {
+                    return Task::none();
+                }
+                let handle = self
+                    .state
+                    .local_user
+                    .id_publico
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect::<String>();
+                let date_str = Local::now().format("%Y%m%d_%H%M").to_string();
+                let suggested = format!(
+                    "echo_backup_{}_{date_str}.echobackup",
+                    if handle.is_empty() { "cuenta" } else { &handle }
+                );
+                return Task::perform(
+                    pick_backup_save_dialog(suggested),
+                    EchoUiMessage::ExportBackupPathPicked,
+                );
+            }
+            EchoUiMessage::ExportBackupPathPicked(path_opt) => {
+                if let Some(dest) = path_opt {
+                    return self.spawn_export_backup(dest);
+                }
+            }
+            EchoUiMessage::ExportBackupFinished(res) => {
+                self.state.backup_busy = false;
+                self.state.refresh_vault_stats();
+                match res {
+                    Ok(summary) => {
+                        let size_str = crate::state::format_file_size(summary.archive_bytes);
+                        let msg = if self.state.language == crate::i18n::AppLanguage::En {
+                            format!(
+                                "Encrypted backup saved ({} messages, {} media files, {size_str}).",
+                                summary.messages, summary.media_files
+                            )
+                        } else {
+                            format!(
+                                "Copia cifrada guardada ({} mensajes, {} archivos, {size_str}).",
+                                summary.messages, summary.media_files
+                            )
+                        };
+                        self.state.backup_feedback = Some((false, msg.clone()));
+                        self.state.status_banner = Some(msg);
+                    }
+                    Err(err) => {
+                        self.state.backup_feedback = Some((true, err.clone()));
+                        self.state.status_banner = Some(err);
+                    }
+                }
+            }
+            EchoUiMessage::ImportEncryptedBackupRequested => {
+                if self.state.backup_busy {
+                    return Task::none();
+                }
+                return Task::perform(
+                    pick_backup_open_dialog(),
+                    EchoUiMessage::ImportBackupPathPicked,
+                );
+            }
+            EchoUiMessage::ImportBackupPathPicked(path_opt) => {
+                if let Some(src) = path_opt {
+                    return self.spawn_import_backup(src);
+                }
+            }
+            EchoUiMessage::ImportBackupFinished(res) => {
+                self.state.backup_busy = false;
+                match res {
+                    Ok(summary) => {
+                        self.state.reload_all_cached_conversations_from_vault();
+                        let msg = if self.state.language == crate::i18n::AppLanguage::En {
+                            format!(
+                                "Backup imported cleanly ({} new messages, {} already present, {} media files).",
+                                summary.imported_messages,
+                                summary.skipped_duplicates,
+                                summary.imported_media_files
+                            )
+                        } else {
+                            format!(
+                                "Copia importada con éxito ({} mensajes nuevos, {} ya existentes, {} archivos).",
+                                summary.imported_messages,
+                                summary.skipped_duplicates,
+                                summary.imported_media_files
+                            )
+                        };
+                        self.state.backup_feedback = Some((false, msg.clone()));
+                        self.state.status_banner = Some(msg);
+                        // Rebuild rounded textures / GIF frames for any newly imported images in active chat
+                        let mut media_tasks = Vec::new();
+                        for m in &self.state.mensajes {
+                            if let Some(att) = m.parsed_attachment() {
+                                if let Some(p) = self.state.attachment_cache.get(&att.file_path).cloned() {
+                                    let key = p.display().to_string();
+                                    let fmt = att.format_label();
+                                    if fmt == "GIF" && !self.state.gif_animations.contains_key(&key) {
+                                        self.state.gif_animations.insert(key.clone(), None);
+                                        media_tasks.push(spawn_decode_gif_frames(key, p));
+                                    } else if att.is_image
+                                        && fmt != "GIF"
+                                        && fmt != "SVG"
+                                        && fmt != "HEIC"
+                                        && fmt != "JPEG-XL"
+                                        && !self.state.rounded_image_handles.contains_key(&key)
+                                    {
+                                        self.state.rounded_image_handles.insert(key.clone(), None);
+                                        media_tasks.push(spawn_build_rounded_image(key, p));
+                                    }
+                                }
+                            }
+                        }
+                        if !media_tasks.is_empty() {
+                            return Task::batch(media_tasks);
+                        }
+                    }
+                    Err(err) => {
+                        self.state.backup_feedback = Some((true, err.clone()));
+                        self.state.status_banner = Some(err);
+                    }
+                }
+            }
+            EchoUiMessage::OpenLocalVaultFolder => {
+                if let Some(ref vault) = self.state.local_vault {
+                    open_folder_in_explorer(vault.vault_dir());
+                } else {
+                    open_folder_in_explorer(&crate::session::app_data_dir());
+                }
+            }
+            EchoUiMessage::MessagesAckFinished(res) => {
+                if let Err(err) = res {
+                    warn!(error = %err, "Store-and-forward message ACK failed (will retry on next sync)");
+                }
+            }
+            EchoUiMessage::RequestConversationHistory(conv_id) => {
+                self.close_context_menu_animated();
+                if conv_id.trim().is_empty() || !self.state.ws_connected {
+                    self.state.status_banner = Some(
+                        self.state
+                            .tr(
+                                "Necesitas conexión activa para solicitar el historial a los miembros en línea.",
+                                "An active connection is required to request history from online members.",
+                            )
+                            .to_owned(),
+                    );
+                    return Task::none();
+                }
+                if self.state.outgoing_history_sync.is_some() {
+                    self.state.status_banner = Some(
+                        self.state
+                            .tr(
+                                "Ya hay una solicitud de historial en curso.",
+                                "A history sync request is already in progress.",
+                            )
+                            .to_owned(),
+                    );
+                    return Task::none();
+                }
+                let request_id = Uuid::now_v7().to_string();
+                let keypair = HistorySyncKeypair::generate();
+                let pubkey_hex = keypair.public_key_hex.clone();
+                self.state.outgoing_history_sync = Some(OutgoingHistorySyncState {
+                    request_id: request_id.clone(),
+                    conversacion_id: conv_id.clone(),
+                    keypair,
+                    active_donor_id: None,
+                    active_donor_name: None,
+                    cipher: None,
+                    tx_seq: 0,
+                    standby_count: 0,
+                    status_note: self
+                        .state
+                        .tr(
+                            "Esperando a que algún miembro conectado acepte compartir su historial...",
+                            "Waiting for an online member to accept sharing their history...",
+                        )
+                        .to_owned(),
+                    received_msgs: 0,
+                    expected_msgs: 0,
+                    incoming_media: HashMap::new(),
+                });
+                if let Some(ref ws) = self.state.ws {
+                    ws.send(WsPacket::HistorySyncRequest {
+                        request_id,
+                        conversacion_id: conv_id,
+                        requester_pubkey_hex: pubkey_hex,
+                    });
+                }
+            }
+            EchoUiMessage::AcceptHistorySyncOffer(request_id) => {
+                let Some(pos) = self
+                    .state
+                    .incoming_history_sync_offers
+                    .iter()
+                    .position(|o| o.request_id == request_id)
+                else {
+                    return Task::none();
+                };
+                let offer = self.state.incoming_history_sync_offers.remove(pos);
+                let keypair = HistorySyncKeypair::generate();
+                let pubkey_hex = keypair.public_key_hex.clone();
+                let Ok(cipher) =
+                    keypair.derive_cipher(&offer.request_id, &offer.requester_pubkey_hex)
+                else {
+                    self.state.status_banner =
+                        Some("Clave cifrada de sincronización inválida.".to_owned());
+                    return Task::none();
+                };
+                self.state.donor_history_syncs.insert(
+                    offer.request_id.clone(),
+                    DonorHistorySyncState {
+                        request_id: offer.request_id.clone(),
+                        conversacion_id: offer.conversacion_id.clone(),
+                        requester_id: offer.requester_id,
+                        requester_name: offer.requester_name,
+                        keypair,
+                        cipher,
+                        is_active: false,
+                        standby_position: 1,
+                        tx_seq: 0,
+                        manifest_windows: VecDeque::new(),
+                        records_by_id: HashMap::new(),
+                        pending_messages: VecDeque::new(),
+                        pending_media_files: VecDeque::new(),
+                        active_media_tx: None,
+                        awaiting_want_reply: false,
+                        total_sent: 0,
+                        last_tx_at: None,
+                    },
+                );
+                if let Some(ref ws) = self.state.ws {
+                    ws.send(WsPacket::HistorySyncAccept {
+                        request_id: offer.request_id,
+                        conversacion_id: offer.conversacion_id,
+                        donor_pubkey_hex: pubkey_hex,
+                    });
+                }
+            }
+            EchoUiMessage::DeclineHistorySyncOffer(request_id) => {
+                self.state
+                    .incoming_history_sync_offers
+                    .retain(|o| o.request_id != request_id);
+            }
+            EchoUiMessage::CancelActiveHistorySync(request_id) => {
+                let mut conv_id_opt = None;
+                if self
+                    .state
+                    .outgoing_history_sync
+                    .as_ref()
+                    .is_some_and(|s| s.request_id == request_id)
+                {
+                    if let Some(out) = self.state.outgoing_history_sync.take() {
+                        conv_id_opt = Some(out.conversacion_id);
+                    }
+                } else if let Some(donor) = self.state.donor_history_syncs.remove(&request_id) {
+                    conv_id_opt = Some(donor.conversacion_id);
+                }
+                if let Some(cid) = conv_id_opt {
+                    if let Some(ref ws) = self.state.ws {
+                        ws.send(WsPacket::HistorySyncCancel {
+                            request_id,
+                            conversacion_id: cid,
+                            reason: "cancelled".to_owned(),
+                        });
+                    }
+                }
+            }
             _ => {}
         }
         Task::none()
+    }
+
+    // =========================================================================
+    // STORE-AND-FORWARD ACK, ENCRYPTED BACKUP & MULTI-DONOR E2EE HISTORY SYNC
+    // =========================================================================
+
+    fn initial_sent_delivery_status(&self, conv_id: &str) -> LocalDeliveryStatus {
+        let total = self
+            .state
+            .conversaciones
+            .iter()
+            .find(|c| c.id == conv_id)
+            .map_or(2, |c| c.total_participantes);
+        if total <= 1 {
+            LocalDeliveryStatus::Delivered
+        } else {
+            LocalDeliveryStatus::Pending
+        }
+    }
+
+    fn spawn_fetch_account_backup_key(&self) -> Task<EchoUiMessage> {
+        if !self.state.is_authenticated {
+            return Task::none();
+        }
+        let api = self.state.api.clone();
+        Task::perform(
+            async move { api.fetch_account_backup_key().await },
+            EchoUiMessage::AccountBackupKeyLoaded,
+        )
+    }
+
+    fn spawn_ack_messages(&self, message_ids: Vec<String>) -> Task<EchoUiMessage> {
+        if !self.state.is_authenticated || message_ids.is_empty() {
+            return Task::none();
+        }
+        let api = self.state.api.clone();
+        Task::perform(
+            async move { api.ack_messages(&message_ids).await },
+            EchoUiMessage::MessagesAckFinished,
+        )
+    }
+
+    /// Persists server-received messages durably into `%LOCALAPPDATA%\EchoChat\vault_<uid>\history.db`
+    /// and schedules Store-and-Forward delivery ACKs ONLY after local persistence succeeds
+    /// (deferring ACK for inline images & voice notes until their file is durably saved into `vault/media/`!).
+    fn persist_incoming_and_schedule_acks(
+        &mut self,
+        msgs: &[MensajeDetail],
+        out_tasks: &mut Vec<Task<EchoUiMessage>>,
+    ) {
+        if msgs.is_empty() {
+            return;
+        }
+        if !self.state.persist_messages_to_vault(msgs, None) {
+            return;
+        }
+        let vault_media_dir = self
+            .state
+            .local_vault
+            .as_ref()
+            .map(|v| v.media_dir().to_path_buf());
+
+        let mut ready_acks = Vec::new();
+        let mut scheduled_downloads = BTreeSet::new();
+
+        for msg in msgs {
+            if msg.id_autor == self.state.local_user.id || msg.id.starts_with("optimistic_") {
+                continue;
+            }
+            if let Some(att) = msg.parsed_attachment() {
+                if att.file_path.starts_with("/api/v1/attachments/")
+                    && should_auto_download_attachment(&att)
+                {
+                    let already_in_vault = self
+                        .state
+                        .attachment_cache
+                        .get(&att.file_path)
+                        .is_some_and(|p| {
+                            vault_media_dir
+                                .as_ref()
+                                .is_some_and(|dir| p.starts_with(dir))
+                                && p.exists()
+                        });
+                    if already_in_vault {
+                        ready_acks.push(msg.id.clone());
+                    } else {
+                        let entry = self
+                            .state
+                            .pending_ack_media_msgs
+                            .entry(att.file_path.clone())
+                            .or_default();
+                        if !entry.contains(&msg.id) {
+                            entry.push(msg.id.clone());
+                        }
+                        if scheduled_downloads.insert(att.file_path.clone()) {
+                            out_tasks.push(spawn_download_attachment(
+                                self.state.api.clone(),
+                                att.file_path,
+                                att.file_name,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+            }
+            ready_acks.push(msg.id.clone());
+        }
+
+        if !ready_acks.is_empty() {
+            out_tasks.push(self.spawn_ack_messages(ready_acks));
+        }
+    }
+
+    fn spawn_export_backup(&mut self, dest_path: PathBuf) -> Task<EchoUiMessage> {
+        let Some(vault) = self.state.local_vault.clone() else {
+            self.state.backup_feedback = Some((
+                true,
+                "La bóveda local de tu cuenta todavía no está inicializada.".to_owned(),
+            ));
+            return Task::none();
+        };
+        let Some(secret_hex) = self.state.account_backup_key_hex.clone() else {
+            self.state.backup_feedback = Some((
+                true,
+                "Sincronizando la clave de seguridad de tu cuenta... Inténtalo en un instante."
+                    .to_owned(),
+            ));
+            return self.spawn_fetch_account_backup_key();
+        };
+        self.state.backup_busy = true;
+        self.state.backup_feedback = Some((
+            false,
+            self.state
+                .tr(
+                    "Cifrando y guardando copia de seguridad...",
+                    "Encrypting and writing backup archive...",
+                )
+                .to_owned(),
+        ));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    vault.export_encrypted_backup(&dest_path, &secret_hex)
+                })
+                .await
+                .map_err(|e| format!("Error interno durante la exportación: {e}"))?
+            },
+            EchoUiMessage::ExportBackupFinished,
+        )
+    }
+
+    fn spawn_import_backup(&mut self, src_path: PathBuf) -> Task<EchoUiMessage> {
+        let Some(vault) = self.state.local_vault.clone() else {
+            self.state.backup_feedback = Some((
+                true,
+                "La bóveda local de tu cuenta todavía no está inicializada.".to_owned(),
+            ));
+            return Task::none();
+        };
+        let Some(secret_hex) = self.state.account_backup_key_hex.clone() else {
+            self.state.login_import_backup_path = Some(src_path);
+            self.state.backup_feedback = Some((
+                false,
+                "Obteniendo clave de cuenta antes de importar...".to_owned(),
+            ));
+            return self.spawn_fetch_account_backup_key();
+        };
+        self.state.backup_busy = true;
+        self.state.backup_feedback = Some((
+            false,
+            self.state
+                .tr(
+                    "Verificando integridad criptográfica e importando mensajes...",
+                    "Verifying cryptographic integrity and importing messages...",
+                )
+                .to_owned(),
+        ));
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    vault.import_encrypted_backup(&src_path, &secret_hex)
+                })
+                .await
+                .map_err(|e| format!("Error interno durante la importación: {e}"))?
+            },
+            EchoUiMessage::ImportBackupFinished,
+        )
+    }
+
+    fn handle_ws_history_sync_role_assigned(
+        &mut self,
+        request_id: &str,
+        conversacion_id: &str,
+        role: &str,
+        standby_position: usize,
+    ) {
+        if role == "standby" {
+            if let Some(donor) = self.state.donor_history_syncs.get_mut(request_id) {
+                donor.is_active = false;
+                donor.standby_position = standby_position.max(1);
+            }
+            return;
+        }
+        if role == "active" || role == "failover_active" {
+            let local_records = self
+                .state
+                .local_vault
+                .as_ref()
+                .map(|v| v.load_conversation_messages(conversacion_id))
+                .unwrap_or_default();
+
+            let mut records_by_id = HashMap::with_capacity(local_records.len());
+            let mut all_ids = Vec::with_capacity(local_records.len());
+            for rec in local_records {
+                all_ids.push(rec.id.clone());
+                records_by_id.insert(rec.id.clone(), rec);
+            }
+
+            let mut windows = VecDeque::new();
+            for chunk in all_ids.chunks(350) {
+                windows.push_back(chunk.to_vec());
+            }
+
+            if let Some(donor) = self.state.donor_history_syncs.get_mut(request_id) {
+                donor.is_active = true;
+                donor.standby_position = 0;
+                donor.records_by_id = records_by_id;
+                donor.manifest_windows = windows;
+                donor.pending_messages.clear();
+                donor.pending_media_files.clear();
+                donor.active_media_tx = None;
+                donor.awaiting_want_reply = false;
+            }
+            self.send_next_donor_manifest_window(request_id);
+        }
+    }
+
+    fn handle_ws_history_sync_donor_selected(
+        &mut self,
+        request_id: &str,
+        _conversacion_id: &str,
+        donor_id: String,
+        donor_name: String,
+        donor_pubkey_hex: &str,
+        failover: bool,
+        standby_count: usize,
+    ) {
+        let Some(ref mut out) = self.state.outgoing_history_sync else {
+            return;
+        };
+        if out.request_id != request_id {
+            return;
+        }
+        match out.keypair.derive_cipher(request_id, donor_pubkey_hex) {
+            Ok(cipher) => {
+                out.active_donor_id = Some(donor_id);
+                out.active_donor_name = Some(donor_name.clone());
+                out.cipher = Some(cipher);
+                out.standby_count = standby_count;
+                // Discard any half-transferred media chunks from a dropped previous donor;
+                // already-committed SQLite messages & completed media stay 100% intact!
+                out.incoming_media.clear();
+                out.status_note = if failover {
+                    if self.state.language == crate::i18n::AppLanguage::En {
+                        format!(
+                            "Previous donor disconnected — seamlessly resuming via {donor_name}..."
+                        )
+                    } else {
+                        format!(
+                            "El donante anterior se desconectó — continuando automáticamente con {donor_name}..."
+                        )
+                    }
+                } else if self.state.language == crate::i18n::AppLanguage::En {
+                    format!("Syncing encrypted history from {donor_name}...")
+                } else {
+                    format!("Sincronizando historial cifrado desde {donor_name}...")
+                };
+            }
+            Err(err) => {
+                out.status_note = err;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn handle_ws_history_sync_payload(
+        &mut self,
+        request_id: &str,
+        conversacion_id: &str,
+        from_user_id: &str,
+        seq: u64,
+        nonce_hex: &str,
+        ciphertext_hex: &str,
+        download_tasks: &mut Vec<Task<EchoUiMessage>>,
+    ) {
+        // Case A: We are the REQUESTER receiving from our active Donor
+        if self
+            .state
+            .outgoing_history_sync
+            .as_ref()
+            .is_some_and(|o| o.request_id == request_id)
+        {
+            let frame_res = self
+                .state
+                .outgoing_history_sync
+                .as_ref()
+                .and_then(|o| {
+                    if o.active_donor_id.as_deref() != Some(from_user_id) {
+                        return None;
+                    }
+                    o.cipher.as_ref().map(|c| {
+                        decrypt_history_sync_frame(
+                            c,
+                            request_id,
+                            conversacion_id,
+                            seq,
+                            nonce_hex,
+                            ciphertext_hex,
+                        )
+                    })
+                });
+            let Some(Ok(frame)) = frame_res else {
+                return;
+            };
+            match frame {
+                HistorySyncFrame::Manifest { message_ids } => {
+                    let existing = self
+                        .state
+                        .local_vault
+                        .as_ref()
+                        .map(|v| v.list_message_ids_in_conv(conversacion_id))
+                        .unwrap_or_default();
+                    let missing_ids: Vec<String> = message_ids
+                        .into_iter()
+                        .filter(|id| !existing.contains(id))
+                        .collect();
+                    if let Some(ref mut out) = self.state.outgoing_history_sync {
+                        out.expected_msgs = out.expected_msgs.saturating_add(missing_ids.len());
+                        if let (Some(ref cipher), Some(ref donor_id)) =
+                            (&out.cipher, &out.active_donor_id)
+                        {
+                            out.tx_seq = out.tx_seq.saturating_add(1);
+                            let reply_seq = out.tx_seq;
+                            if let Ok((n_hex, ct_hex)) = encrypt_history_sync_frame(
+                                cipher,
+                                request_id,
+                                conversacion_id,
+                                reply_seq,
+                                &HistorySyncFrame::WantMessages { missing_ids },
+                            ) {
+                                if let Some(ref ws) = self.state.ws {
+                                    ws.send(WsPacket::HistorySyncPayload {
+                                        request_id: request_id.to_owned(),
+                                        conversacion_id: conversacion_id.to_owned(),
+                                        from_user_id: self.state.local_user.id.clone(),
+                                        to_user_id: donor_id.clone(),
+                                        seq: reply_seq,
+                                        nonce_hex: n_hex,
+                                        ciphertext_hex: ct_hex,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                HistorySyncFrame::MessageBatch { messages } => {
+                    if let Some(ref vault) = self.state.local_vault {
+                        if let Ok((inserted, _)) = vault.upsert_messages_atomic(&messages) {
+                            if let Some(ref mut out) = self.state.outgoing_history_sync {
+                                out.received_msgs = out.received_msgs.saturating_add(inserted);
+                                let donor_name = out
+                                    .active_donor_name
+                                    .as_deref()
+                                    .unwrap_or("donante");
+                                out.status_note = if self.state.language
+                                    == crate::i18n::AppLanguage::En
+                                {
+                                    format!(
+                                        "Received {} messages from {donor_name}...",
+                                        out.received_msgs
+                                    )
+                                } else {
+                                    format!(
+                                        "Recibidos {} mensajes desde {donor_name}...",
+                                        out.received_msgs
+                                    )
+                                };
+                            }
+                            self.state.reload_conversation_from_vault(conversacion_id);
+                            self.state.merge_vault_previews_into_conversaciones();
+                        }
+                    }
+                }
+                HistorySyncFrame::MediaChunk {
+                    media_ref,
+                    file_name,
+                    sha256,
+                    chunk_idx,
+                    total_chunks,
+                    data_hex,
+                } => {
+                    if total_chunks == 0 || total_chunks > 1024 || chunk_idx >= total_chunks {
+                        return;
+                    }
+                    let Ok(chunk_bytes) = hex::decode(&data_hex) else {
+                        return;
+                    };
+                    let completed_file = if let Some(ref mut out) = self.state.outgoing_history_sync
+                    {
+                        let buf = out
+                            .incoming_media
+                            .entry(media_ref.clone())
+                            .or_insert_with(|| PendingSyncMedia {
+                                file_name: file_name.clone(),
+                                sha256: sha256.clone(),
+                                total_chunks,
+                                chunks: HashMap::new(),
+                            });
+                        buf.chunks.insert(chunk_idx, chunk_bytes);
+                        if buf.chunks.len() == total_chunks as usize {
+                            out.incoming_media.remove(&media_ref)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(done) = completed_file {
+                        let mut full = Vec::new();
+                        let mut ok = true;
+                        for idx in 0..done.total_chunks {
+                            if let Some(part) = done.chunks.get(&idx) {
+                                full.extend_from_slice(part);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok && compute_sha256_hex(&full) == done.sha256 {
+                            if let Some(ref vault) = self.state.local_vault {
+                                if let Ok((_lname, local_path, _)) =
+                                    vault.store_media_bytes(&media_ref, &done.file_name, &full)
+                                {
+                                    let path_str = local_path.display().to_string();
+                                    let lower = path_str.to_lowercase();
+                                    self.state
+                                        .attachment_cache
+                                        .insert(media_ref, local_path.clone());
+                                    if lower.ends_with(".gif")
+                                        && !self.state.gif_animations.contains_key(&path_str)
+                                    {
+                                        self.state.gif_animations.insert(path_str.clone(), None);
+                                        download_tasks
+                                            .push(spawn_decode_gif_frames(path_str, local_path));
+                                    } else if (lower.ends_with(".png")
+                                        || lower.ends_with(".jpg")
+                                        || lower.ends_with(".jpeg")
+                                        || lower.ends_with(".webp"))
+                                        && !self.state.rounded_image_handles.contains_key(&path_str)
+                                    {
+                                        self.state
+                                            .rounded_image_handles
+                                            .insert(path_str.clone(), None);
+                                        download_tasks
+                                            .push(spawn_build_rounded_image(path_str, local_path));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HistorySyncFrame::Complete { total_sent: _ } => {
+                    let received = self
+                        .state
+                        .outgoing_history_sync
+                        .as_ref()
+                        .map_or(0, |o| o.received_msgs);
+                    self.state.outgoing_history_sync = None;
+                    self.state.reload_all_cached_conversations_from_vault();
+                    if let Some(ref ws) = self.state.ws {
+                        ws.send(WsPacket::HistorySyncCancel {
+                            request_id: request_id.to_owned(),
+                            conversacion_id: conversacion_id.to_owned(),
+                            reason: "completed".to_owned(),
+                        });
+                    }
+                    self.state.status_banner = Some(
+                        if self.state.language == crate::i18n::AppLanguage::En {
+                            format!(
+                                "Conversation history synced ({received} new messages merged chronologically)."
+                            )
+                        } else {
+                            format!(
+                                "Historial sincronizado ({received} mensajes nuevos fusionados cronológicamente)."
+                            )
+                        },
+                    );
+                }
+                HistorySyncFrame::WantMessages { .. } => {}
+            }
+            return;
+        }
+
+        // Case B: We are the ACTIVE DONOR receiving `WantMessages` from the Requester
+        let frame_res = self
+            .state
+            .donor_history_syncs
+            .get(request_id)
+            .and_then(|d| {
+                if !d.is_active || d.requester_id != from_user_id {
+                    return None;
+                }
+                Some(decrypt_history_sync_frame(
+                    &d.cipher,
+                    request_id,
+                    conversacion_id,
+                    seq,
+                    nonce_hex,
+                    ciphertext_hex,
+                ))
+            });
+        let Some(Ok(HistorySyncFrame::WantMessages { missing_ids })) = frame_res else {
+            return;
+        };
+
+        let media_dir_opt = self
+            .state
+            .local_vault
+            .as_ref()
+            .map(|v| v.media_dir().to_path_buf());
+        let mut need_next_window = false;
+        if let Some(donor) = self.state.donor_history_syncs.get_mut(request_id) {
+            donor.awaiting_want_reply = false;
+            let mut seen_media = BTreeSet::new();
+            for mid in missing_ids {
+                if let Some(rec) = donor.records_by_id.get(&mid).cloned() {
+                    if let (Some(ref mref), Some(ref lname), Some(ref mdir)) =
+                        (&rec.media_ref, &rec.media_local_name, &media_dir_opt)
+                    {
+                        let full_p = mdir.join(lname);
+                        if full_p.exists() && seen_media.insert(mref.clone()) {
+                            let orig_name = rec
+                                .to_detail()
+                                .parsed_attachment()
+                                .map_or_else(|| lname.clone(), |a| a.file_name);
+                            donor
+                                .pending_media_files
+                                .push_back((mref.clone(), orig_name, full_p));
+                        }
+                    }
+                    donor.pending_messages.push_back(rec);
+                }
+            }
+            if donor.pending_messages.is_empty()
+                && donor.pending_media_files.is_empty()
+                && donor.active_media_tx.is_none()
+            {
+                need_next_window = true;
+            }
+        }
+        if need_next_window {
+            self.send_next_donor_manifest_window(request_id);
+        }
+    }
+
+    fn handle_ws_history_sync_cancel(&mut self, request_id: &str, reason: &str) {
+        self.state
+            .incoming_history_sync_offers
+            .retain(|o| o.request_id != request_id);
+
+        if let Some(donor) = self.state.donor_history_syncs.remove(request_id) {
+            if reason == "completed" && donor.total_sent > 0 {
+                self.state.status_banner = Some(
+                    if self.state.language == crate::i18n::AppLanguage::En {
+                        format!(
+                            "Finished sharing history ({} messages) with {}.",
+                            donor.total_sent, donor.requester_name
+                        )
+                    } else {
+                        format!(
+                            "Historial compartido con {} ({} mensajes enviados).",
+                            donor.requester_name, donor.total_sent
+                        )
+                    },
+                );
+            }
+        }
+
+        if self
+            .state
+            .outgoing_history_sync
+            .as_ref()
+            .is_some_and(|o| o.request_id == request_id)
+        {
+            let prev = self.state.outgoing_history_sync.take();
+            if reason != "completed" {
+                let got = prev.map_or(0, |o| o.received_msgs);
+                self.state.status_banner = Some(
+                    if reason == "all_donors_disconnected" {
+                        if self.state.language == crate::i18n::AppLanguage::En {
+                            format!(
+                                "All donors disconnected ({got} messages were already saved safely). Request again when someone reconnects."
+                            )
+                        } else {
+                            format!(
+                                "Todos los donantes se desconectaron ({got} mensajes ya quedaron guardados). Vuelve a solicitarlo cuando alguien se conecte."
+                            )
+                        }
+                    } else if self.state.language == crate::i18n::AppLanguage::En {
+                        "History sync cancelled.".to_owned()
+                    } else {
+                        "Sincronización de historial cancelada.".to_owned()
+                    },
+                );
+            }
+        }
+    }
+
+    fn send_next_donor_manifest_window(&mut self, request_id: &str) {
+        let local_uid = self.state.local_user.id.clone();
+        let ws_opt = self.state.ws.clone();
+        let Some(ws) = ws_opt else {
+            return;
+        };
+        let mut finished = false;
+        if let Some(donor) = self.state.donor_history_syncs.get_mut(request_id) {
+            if !donor.is_active {
+                return;
+            }
+            if let Some(window_ids) = donor.manifest_windows.pop_front() {
+                donor.tx_seq = donor.tx_seq.saturating_add(1);
+                let seq = donor.tx_seq;
+                if let Ok((n_hex, ct_hex)) = encrypt_history_sync_frame(
+                    &donor.cipher,
+                    &donor.request_id,
+                    &donor.conversacion_id,
+                    seq,
+                    &HistorySyncFrame::Manifest {
+                        message_ids: window_ids,
+                    },
+                ) {
+                    donor.awaiting_want_reply = true;
+                    ws.send(WsPacket::HistorySyncPayload {
+                        request_id: donor.request_id.clone(),
+                        conversacion_id: donor.conversacion_id.clone(),
+                        from_user_id: local_uid,
+                        to_user_id: donor.requester_id.clone(),
+                        seq,
+                        nonce_hex: n_hex,
+                        ciphertext_hex: ct_hex,
+                    });
+                }
+            } else {
+                donor.tx_seq = donor.tx_seq.saturating_add(1);
+                let seq = donor.tx_seq;
+                if let Ok((n_hex, ct_hex)) = encrypt_history_sync_frame(
+                    &donor.cipher,
+                    &donor.request_id,
+                    &donor.conversacion_id,
+                    seq,
+                    &HistorySyncFrame::Complete {
+                        total_sent: donor.total_sent,
+                    },
+                ) {
+                    ws.send(WsPacket::HistorySyncPayload {
+                        request_id: donor.request_id.clone(),
+                        conversacion_id: donor.conversacion_id.clone(),
+                        from_user_id: local_uid,
+                        to_user_id: donor.requester_id.clone(),
+                        seq,
+                        nonce_hex: n_hex,
+                        ciphertext_hex: ct_hex,
+                    });
+                }
+                finished = true;
+            }
+        }
+        if finished {
+            self.state.donor_history_syncs.remove(request_id);
+        }
+    }
+
+    fn step_active_donor_history_syncs(&mut self) {
+        if self.state.donor_history_syncs.is_empty() || !self.state.ws_connected {
+            return;
+        }
+        let Some(ws) = self.state.ws.clone() else {
+            return;
+        };
+        let local_uid = self.state.local_user.id.clone();
+        let req_ids: Vec<String> = self.state.donor_history_syncs.keys().cloned().collect();
+        let mut advance_window_ids = Vec::new();
+
+        for rid in req_ids {
+            let Some(donor) = self.state.donor_history_syncs.get_mut(&rid) else {
+                continue;
+            };
+            if !donor.is_active || donor.awaiting_want_reply {
+                continue;
+            }
+            // Gentle pacing (~15 frames/s max -> <330 KB/s) so Mini-PC NIC stays completely breezy
+            if donor
+                .last_tx_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(65))
+            {
+                continue;
+            }
+
+            // 1. Stream queued historical messages in size-bounded batches (<22 KB JSON -> <46 KB hex)
+            if !donor.pending_messages.is_empty() {
+                let mut batch = Vec::with_capacity(8);
+                let mut approx_bytes = 64_usize;
+                while batch.len() < 8 {
+                    let Some(front) = donor.pending_messages.front() else {
+                        break;
+                    };
+                    let est = front.contenido.len() + 360;
+                    if !batch.is_empty() && approx_bytes + est > 20_000 {
+                        break;
+                    }
+                    if let Some(item) = donor.pending_messages.pop_front() {
+                        approx_bytes += est;
+                        batch.push(item);
+                    }
+                }
+                if !batch.is_empty() {
+                    let count = batch.len();
+                    donor.tx_seq = donor.tx_seq.saturating_add(1);
+                    let seq = donor.tx_seq;
+                    if let Ok((n_hex, ct_hex)) = encrypt_history_sync_frame(
+                        &donor.cipher,
+                        &donor.request_id,
+                        &donor.conversacion_id,
+                        seq,
+                        &HistorySyncFrame::MessageBatch { messages: batch },
+                    ) {
+                        ws.send(WsPacket::HistorySyncPayload {
+                            request_id: donor.request_id.clone(),
+                            conversacion_id: donor.conversacion_id.clone(),
+                            from_user_id: local_uid.clone(),
+                            to_user_id: donor.requester_id.clone(),
+                            seq,
+                            nonce_hex: n_hex,
+                            ciphertext_hex: ct_hex,
+                        });
+                        donor.total_sent = donor.total_sent.saturating_add(count);
+                        donor.last_tx_at = Some(Instant::now());
+                    }
+                }
+                continue;
+            }
+
+            // 2. Stream queued local media files (images / voice notes) in 22 KB E2EE chunks
+            if donor.active_media_tx.is_none() {
+                while let Some((mref, fname, path)) = donor.pending_media_files.pop_front() {
+                    if let Ok(raw) = std::fs::read(&path) {
+                        if !raw.is_empty() && raw.len() <= MAX_ATTACHMENT_BYTES as usize {
+                            let sha256 = compute_sha256_hex(&raw);
+                            let total_chunks = u32::try_from(
+                                raw.len().div_ceil(HISTORY_SYNC_MEDIA_CHUNK_BYTES),
+                            )
+                            .unwrap_or(1)
+                            .max(1);
+                            donor.active_media_tx = Some(ActiveMediaChunkTx {
+                                media_ref: mref,
+                                file_name: fname,
+                                sha256,
+                                raw_bytes: raw,
+                                next_chunk_idx: 0,
+                                total_chunks,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref mut mtx) = donor.active_media_tx {
+                let idx = mtx.next_chunk_idx;
+                let start = (idx as usize) * HISTORY_SYNC_MEDIA_CHUNK_BYTES;
+                let end = (start + HISTORY_SYNC_MEDIA_CHUNK_BYTES).min(mtx.raw_bytes.len());
+                let slice = &mtx.raw_bytes[start..end];
+                donor.tx_seq = donor.tx_seq.saturating_add(1);
+                let seq = donor.tx_seq;
+                if let Ok((n_hex, ct_hex)) = encrypt_history_sync_frame(
+                    &donor.cipher,
+                    &donor.request_id,
+                    &donor.conversacion_id,
+                    seq,
+                    &HistorySyncFrame::MediaChunk {
+                        media_ref: mtx.media_ref.clone(),
+                        file_name: mtx.file_name.clone(),
+                        sha256: mtx.sha256.clone(),
+                        chunk_idx: idx,
+                        total_chunks: mtx.total_chunks,
+                        data_hex: hex::encode(slice),
+                    },
+                ) {
+                    ws.send(WsPacket::HistorySyncPayload {
+                        request_id: donor.request_id.clone(),
+                        conversacion_id: donor.conversacion_id.clone(),
+                        from_user_id: local_uid.clone(),
+                        to_user_id: donor.requester_id.clone(),
+                        seq,
+                        nonce_hex: n_hex,
+                        ciphertext_hex: ct_hex,
+                    });
+                    donor.last_tx_at = Some(Instant::now());
+                }
+                mtx.next_chunk_idx = mtx.next_chunk_idx.saturating_add(1);
+                if mtx.next_chunk_idx >= mtx.total_chunks {
+                    donor.active_media_tx = None;
+                }
+                continue;
+            }
+
+            // 3. Window complete -> negotiate next 350-ID manifest window (or emit Complete!)
+            advance_window_ids.push(rid);
+        }
+
+        for rid in advance_window_ids {
+            self.send_next_donor_manifest_window(&rid);
+        }
     }
 
     // =========================================================================
@@ -8160,6 +9503,12 @@ impl EchoApp {
         conversacion_id: &str,
         tombstone_text: &str,
     ) {
+        if let Some(ref vault) = self.state.local_vault {
+            vault.apply_message_deleted_tombstone(msg_id, tombstone_text);
+        }
+        self.state
+            .message_delivery_statuses
+            .insert(msg_id.to_owned(), LocalDeliveryStatus::Deleted);
         for m in &mut self.state.mensajes {
             if m.id == msg_id {
                 m.id_tipo_mensaje = "tipo_eliminado".to_owned();
@@ -8304,6 +9653,16 @@ impl EchoApp {
         }
         let api = self.state.api.clone();
 
+        let (reply_author, reply_preview) = reply_to
+            .as_deref()
+            .and_then(|rid| self.state.mensajes.iter().find(|m| m.id == rid))
+            .map_or((None, None), |m| {
+                (
+                    Some(m.autor_nombre.clone()),
+                    Some(m.plain_text_display().chars().take(120).collect::<String>()),
+                )
+            });
+
         if !self.state.staged_attachments.is_empty() {
             let staged_list: Vec<StagedAttachment> =
                 self.state.staged_attachments.drain(..).collect();
@@ -8313,22 +9672,39 @@ impl EchoApp {
             for (idx, staged) in staged_list.into_iter().enumerate() {
                 let api_c = api.clone();
                 let cid = conv_id.clone();
+                let vault_opt = self.state.local_vault.clone();
                 let item_caption = if idx == 0 {
                     caption.clone()
                 } else {
                     String::new()
                 };
                 let r_to = if idx == 0 { reply_to.clone() } else { None };
+                let r_auth = if idx == 0 { reply_author.clone() } else { None };
+                let r_prev = if idx == 0 { reply_preview.clone() } else { None };
                 tasks.push(Task::perform(
                     async move {
                         let up = api_c.upload_attachment(&cid, &staged.source_path).await?;
+                        if let Some(vault) = vault_opt {
+                            let _ = vault.ingest_media_file(
+                                &up.url,
+                                &up.file_name,
+                                &staged.source_path,
+                            );
+                        }
                         let tipo_id = if up.is_image { "medios" } else { "documento" };
                         let payload = format!(
                             "ATTACHMENT|{}|{}|{}|{}",
                             up.url, up.file_name, up.size_bytes, item_caption
                         );
                         api_c
-                            .send_message(&cid, &payload, r_to.as_deref(), tipo_id)
+                            .send_message_with_reply_hint(
+                                &cid,
+                                &payload,
+                                r_to.as_deref(),
+                                tipo_id,
+                                r_auth.as_deref(),
+                                r_prev.as_deref(),
+                            )
                             .await
                     },
                     EchoUiMessage::MessageSentResult,
@@ -8343,16 +9719,6 @@ impl EchoApp {
             "tipo_texto"
         };
 
-        let (reply_author, reply_preview) = reply_to
-            .as_deref()
-            .and_then(|rid| self.state.mensajes.iter().find(|m| m.id == rid))
-            .map_or((None, None), |m| {
-                (
-                    Some(m.autor_nombre.clone()),
-                    Some(m.plain_text_display().chars().take(120).collect()),
-                )
-            });
-
         let optimistic_id = format!("optimistic_{}", Uuid::new_v4());
         let optimistic_msg = MensajeDetail {
             id: optimistic_id.clone(),
@@ -8363,8 +9729,8 @@ impl EchoApp {
             contenido: caption.clone(),
             fecha_envio: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             id_mensaje_respondido: reply_to.clone(),
-            respuesta_autor_nombre: reply_author,
-            respuesta_contenido_preview: reply_preview,
+            respuesta_autor_nombre: reply_author.clone(),
+            respuesta_contenido_preview: reply_preview.clone(),
             id_tipo_mensaje: tipo.to_owned(),
             tipo_mensaje_nombre: if reply_to.is_some() {
                 "Hilo".to_owned()
@@ -8385,8 +9751,15 @@ impl EchoApp {
         let caption_req = caption.clone();
         let send_task = Task::perform(
             async move {
-                api.send_message(&conv_id_req, &caption_req, reply_to.as_deref(), tipo)
-                    .await
+                api.send_message_with_reply_hint(
+                    &conv_id_req,
+                    &caption_req,
+                    reply_to.as_deref(),
+                    tipo,
+                    reply_author.as_deref(),
+                    reply_preview.as_deref(),
+                )
+                .await
             },
             move |res| EchoUiMessage::OptimisticMessageSent {
                 optimistic_id: optimistic_id.clone(),
@@ -8451,15 +9824,36 @@ impl EchoApp {
             recorded.duration_secs, recorded.sample_rate_hz, recorded.bit_depth, bars_csv
         );
 
+        let (reply_author, reply_preview) = reply_to
+            .as_deref()
+            .and_then(|rid| self.state.mensajes.iter().find(|m| m.id == rid))
+            .map_or((None, None), |m| {
+                (
+                    Some(m.autor_nombre.clone()),
+                    Some(m.plain_text_display().chars().take(120).collect::<String>()),
+                )
+            });
+        let vault_opt = self.state.local_vault.clone();
+
         let send_task = Task::perform(
             async move {
                 let up = api.upload_attachment(&conv_id, &local_wav_path).await?;
+                if let Some(vault) = vault_opt {
+                    let _ = vault.ingest_media_file(&up.url, &file_name, &local_wav_path);
+                }
                 let payload = format!(
                     "ATTACHMENT|{}|{}|{}|{}",
                     up.url, file_name, up.size_bytes, voice_meta
                 );
-                api.send_message(&conv_id, &payload, reply_to.as_deref(), "documento")
-                    .await
+                api.send_message_with_reply_hint(
+                    &conv_id,
+                    &payload,
+                    reply_to.as_deref(),
+                    "documento",
+                    reply_author.as_deref(),
+                    reply_preview.as_deref(),
+                )
+                .await
             },
             EchoUiMessage::MessageSentResult,
         );
@@ -8891,7 +10285,7 @@ impl EchoApp {
             .map_or(self.state.active_pane, |p| p.target_pane);
 
         if target_pane == ActiveWorkspacePane::SpatialRoom3D {
-            self.state.nav_pill_spring.set_target(2.35);
+            self.state.nav_pill_spring.set_target(3.35);
             self.state.nav_pill_alpha_spring.set_target(0.0);
         } else {
             #[allow(clippy::cast_precision_loss)]
@@ -8899,7 +10293,7 @@ impl EchoApp {
             if from_pane == ActiveWorkspacePane::SpatialRoom3D
                 && self.state.nav_pill_alpha_spring.value() < 0.25
             {
-                self.state.nav_pill_spring = DampedSpring::new(2.35, SpringConfig::NAV_PILL_GLIDE);
+                self.state.nav_pill_spring = DampedSpring::new(3.35, SpringConfig::NAV_PILL_GLIDE);
             }
             self.state.nav_pill_spring.set_target(target_idx);
             self.state.nav_pill_alpha_spring.set_target(1.0);
@@ -9043,12 +10437,16 @@ impl EchoApp {
             c.mensajes_no_leidos = 0;
         }
 
-        self.state.mensajes = self
-            .state
-            .cached_messages_by_conv
-            .get(conv_id)
-            .cloned()
-            .unwrap_or_default();
+        if self.state.local_vault.is_some() {
+            self.state.reload_conversation_from_vault(conv_id);
+        } else {
+            self.state.mensajes = self
+                .state
+                .cached_messages_by_conv
+                .get(conv_id)
+                .cloned()
+                .unwrap_or_default();
+        }
         self.state.participantes = self
             .state
             .cached_participants_by_conv
@@ -9477,6 +10875,41 @@ async fn pick_audio_file_with_rfd(slot_label: &'static str) -> Option<PathBuf> {
         .pick_file()
         .await?;
     Some(file.path().to_path_buf())
+}
+
+async fn pick_backup_open_dialog() -> Option<PathBuf> {
+    let file = rfd::AsyncFileDialog::new()
+        .set_title("Seleccionar copia de seguridad cifrada (.echobackup)")
+        .add_filter("Echo Backup (.echobackup)", &["echobackup"])
+        .pick_file()
+        .await?;
+    Some(file.path().to_path_buf())
+}
+
+async fn pick_backup_save_dialog(suggested_name: String) -> Option<PathBuf> {
+    let file = rfd::AsyncFileDialog::new()
+        .set_title("Guardar copia de seguridad cifrada (.echobackup)")
+        .set_file_name(&suggested_name)
+        .add_filter("Echo Backup (.echobackup)", &["echobackup"])
+        .save_file()
+        .await?;
+    Some(file.path().to_path_buf())
+}
+
+fn open_folder_in_explorer(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 enum ClipboardPasteOutcome {

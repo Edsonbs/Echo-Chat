@@ -1078,6 +1078,125 @@ pub fn danger_pill_button_style(_theme: &Theme, status: button::Status) -> butto
     }
 }
 
+/// Refined calendar day cell: Free / Available (deep emerald fill + crisp border, `radius: 12px`).
+#[must_use]
+pub fn calendar_cell_free_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let bg = if hovered {
+        Color::from_rgb(0.082, 0.212, 0.169)
+    } else {
+        Color::from_rgb(0.059, 0.149, 0.122)
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::from_rgb(0.925, 0.992, 0.961),
+        border: Border {
+            color: if hovered {
+                ACCENT_EMERALD_SYNC
+            } else {
+                Color::from_rgb(0.082, 0.369, 0.278)
+            },
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Refined calendar day cell: Partial availability (deep amber fill + crisp border, `radius: 12px`).
+#[must_use]
+pub fn calendar_cell_partial_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let bg = if hovered {
+        Color::from_rgb(0.220, 0.169, 0.078)
+    } else {
+        Color::from_rgb(0.161, 0.125, 0.063)
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::from_rgb(0.996, 0.953, 0.780),
+        border: Border {
+            color: if hovered {
+                ACCENT_HARMONIC_AMBER
+            } else {
+                Color::from_rgb(0.486, 0.322, 0.063)
+            },
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Refined calendar day cell: Fully occupied (deep crimson fill + crisp border, `radius: 12px`).
+#[must_use]
+pub fn calendar_cell_full_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let bg = if hovered {
+        Color::from_rgb(0.235, 0.098, 0.145)
+    } else {
+        Color::from_rgb(0.169, 0.075, 0.106)
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::from_rgb(1.0, 0.894, 0.902),
+        border: Border {
+            color: if hovered {
+                ACCENT_CRIMSON
+            } else {
+                Color::from_rgb(0.498, 0.114, 0.196)
+            },
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Refined calendar day cell: Past date (muted slate, `radius: 12px`).
+#[must_use]
+pub fn calendar_cell_past_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if hovered {
+            Color::from_rgb(0.095, 0.095, 0.115)
+        } else {
+            Color::from_rgb(0.075, 0.075, 0.090)
+        })),
+        text_color: TEXT_ZINC_500,
+        border: Border {
+            color: Color::from_rgb(0.122, 0.122, 0.149),
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Refined calendar day cell: Active selected day (vibrant indigo with crisp lavender border).
+#[must_use]
+pub fn calendar_cell_selected_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if hovered {
+            Color::from_rgb(0.415, 0.427, 0.960)
+        } else {
+            Color::from_rgb(0.353, 0.365, 0.933)
+        })),
+        text_color: Color::WHITE,
+        border: Border {
+            color: Color::from_rgb(0.647, 0.706, 0.988),
+            width: 1.25,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.388, 0.400, 0.945, 0.35),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+    }
+}
+
 /// Transparent text input style used inside the `#18181b` composer pill and search box.
 #[must_use]
 pub fn transparent_input_style(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
