@@ -285,6 +285,10 @@ pub struct RemoteDecodeTelemetry {
 /// Callback invoked when the hardware encoder swaps/resets so P2P can clear stale TX NACK cache.
 pub type StreamResetSink = Arc<dyn Fn() + Send + Sync>;
 
+/// Callback queried once per second by the screen encoder worker to adapt live bitrate (Mbps)
+/// smoothly under network congestion (e.g. voice-first AIMD backoff) without rebuilding the MFT.
+pub type CongestionBitrateFn = Arc<dyn Fn(u32) -> u32 + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LiveScreenConfig {
     monitor_index: usize,
@@ -309,6 +313,7 @@ pub struct ScreenCaptureHandle {
     has_watchers: Arc<Mutex<Option<WatchersCheckFn>>>,
     watcher_caps: Arc<Mutex<Option<WatcherCapsFn>>>,
     stream_reset_sink: Arc<Mutex<Option<StreamResetSink>>>,
+    congestion_bitrate_fn: Arc<Mutex<Option<CongestionBitrateFn>>>,
     measured_fps: Arc<AtomicU32>,
     capture_fps: Arc<AtomicU32>,
     encoded_fps: Arc<AtomicU32>,
@@ -360,6 +365,8 @@ impl ScreenCaptureHandle {
         let has_watchers = Arc::new(Mutex::new(initial_watchers_check));
         let watcher_caps = Arc::new(Mutex::new(initial_watcher_caps));
         let stream_reset_sink: Arc<Mutex<Option<StreamResetSink>>> = Arc::new(Mutex::new(None));
+        let congestion_bitrate_fn: Arc<Mutex<Option<CongestionBitrateFn>>> =
+            Arc::new(Mutex::new(None));
         let measured_fps = Arc::new(AtomicU32::new(clamped_fps));
         let capture_fps = Arc::new(AtomicU32::new(0));
         let encoded_fps = Arc::new(AtomicU32::new(0));
@@ -382,6 +389,7 @@ impl ScreenCaptureHandle {
         let w_c = Arc::clone(&has_watchers);
         let wc_c = Arc::clone(&watcher_caps);
         let sr_c = Arc::clone(&stream_reset_sink);
+        let cb_c = Arc::clone(&congestion_bitrate_fn);
         let fps_c = Arc::clone(&measured_fps);
         let cfps_c = Arc::clone(&capture_fps);
         let efps_c = Arc::clone(&encoded_fps);
@@ -406,6 +414,7 @@ impl ScreenCaptureHandle {
                         &w_c,
                         &wc_c,
                         &sr_c,
+                        &cb_c,
                         &fps_c,
                         &cfps_c,
                         &efps_c,
@@ -434,6 +443,7 @@ impl ScreenCaptureHandle {
             has_watchers,
             watcher_caps,
             stream_reset_sink,
+            congestion_bitrate_fn,
             measured_fps,
             capture_fps,
             encoded_fps,
@@ -482,6 +492,14 @@ impl ScreenCaptureHandle {
     /// Wires a callback invoked whenever the encoder resets/rebuilds so P2P clears stale TX NACK cache.
     pub fn set_stream_reset_callback(&self, cb: Option<StreamResetSink>) {
         if let Ok(mut g) = self.stream_reset_sink.lock() {
+            *g = cb;
+        }
+    }
+
+    /// Wires a live congestion-control bitrate callback queried once per second so the hardware
+    /// encoder smoothly backs off under router/ISP loss without tearing down the MFT or forcing IDRs.
+    pub fn set_congestion_bitrate_fn(&self, cb: Option<CongestionBitrateFn>) {
+        if let Ok(mut g) = self.congestion_bitrate_fn.lock() {
             *g = cb;
         }
     }
@@ -631,6 +649,7 @@ fn run_screen_share_worker(
     has_watchers: &Mutex<Option<WatchersCheckFn>>,
     watcher_caps: &Mutex<Option<WatcherCapsFn>>,
     stream_reset_sink: &Mutex<Option<StreamResetSink>>,
+    congestion_bitrate_fn: &Mutex<Option<CongestionBitrateFn>>,
     measured_fps: &AtomicU32,
     capture_fps: &AtomicU32,
     encoded_fps: &AtomicU32,
@@ -776,6 +795,7 @@ fn run_screen_share_worker(
         let mut pending_stream_reset = true;
         let mut consecutive_step_errors = 0_u32;
         let mut need_full_reopen = false;
+        let mut applied_live_bitrate_mbps = cfg.bitrate_mbps;
 
         while running.load(Ordering::Acquire) {
             // 1. Check for Discord-style live user config changes (FPS, bitrate, res, codec, monitor)
@@ -814,6 +834,7 @@ fn run_screen_share_worker(
                 ) {
                     Ok(()) => {
                         cfg = next_cfg;
+                        applied_live_bitrate_mbps = cfg.bitrate_mbps;
                         active_requested_codec = desired_codec;
                         frame_period =
                             Duration::from_nanos(1_000_000_000 / u64::from(cfg.fps.max(1)));
@@ -857,6 +878,7 @@ fn run_screen_share_worker(
                     ) {
                         Ok(()) => {
                             active_requested_codec = desired_codec;
+                            applied_live_bitrate_mbps = cfg.bitrate_mbps;
                             pending_stream_reset = true;
                             hw_pipe.request_keyframe();
                             update_badges(&hw_pipe, active_requested_codec, &cfg);
@@ -1004,21 +1026,34 @@ fn run_screen_share_worker(
                 frames_this_sec = 0;
                 active_motion_ticks = 0;
                 fps_window = Instant::now();
+
+                // Voice-first AIMD live bitrate adaptation (zero MFT rebuild, zero forced IDR!)
+                if encode_now {
+                    let eff_br = congestion_bitrate_fn
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .map_or(cfg.bitrate_mbps, |cb| cb(cfg.bitrate_mbps));
+                    if eff_br != applied_live_bitrate_mbps
+                        && hw_pipe.set_live_bitrate_fast(eff_br).is_ok()
+                    {
+                        applied_live_bitrate_mbps = eff_br;
+                    }
+                }
             }
 
             // Exact sub-millisecond Waitable-Timer FPS pacing:
             // Loops in <= 8 ms interruptible slices UNTIL `Instant::now() >= next_deadline` so
-            // 24 / 30 / 60 / 90 / 120 FPS are strictly enforced, while still reacting in <= 8 ms
-            // to stop requests, committed config changes, or urgent PLI keyframe requests!
+            // 24 / 30 / 60 / 90 / 120 FPS are strictly enforced. NEVER break early on
+            // `force_keyframe` (doing so turned repeated PLIs into a 200+ FPS / 200+ Mbps IDR storm!);
+            // the requested IDR is cleanly emitted on the very next scheduled frame tick!
             next_deadline += frame_period;
             let now_after = Instant::now();
             if next_deadline + frame_period < now_after {
                 next_deadline = now_after;
             } else {
                 while running.load(Ordering::Acquire) {
-                    if config_rev.load(Ordering::Acquire) != applied_rev
-                        || force_keyframe.load(Ordering::Relaxed)
-                    {
+                    if config_rev.load(Ordering::Acquire) != applied_rev {
                         next_deadline = Instant::now();
                         break;
                     }

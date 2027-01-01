@@ -4100,17 +4100,11 @@ impl EchoApp {
                                 }
                             }
                         }
-                        P2pIncomingMedia::ScreenWatchChanged {
-                            user_id: _,
-                            watching,
-                        } => {
-                            if watching {
-                                if let Some(ref scr) = self.state.screen_capture {
-                                    scr.request_keyframe();
-                                }
-                            }
+                        P2pIncomingMedia::ScreenWatchChanged { .. } => {
+                            // Handled with zero-hop latency directly on `echo-p2p-rx` via `screen_pli_sink`!
                         }
                         P2pIncomingMedia::ScreenPliRequested { user_id: _ } => {
+                            // Fallback only emitted when `screen_pli_sink` was not wired (already cooldown-guarded).
                             if let Some(ref scr) = self.state.screen_capture {
                                 scr.request_keyframe();
                             }
@@ -7379,6 +7373,7 @@ impl EchoApp {
                     ) {
                         Ok(handle) => {
                             if let Some(ref p2p) = self.state.p2p {
+                                p2p.set_screen_bitrate_mbps(cfg.bitrate_mbps);
                                 let kf_flag = handle.keyframe_flag();
                                 p2p.set_screen_pli_sink(Some(Arc::new(move || {
                                     kf_flag.store(true, Ordering::Relaxed);
@@ -7386,6 +7381,10 @@ impl EchoApp {
                                 let p2p_reset = Arc::clone(p2p);
                                 handle.set_stream_reset_callback(Some(Arc::new(move || {
                                     p2p_reset.clear_tx_screen_cache();
+                                })));
+                                let p2p_cong = Arc::clone(p2p);
+                                handle.set_congestion_bitrate_fn(Some(Arc::new(move |cfg_br| {
+                                    p2p_cong.effective_screen_bitrate_mbps(cfg_br)
                                 })));
                             }
                             self.state.screen_capture = Some(handle);
@@ -7409,6 +7408,7 @@ impl EchoApp {
                     if let Some(ref p2p) = self.state.p2p {
                         p2p.set_screen_pli_sink(None);
                         p2p.clear_screen_watchers();
+                        p2p.reset_screen_telemetry_peaks();
                     }
                     self.state.local_screen_frame = None;
                     self.state.local_screen_last_rgba = None;
@@ -7538,7 +7538,7 @@ impl EchoApp {
                 self.restart_screen_share_if_active();
             }
             EchoUiMessage::SelectCaptureBitrateMbps(br) => {
-                self.state.device_config.bitrate_mbps = br.clamp(6, 120);
+                self.state.device_config.bitrate_mbps = br.clamp(6, 100);
                 self.close_call_dropdown_animated();
                 let _ = self
                     .state
@@ -9001,6 +9001,8 @@ impl EchoApp {
     fn configure_p2p_session(&self, session: &Arc<P2pMediaSession>, _call_id: &str) {
         // Advertise real hardware decoder capabilities (e.g. RTX 2060 -> H264|HEVC, RX 7800/7900 -> H264|HEVC|AV1)
         session.set_local_decoder_caps(local_decoder_capability_mask());
+        // Sync Token-Bucket pacer ceiling with configured screen-share bitrate from frame 0
+        session.set_screen_bitrate_mbps(self.state.device_config.bitrate_mbps);
 
         // Zero-hop RX callback: decrypted 100% Pure-P2P voice goes straight to `echo-audio-cpal`!
         let audio_rx = self.state.audio_engine.clone();
@@ -9040,6 +9042,7 @@ impl EchoApp {
                 self.make_p2p_screen_watcher_caps(),
             );
             if let Some(ref p2p) = self.state.p2p {
+                p2p.set_screen_bitrate_mbps(self.state.device_config.bitrate_mbps);
                 let kf_flag = scr.keyframe_flag();
                 p2p.set_screen_pli_sink(Some(Arc::new(move || {
                     kf_flag.store(true, Ordering::Relaxed);
@@ -9047,6 +9050,10 @@ impl EchoApp {
                 let p2p_reset = Arc::clone(p2p);
                 scr.set_stream_reset_callback(Some(Arc::new(move || {
                     p2p_reset.clear_tx_screen_cache();
+                })));
+                let p2p_cong = Arc::clone(p2p);
+                scr.set_congestion_bitrate_fn(Some(Arc::new(move |cfg_br| {
+                    p2p_cong.effective_screen_bitrate_mbps(cfg_br)
                 })));
             }
             self.state
@@ -9105,6 +9112,9 @@ impl EchoApp {
     fn commit_screen_share_reconfig_now(&mut self) {
         if let Some(ref handle) = self.state.screen_capture {
             let cfg = &self.state.device_config;
+            if let Some(ref p2p) = self.state.p2p {
+                p2p.set_screen_bitrate_mbps(cfg.bitrate_mbps);
+            }
             handle.update_config(
                 self.state.selected_monitor_index,
                 cfg.res_captura_ancho,

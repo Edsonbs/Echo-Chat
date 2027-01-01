@@ -5,6 +5,7 @@
 # Artefactos de compilación Rust / Cargo (pesados y regenerables)
 /target/
 **/target/
+/dist/
 **/*.rs.bk
 *.pdb
 
@@ -40,9 +41,26 @@ debug_err.txt
 *.bak
 *.dmp
 
-# Configuración local de editores / IDEs
+# Entornos y cachés de Python (prototipo antiguo / utilidades locales)
+venv/
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Carpetas y archivos locales heredados / diseño (no forman parte de la app Rust)
+/app/
+/Main.py
+/analisis/
+/inspiracion/
+/Icono Echo Chat.png
+/LICENSE
+
+# Configuración local de editores / IDEs / agentes
 .vscode/
 .idea/
+.continue/
 *.swp
 *.swo
 *~

@@ -2,7 +2,7 @@
   'use strict';
 
   const GITHUB_REPO = 'Edsonbs/Echo-Chat';
-  const FALLBACK_VERSION = 'v1.9.0';
+  const FALLBACK_VERSION = 'v1.9.1';
   const FALLBACK_DOWNLOAD_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/echo-chat.exe`;
   const RELEASE_CACHE_KEY = 'echo_chat_latest_release_v1';
   const RELEASE_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -32,7 +32,7 @@
       'hero.title':
         'Habla, juega y comparte pantalla <span class="text-gradient">sin límites ni lag.</span>',
       'hero.subtitle':
-        '<strong>Echo Chat</strong> es una aplicación 100% nativa en Rust, de <strong>código abierto</strong> y ultraligera para Windows: mensajes y llamadas <strong>cifrados</strong>, <strong>audio espacial 3D</strong>, retransmisiones en GPU hasta <strong>120 FPS y 120 Mbps</strong> con impacto mínimo en tu PC y un calendario inteligente para quedar con tus amigos en segundos.',
+        '<strong>Echo Chat</strong> es una aplicación 100% nativa en Rust, de <strong>código abierto</strong> y ultraligera para Windows: mensajes y llamadas <strong>cifrados</strong>, <strong>audio espacial 3D</strong>, retransmisiones en GPU hasta <strong>120 FPS y 100 Mbps</strong> con impacto mínimo en tu PC y un calendario inteligente para quedar con tus amigos en segundos.',
       'hero.download_win': 'Descargar para Windows',
       'hero.preview': 'Ver la app por dentro',
       'hero.meta':
@@ -45,7 +45,7 @@
       'hi.1.title': 'Consumo ultraligero',
       'hi.1.desc': 'Nativa en Rust + GPU Zero-Copy: sin navegadores ocultos ni caídas de FPS al jugar.',
       'hi.2.title': 'Hasta 120 FPS y Audio 3D',
-      'hi.2.desc': 'Vídeo nativo hasta 120 Mbps y sonido espacial inmersivo 3D / multicanal gratis.',
+      'hi.2.desc': 'Vídeo nativo hasta 100 Mbps y sonido espacial inmersivo 3D / multicanal gratis.',
       'hi.3.title': 'Cifrado y Código Abierto',
       'hi.3.desc': 'Llamadas E2EE (X25519 + ChaCha20), mensajes cifrados y 100% código auditable.',
       'hi.4.title': 'Calendario Semáforo',
@@ -58,7 +58,7 @@
       'b1.chip': 'Retransmisión de pantalla',
       'b1.title': 'Comparte tu pantalla como si estuvieran frente a tu monitor',
       'b1.desc':
-        'Elige resolución nativa (incluso monitores ultrawide <strong>3440×1440</strong>), de <strong>24 a 120 FPS</strong> y hasta <strong>120 Mbps</strong> en AV1, HEVC o H.264. Todo corre directamente dentro de tu tarjeta gráfica (<strong>Zero-Copy</strong>), sin copiar fotogramas a RAM ni restar fluidez a tus partidas.',
+        'Elige resolución nativa (incluso monitores ultrawide <strong>3440×1440</strong>), de <strong>24 a 120 FPS</strong> y hasta <strong>100 Mbps</strong> en AV1, HEVC o H.264. Todo corre directamente dentro de tu tarjeta gráfica (<strong>Zero-Copy</strong>), sin copiar fotogramas a RAM ni restar fluidez a tus partidas.',
       'b1.li1':
         '<strong>Audio espacial inmersivo multicanal:</strong> compatible con sonido estéreo de alta fidelidad y audio envolvente discreto <strong>5.1 / 7.1</strong> para videojuegos y contenido multimedia.',
       'b1.li2':
@@ -153,7 +153,7 @@
       'faq.title': 'Resolvemos tus dudas en segundos.',
       'faq.1.q': '¿Echo Chat es gratis y de código abierto de verdad?',
       'faq.1.a':
-        'Sí, es <strong>100% gratis y de código abierto</strong>. Todas las funciones —compartir pantalla en resolución nativa hasta 120 FPS y 120 Mbps, audio espacial 3D, sonido multicanal inmersivo, notas de voz hasta 48 kHz · 24 bits y calendario grupal— están disponibles sin suscripciones, y todo el código fuente puede revisarse públicamente en GitHub.',
+        'Sí, es <strong>100% gratis y de código abierto</strong>. Todas las funciones —compartir pantalla en resolución nativa hasta 120 FPS y 100 Mbps, audio espacial 3D, sonido multicanal inmersivo, notas de voz hasta 48 kHz · 24 bits y calendario grupal— están disponibles sin suscripciones, y todo el código fuente puede revisarse públicamente en GitHub.',
       'faq.2.q': '¿Por qué a veces una llamada P2P puede fallar con ciertas operadoras de Internet?',
       'faq.2.a':
         'Echo Chat conecta las llamadas y directos de forma <strong>100% directa entre ordenadores (P2P)</strong> sin servidores intermedios ni abrir puertos en tu router. En algunas compañías de Internet el router o la operadora aplica <strong>CGNAT</strong> o <strong>NAT simétrica</strong> (asignando un puerto aleatorio distinto en cada conexión), lo que puede impedir que dos usuarios se alcancen directamente. Si tu red tiene ese comportamiento, <strong>Echo Chat lo detecta automáticamente al abrirse</strong> y te avisa de inmediato para que sepas que se debe a la configuración de tu operadora y no a un fallo de la aplicación (suele resolverse activando IPv6 en el router o solicitando a tu operadora salir de CGNAT).',
@@ -205,7 +205,7 @@
       'hero.title':
         'Talk, game, and share your screen <span class="text-gradient">with zero limits or lag.</span>',
       'hero.subtitle':
-        '<strong>Echo Chat</strong> is a 100% native Rust, <strong>open-source</strong>, ultra-lightweight desktop app for Windows: <strong>encrypted</strong> messages and calls, <strong>3D spatial audio</strong>, GPU screen sharing up to <strong>120 FPS &amp; 120 Mbps</strong> with minimal PC impact, and a smart group calendar to plan hangouts in seconds.',
+        '<strong>Echo Chat</strong> is a 100% native Rust, <strong>open-source</strong>, ultra-lightweight desktop app for Windows: <strong>encrypted</strong> messages and calls, <strong>3D spatial audio</strong>, GPU screen sharing up to <strong>120 FPS &amp; 100 Mbps</strong> with minimal PC impact, and a smart group calendar to plan hangouts in seconds.',
       'hero.download_win': 'Download for Windows',
       'hero.preview': 'Explore the interface',
       'hero.meta':
@@ -218,7 +218,7 @@
       'hi.1.title': 'Ultra-lightweight footprint',
       'hi.1.desc': 'Native Rust + GPU Zero-Copy: no hidden web browsers and zero FPS drops in games.',
       'hi.2.title': 'Up to 120 FPS & 3D Audio',
-      'hi.2.desc': 'Native video up to 120 Mbps and immersive 3D / multi-channel spatial audio for free.',
+      'hi.2.desc': 'Native video up to 100 Mbps and immersive 3D / multi-channel spatial audio for free.',
       'hi.3.title': 'Encrypted & Open Source',
       'hi.3.desc': 'E2EE P2P calls (X25519 + ChaCha20), encrypted messages, and 100% auditable source code.',
       'hi.4.title': 'Traffic-Light Calendar',
@@ -231,7 +231,7 @@
       'b1.chip': 'Screen Sharing',
       'b1.title': 'Share your screen like friends are right in front of your monitor',
       'b1.desc':
-        'Pick native resolution (including ultrawide <strong>3440×1440</strong>), <strong>24 to 120 FPS</strong>, and up to <strong>120 Mbps</strong> in AV1, HEVC, or H.264. Everything runs directly inside your GPU (<strong>Zero-Copy</strong>), without copying frames through system RAM or slowing down your games.',
+        'Pick native resolution (including ultrawide <strong>3440×1440</strong>), <strong>24 to 120 FPS</strong>, and up to <strong>100 Mbps</strong> in AV1, HEVC, or H.264. Everything runs directly inside your GPU (<strong>Zero-Copy</strong>), without copying frames through system RAM or slowing down your games.',
       'b1.li1':
         '<strong>Immersive multi-channel spatial audio:</strong> supports high-fidelity stereo and discrete <strong>5.1 / 7.1</strong> surround sound for games and media.',
       'b1.li2':
@@ -326,7 +326,7 @@
       'faq.title': 'Quick answers to common questions.',
       'faq.1.q': 'Is Echo Chat really free and open source?',
       'faq.1.a':
-        'Yes—it is <strong>100% free and open source</strong>. Every feature—native-resolution 120 FPS / 120 Mbps screen sharing, 3D spatial audio, immersive multi-channel audio, studio voice notes up to 48 kHz · 24-bit, and group calendars—is available with no subscriptions, and the full source code is publicly auditable on GitHub.',
+        'Yes—it is <strong>100% free and open source</strong>. Every feature—native-resolution 120 FPS / 100 Mbps screen sharing, 3D spatial audio, immersive multi-channel audio, studio voice notes up to 48 kHz · 24-bit, and group calendars—is available with no subscriptions, and the full source code is publicly auditable on GitHub.',
       'faq.2.q': 'Why can a direct P2P call sometimes fail with certain ISPs?',
       'faq.2.a':
         'Echo Chat connects calls and screen shares <strong>100% directly peer-to-peer (P2P)</strong> with zero relay servers and zero opened router ports. Some ISPs apply <strong>CGNAT</strong> or <strong>Symmetric NAT</strong> (assigning a different random port to every outgoing connection), which can prevent two peers from reaching each other directly. If your network behaves this way, <strong>Echo Chat detects it automatically at startup</strong> and notifies you so you know it is caused by your ISP/router rather than an app bug (usually resolved by enabling IPv6 or opting out of CGNAT).',
@@ -385,7 +385,7 @@
         badge: 'AV1 · 120 FPS · Audio 5.1 / 7.1',
         alt: 'Retransmisión a pantalla completa en Echo Chat a 120 FPS en AV1 con menú superior centrado y estadísticas técnicas opacas',
         caption:
-          'Comparte pantalla en resolución nativa hasta 120 FPS y 120 Mbps sin afectar al rendimiento de tu PC, con aceleración GPU Zero-Copy y audio espacial inmersivo multicanal.',
+          'Comparte pantalla en resolución nativa hasta 120 FPS y 100 Mbps sin afectar al rendimiento de tu PC, con aceleración GPU Zero-Copy y audio espacial inmersivo multicanal.',
       },
       calendar: {
         src: './assets/screenshots/screen-calendar.png',
@@ -419,7 +419,7 @@
         badge: 'AV1 · 120 FPS · 5.1 / 7.1 Audio',
         alt: 'Fullscreen 120 FPS AV1 stream in Echo Chat with centered top HUD and opaque technical telemetry overlay',
         caption:
-          'Share your native resolution up to 120 FPS and 120 Mbps without sacrificing PC performance, powered by Zero-Copy GPU acceleration and immersive multi-channel spatial audio.',
+          'Share your native resolution up to 120 FPS and 100 Mbps without sacrificing PC performance, powered by Zero-Copy GPU acceleration and immersive multi-channel spatial audio.',
       },
       calendar: {
         src: './assets/screenshots/screen-calendar.png',

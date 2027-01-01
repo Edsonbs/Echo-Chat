@@ -1855,11 +1855,13 @@ impl MfEncoderInstance {
 
         let codec_api = mft.cast::<ICodecAPI>().ok();
         let bitrate_bps = bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS) * 1_000_000;
-        // Cap peaks at +14% above target bitrate so high-bitrate I-frames stay crisp without wild spikes
-        let max_bitrate_bps = bitrate_bps.saturating_add(bitrate_bps / 7);
-        // Tight ~200 ms VBV buffer scaled to target bitrate (handles 6 Mbps through 100 Mbps cleanly)
-        let vbv_buffer_bytes = (bitrate_bps / 40).max(256 * 1024);
-        let gop_size = (fps * 2).clamp(48, 240);
+        // Tight +10% peak ceiling and ~125 ms VBV buffer prevent NVENC/AMF from firing 2x bitrate
+        // spikes on dense foliage / high-motion scenes (e.g. ARK) that overflow home routers.
+        let max_bitrate_bps = bitrate_bps.saturating_add(bitrate_bps / 10);
+        let vbv_buffer_bytes = (bitrate_bps / 64).max(192 * 1024);
+        // Long 10-second GOP: real-time P2P uses active NACK + throttled PLI for recovery, so
+        // avoiding unnecessary 2-second periodic IDR bombs eliminates cyclic bandwidth spikes!
+        let gop_size = (fps * 10).clamp(240, 1_200);
         // 5-tier monotonic fixed-function video ASIC quality-vs-speed curve:
         // 120 FPS -> 5 (fastest), 90 FPS -> 18, 60 FPS -> 32, 30 FPS -> 58, 24 FPS -> 78 (max quality).
         // LowLatency=true & BFrames=0 ensure 3D game shaders / LookAhead / MultiPass stay OFF!
@@ -2097,23 +2099,33 @@ impl MfEncoderInstance {
         shutdown_mft_cleanly_locked(&self.mft, self.d3d_aware);
     }
 
-    /// Dynamically adjusts target bitrate (and +14% peak + 200 ms VBV) via `ICodecAPI` in-place
-    /// without destroying the hardware MFT session. Returns `Err` if the GPU driver refuses live updates.
-    #[cfg(test)]
-    fn reconfigure_bitrate_live(&mut self, new_bitrate_mbps: u32) -> Result<(), String> {
+    /// Dynamically adjusts target bitrate (and +10% peak + ~125 ms VBV) via `ICodecAPI` in-place
+    /// without destroying the hardware MFT session or forcing a disruptive IDR keyframe.
+    fn set_bitrate_live_in_place(
+        &mut self,
+        new_bitrate_mbps: u32,
+        force_idr: bool,
+    ) -> Result<(), String> {
         let Some(ref api) = self.codec_api else {
             return Err("ICodecAPI no disponible para ajuste en caliente".to_owned());
         };
         let clamped = new_bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS);
         let bitrate_bps = clamped * 1_000_000;
-        let max_bitrate_bps = bitrate_bps.saturating_add(bitrate_bps / 7);
-        let vbv_buffer_bytes = (bitrate_bps / 40).max(256 * 1024);
+        let max_bitrate_bps = bitrate_bps.saturating_add(bitrate_bps / 10);
+        let vbv_buffer_bytes = (bitrate_bps / 64).max(192 * 1024);
 
         set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps)?;
         let _ = set_codec_u32(api, &CODECAPI_AVEncCommonMaxBitRate, max_bitrate_bps);
         let _ = set_codec_u32(api, &CODECAPI_AVEncCommonBufferSize, vbv_buffer_bytes);
-        self.force_keyframe_next = true;
+        if force_idr {
+            self.force_keyframe_next = true;
+        }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn reconfigure_bitrate_live(&mut self, new_bitrate_mbps: u32) -> Result<(), String> {
+        self.set_bitrate_live_in_place(new_bitrate_mbps, true)
     }
 
     /// Drains ALL immediately queued async MFT events (`METransformNeedInput` and `METransformHaveOutput`).
@@ -2201,7 +2213,8 @@ impl MfEncoderInstance {
         nv12_tex: &ID3D11Texture2D,
         out_packets: &mut Vec<HwEncodedPacket>,
     ) -> Result<(), String> {
-        let periodic_idr = self.frame_idx % u64::from(self.fps * 2) == 0;
+        let periodic_idr =
+            self.frame_idx > 0 && self.frame_idx % u64::from(self.fps.max(1) * 10) == 0;
         if self.force_keyframe_next || periodic_idr {
             if let Some(ref api) = self.codec_api {
                 let _ = set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
@@ -2662,6 +2675,16 @@ impl WinHwScreenPipeline {
             .as_ref()
             .map_or(VideoCodecId::H264, |e| e.codec);
         self.reconfigure_encoder_in_place(self.target_w, self.target_h, self.fps, clamped, cur_codec)
+    }
+
+    /// Lightweight in-place `ICodecAPI` bitrate adjustment (zero MFT rebuild, zero forced IDR)
+    /// used by automatic P2P congestion control to ease encoder output during transient link saturation.
+    pub fn set_live_bitrate_fast(&mut self, new_bitrate_mbps: u32) -> Result<(), String> {
+        let clamped = new_bitrate_mbps.clamp(2, MAX_STREAM_BITRATE_MBPS);
+        if let Some(ref mut enc) = self.encoder {
+            enc.set_bitrate_live_in_place(clamped, false)?;
+        }
+        Ok(())
     }
 
     /// Safely fences the GPU, shuts down the active MFT FIRST (`Drain` + `EndStreaming` +

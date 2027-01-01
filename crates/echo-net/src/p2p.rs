@@ -5,9 +5,9 @@
 //! - 16 MB/8 MB OS socket buffers, leaky-bucket pacing, sliding-window reassembly, NACK + PLI,
 //!   and End-to-End Encryption (**X25519 ECDH + ChaCha20-Poly1305 AEAD**).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -48,8 +48,8 @@ pub const PKT_AUDIO_ADPCM: u8 = 0x0B;
 const MAX_VIDEO_CHUNK_BYTES: usize = 1_200;
 /// Maximum unencrypted audio bytes per UDP datagram (strictly MTU-safe).
 const MAX_AUDIO_DATAGRAM_BYTES: usize = 1_200;
-/// Direct UDP route is considered healthy while verified RX packets arrive within this window.
-const UDP_HEALTHY_TIMEOUT: Duration = Duration::from_secs(6);
+/// Direct UDP route is considered healthy while verified RX packets arrive within this window (ms).
+const UDP_HEALTHY_TIMEOUT_MS: u64 = 6_000;
 /// Delay before launching Tailscale-style Birthday-Paradox multi-port spray for unverified NAT peers.
 const BIRTHDAY_SPRAY_DELAY: Duration = Duration::from_millis(900);
 /// Maximum duration of a Symmetric-NAT multi-socket Birthday-Paradox burst before auto-cleanup.
@@ -64,8 +64,18 @@ const BIRTHDAY_SPRAY_PORTS_PER_ROUND: usize = 192;
 const UDP_RECV_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// Target OS UDP send socket buffer (8 MB — absorbs 50–100 Mbps IDR bursts cleanly).
 const UDP_SEND_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-/// PLI cooldown so the broadcaster's hardware encoder is never flooded by repeated IDR requests.
-const PLI_COOLDOWN: Duration = Duration::from_millis(500);
+/// Viewer-side PLI cooldown so the broadcaster's hardware encoder is never flooded by repeated IDR requests.
+const PLI_COOLDOWN: Duration = Duration::from_millis(850);
+/// Broadcaster-side minimum interval between forced IDR keyframes (prevents NACK/PLI 200 Mbps IDR storms!).
+const BROADCASTER_PLI_COOLDOWN_MS: u64 = 1_200;
+/// Number of recent transmitted screen frames retained for fast NACK retransmission (~300 ms @ 120 FPS).
+const TX_SCREEN_CACHE_FRAMES: usize = 36;
+/// Per-chunk NACK retransmission cooldown (ms) preventing duplicate resends before RTT elapses.
+const NACK_CHUNK_RESEND_COOLDOWN_MS: u64 = 40;
+/// Rolling peak telemetry window in seconds (so peak stays current and reflects bitrate changes cleanly).
+const TELEMETRY_PEAK_WINDOW_SECS: usize = 15;
+/// Maximum token-bucket burst credit on `echo-p2p-vtx` (~900 µs -> ~11 KB @ 100 Mbps; keeps router FIFO clear for voice!).
+const PACER_MAX_BURST_LEAD: Duration = Duration::from_micros(900);
 /// Maximum missing chunk indices packed into a single NACK datagram.
 const MAX_NACK_CHUNKS_PER_REQ: usize = 16;
 
@@ -257,7 +267,9 @@ struct PeerTxState {
     /// Updated whenever a fresh `P2pOffer` arrives for an unhealthy peer so fast-punching & audio
     /// candidate probing re-arm automatically if a peer joined late or their NAT port rotated.
     last_reoffer_at: Instant,
-    last_udp_rx_at: Option<Instant>,
+    /// Lock-free monotonic milliseconds since `session_epoch + 1` of the latest verified UDP RX
+    /// packet (`0` = never received). Eliminates periodic `peers_tx.write()` stalls on active calls!
+    last_udp_rx_ms: Arc<AtomicU64>,
     /// Deterministic PRNG seed for Birthday-Paradox spray rounds.
     spray_seed: u64,
     /// Number of Birthday-Paradox spray rounds executed for this peer.
@@ -267,11 +279,13 @@ struct PeerTxState {
 }
 
 impl PeerTxState {
-    fn is_udp_healthy(&self) -> bool {
-        self.verified_addr.is_some()
-            && self
-                .last_udp_rx_at
-                .is_some_and(|t| t.elapsed() < UDP_HEALTHY_TIMEOUT)
+    #[inline]
+    fn is_udp_healthy(&self, now_ms: u64) -> bool {
+        if self.verified_addr.is_none() {
+            return false;
+        }
+        let last = self.last_udp_rx_ms.load(Ordering::Relaxed);
+        last > 0 && now_ms.saturating_sub(last) < UDP_HEALTHY_TIMEOUT_MS
     }
 }
 
@@ -298,16 +312,21 @@ struct InFlightFrame {
 /// Result of pushing one UDP chunk into `SlidingFrameReassembler`.
 struct ReassemblyStep {
     complete_frame: Option<Vec<u8>>,
+    /// Any subsequent P-frames that arrived cleanly while waiting for an older frame's NACK,
+    /// flushed in strict sequential order the instant the NACK completes!
+    extra_complete_frames: Vec<Vec<u8>>,
     needs_pli: bool,
     nack_request: Option<(u32, Vec<u16>)>,
     lost_chunks_delta: u64,
 }
 
 /// Multi-slot sliding-window UDP frame reassembler tolerant to packet reordering across
-/// consecutive frames, with active NACK fast-retransmission detection & PLI IDR keyframe gating.
+/// consecutive frames, with real in-flight NACK holding buffers & PLI IDR keyframe gating.
 struct SlidingFrameReassembler {
     inter_frame_gated: bool,
     frames: BTreeMap<u32, InFlightFrame>,
+    /// Completed future P-frames held briefly while an older incomplete frame awaits its NACK RTT.
+    completed_frames: BTreeMap<u32, Vec<u8>>,
     last_emitted_id: Option<u32>,
     awaiting_keyframe: bool,
 }
@@ -317,6 +336,7 @@ impl SlidingFrameReassembler {
         Self {
             inter_frame_gated,
             frames: BTreeMap::new(),
+            completed_frames: BTreeMap::new(),
             last_emitted_id: None,
             awaiting_keyframe: inter_frame_gated,
         }
@@ -324,10 +344,23 @@ impl SlidingFrameReassembler {
 
     fn reset_wait_for_keyframe(&mut self) {
         self.frames.clear();
+        self.completed_frames.clear();
         self.last_emitted_id = None;
         self.awaiting_keyframe = self.inter_frame_gated;
     }
 
+    fn drain_consecutive_completed(&mut self, just_emitted_id: u32) -> Vec<Vec<u8>> {
+        let mut extra = Vec::new();
+        let mut expected = just_emitted_id.wrapping_add(1);
+        while let Some(next_bytes) = self.completed_frames.remove(&expected) {
+            self.last_emitted_id = Some(expected);
+            extra.push(next_bytes);
+            expected = expected.wrapping_add(1);
+        }
+        extra
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn push_chunk(
         &mut self,
         frame_id: u32,
@@ -337,6 +370,7 @@ impl SlidingFrameReassembler {
     ) -> ReassemblyStep {
         let empty = ReassemblyStep {
             complete_frame: None,
+            extra_complete_frames: Vec::new(),
             needs_pli: false,
             nack_request: None,
             lost_chunks_delta: 0,
@@ -345,20 +379,23 @@ impl SlidingFrameReassembler {
             return empty;
         }
 
-        // Ignore stale frames already emitted
+        // Ignore stale frames already emitted or already completed & held in order
         if let Some(last) = self.last_emitted_id {
             if frame_id <= last && last.wrapping_sub(frame_id) < 10_000 {
                 return empty;
             }
+        }
+        if self.completed_frames.contains_key(&frame_id) {
+            return empty;
         }
 
         let now = Instant::now();
         let mut dropped_incomplete = false;
         let mut lost_chunks_delta = 0_u64;
 
-        // Evict stale incomplete frames (> 140 ms old or > 8 frames behind incoming frame_id;
-        // gives NACK ~2-3 RTTs at 120 FPS to recover lost chunks cleanly before falling back to PLI!)
-        let stale_cutoff = frame_id.saturating_sub(8);
+        // Evict stale incomplete frames (> 140 ms old or > 18 frames behind incoming frame_id;
+        // gives NACK 2-3 real Internet RTTs even at 120 FPS before falling back to a single PLI!)
+        let stale_cutoff = frame_id.saturating_sub(18);
         let stale_ids: Vec<u32> = self
             .frames
             .iter()
@@ -375,8 +412,8 @@ impl SlidingFrameReassembler {
             }
         }
 
-        // Keep map bounded to at most 10 in-flight frames (essential for 120 FPS multi-stream NACK!)
-        while self.frames.len() >= 10 && !self.frames.contains_key(&frame_id) {
+        // Keep in-flight map bounded to at most 18 frames (~150 ms @ 120 FPS)
+        while self.frames.len() >= 18 && !self.frames.contains_key(&frame_id) {
             if let Some(oldest_key) = self.frames.keys().next().copied() {
                 if let Some(evicted) = self.frames.remove(&oldest_key) {
                     lost_chunks_delta +=
@@ -400,6 +437,7 @@ impl SlidingFrameReassembler {
         if entry.total_chunks != total {
             return ReassemblyStep {
                 complete_frame: None,
+                extra_complete_frames: Vec::new(),
                 needs_pli: dropped_incomplete && self.inter_frame_gated,
                 nack_request: None,
                 lost_chunks_delta,
@@ -417,6 +455,7 @@ impl SlidingFrameReassembler {
 
         if dropped_incomplete && self.inter_frame_gated {
             self.awaiting_keyframe = true;
+            self.completed_frames.clear();
         }
 
         if entry.received_count == entry.total_chunks {
@@ -431,12 +470,10 @@ impl SlidingFrameReassembler {
                     full.extend_from_slice(&part);
                 }
 
-                // Check whether any older incomplete frame is still waiting for NACK recovery
-                let has_older_incomplete = self.frames.keys().any(|&fid| fid < frame_id);
                 let is_kf = is_wire_video_keyframe(&full);
 
                 if is_kf {
-                    // Clean IDR keyframe overrides any older incomplete frames immediately!
+                    // Clean IDR keyframe overrides any older incomplete or held frames immediately!
                     let older_ids: Vec<u32> = self
                         .frames
                         .keys()
@@ -449,65 +486,137 @@ impl SlidingFrameReassembler {
                                 u64::from(ev.total_chunks.saturating_sub(ev.received_count));
                         }
                     }
+                    self.completed_frames.retain(|&fid, _| fid > frame_id);
                     self.awaiting_keyframe = false;
                     self.last_emitted_id = Some(frame_id);
+                    let extra_complete_frames = self.drain_consecutive_completed(frame_id);
                     return ReassemblyStep {
                         complete_frame: Some(full),
+                        extra_complete_frames,
                         needs_pli: false,
                         nack_request: None,
                         lost_chunks_delta,
                     };
                 }
 
-                // Drop any older incomplete frames strictly preceding this P-frame
-                let older_ids: Vec<u32> = self
-                    .frames
-                    .keys()
-                    .copied()
-                    .filter(|&fid| fid < frame_id)
-                    .collect();
-                for oid in older_ids {
-                    if let Some(ev) = self.frames.remove(&oid) {
-                        lost_chunks_delta +=
-                            u64::from(ev.total_chunks.saturating_sub(ev.received_count));
-                        dropped_incomplete = true;
+                if !self.inter_frame_gated {
+                    let older_ids: Vec<u32> = self
+                        .frames
+                        .keys()
+                        .copied()
+                        .filter(|&fid| fid < frame_id)
+                        .collect();
+                    for oid in older_ids {
+                        if let Some(ev) = self.frames.remove(&oid) {
+                            lost_chunks_delta +=
+                                u64::from(ev.total_chunks.saturating_sub(ev.received_count));
+                        }
                     }
-                }
-
-                let has_gap = self
-                    .last_emitted_id
-                    .is_some_and(|last| frame_id != last.wrapping_add(1));
-
-                if self.inter_frame_gated
-                    && (self.awaiting_keyframe || has_gap || dropped_incomplete || has_older_incomplete)
-                {
-                    self.awaiting_keyframe = true;
                     self.last_emitted_id = Some(frame_id);
                     return ReassemblyStep {
-                        complete_frame: None,
-                        needs_pli: true,
+                        complete_frame: Some(full),
+                        extra_complete_frames: Vec::new(),
+                        needs_pli: false,
                         nack_request: None,
                         lost_chunks_delta,
                     };
                 }
 
-                self.last_emitted_id = Some(frame_id);
-                return ReassemblyStep {
-                    complete_frame: Some(full),
-                    needs_pli: false,
-                    nack_request: None,
-                    lost_chunks_delta,
-                };
+                // Inter-frame gated stream (screen share P-frame):
+                // If an older incomplete frame is actively recovering via NACK, HOLD this completed
+                // P-frame cleanly instead of destroying the older frame before its NACK RTT finishes!
+                let has_older_incomplete = self.frames.keys().any(|&fid| fid < frame_id);
+                if has_older_incomplete && !self.awaiting_keyframe && !dropped_incomplete {
+                    if self.completed_frames.len() < 24 {
+                        self.completed_frames.insert(frame_id, full);
+                    } else {
+                        // Recovery window overflowed -> fall back to clean IDR
+                        let older_ids: Vec<u32> = self
+                            .frames
+                            .keys()
+                            .copied()
+                            .filter(|&fid| fid < frame_id)
+                            .collect();
+                        for oid in older_ids {
+                            if let Some(ev) = self.frames.remove(&oid) {
+                                lost_chunks_delta +=
+                                    u64::from(ev.total_chunks.saturating_sub(ev.received_count));
+                            }
+                        }
+                        self.completed_frames.clear();
+                        self.awaiting_keyframe = true;
+                        self.last_emitted_id = Some(frame_id);
+                        return ReassemblyStep {
+                            complete_frame: None,
+                            extra_complete_frames: Vec::new(),
+                            needs_pli: true,
+                            nack_request: None,
+                            lost_chunks_delta,
+                        };
+                    }
+                } else {
+                    let has_gap = self
+                        .last_emitted_id
+                        .is_some_and(|last| frame_id != last.wrapping_add(1));
+
+                    if self.awaiting_keyframe || has_gap || dropped_incomplete {
+                        let older_ids: Vec<u32> = self
+                            .frames
+                            .keys()
+                            .copied()
+                            .filter(|&fid| fid < frame_id)
+                            .collect();
+                        for oid in older_ids {
+                            if let Some(ev) = self.frames.remove(&oid) {
+                                lost_chunks_delta +=
+                                    u64::from(ev.total_chunks.saturating_sub(ev.received_count));
+                            }
+                        }
+                        self.completed_frames.clear();
+                        self.awaiting_keyframe = true;
+                        self.last_emitted_id = Some(frame_id);
+                        return ReassemblyStep {
+                            complete_frame: None,
+                            extra_complete_frames: Vec::new(),
+                            needs_pli: true,
+                            nack_request: None,
+                            lost_chunks_delta,
+                        };
+                    }
+
+                    // Exact sequential frame completed (possibly right after a NACK chunk arrived!):
+                    // emit it plus every consecutive held P-frame in exact decode order!
+                    self.last_emitted_id = Some(frame_id);
+                    let extra_complete_frames = self.drain_consecutive_completed(frame_id);
+                    return ReassemblyStep {
+                        complete_frame: Some(full),
+                        extra_complete_frames,
+                        needs_pli: false,
+                        nack_request: None,
+                        lost_chunks_delta,
+                    };
+                }
             }
         }
 
         // Active NACK fast-retransmission probe for screen-share streams:
-        // 1) If an older frame (< frame_id) is still missing <= 16 chunks, NACK its missing chunks!
+        // 1) If an older frame (< frame_id) is still missing chunks, NACK its missing chunks!
         // 2) Or if the current frame has a hole at least 2 chunks behind `highest_chunk_seen`, NACK it!
+        // 3) While `awaiting_keyframe == true`, NEVER waste bandwidth NACKing definite throwaway P-frames!
         let mut nack_request: Option<(u32, Vec<u16>)> = None;
         if self.inter_frame_gated {
             // Prioritize oldest incomplete frame first
             for (&fid, f) in &mut self.frames {
+                if self.awaiting_keyframe {
+                    let definitely_p_frame = f
+                        .chunks
+                        .first()
+                        .and_then(|c| c.as_deref())
+                        .is_some_and(is_definitely_wire_p_frame);
+                    if definitely_p_frame {
+                        continue;
+                    }
+                }
                 let can_nack = f
                     .last_nack_at
                     .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(22));
@@ -543,6 +652,7 @@ impl SlidingFrameReassembler {
         let needs_pli = self.inter_frame_gated && (dropped_incomplete || self.awaiting_keyframe);
         ReassemblyStep {
             complete_frame: None,
+            extra_complete_frames: Vec::new(),
             needs_pli,
             nack_request,
             lost_chunks_delta,
@@ -551,11 +661,17 @@ impl SlidingFrameReassembler {
 }
 
 /// Checks our compact 7-byte Echo video header (`0xEC`, `codec`, `flags`, ...) or JPEG SOI (`0xFF 0xD8`).
-fn is_wire_video_keyframe(bytes: &[u8]) -> bool {
+const fn is_wire_video_keyframe(bytes: &[u8]) -> bool {
     if bytes.len() >= 8 && bytes[0] == 0xEC {
         return (bytes[2] & 1) != 0;
     }
     bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8
+}
+
+/// Returns `true` only when chunk #0 definitely carries our Echo video wire header (`0xEC`)
+/// with the keyframe bit cleared (`(flags & 1) == 0`), avoiding false positives on short chunks.
+const fn is_definitely_wire_p_frame(bytes: &[u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xEC && (bytes[2] & 1) == 0
 }
 
 fn create_high_throughput_udp_socket() -> Result<UdpSocket, String> {
@@ -597,13 +713,19 @@ const fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
         && (seg0 & 0xFE00) != 0xFC00 // not ULA fc00::/7
 }
 
-/// Rolling 1-second bitrate & packet-loss telemetry accumulator.
+/// Rolling 1-second bitrate, 15-second sliding peak, packet-loss, and voice-first AIMD congestion state.
 struct TelemetryState {
     window_start: Instant,
     tx_bytes_window: u64,
     rx_bytes_window: u64,
     rx_chunks_ok_window: u64,
     rx_chunks_lost_window: u64,
+    tx_nack_chunks_window: u64,
+    tx_plis_window: u64,
+    pli_secs_streak: u32,
+    clean_secs_streak: u32,
+    tx_recent_mbps: VecDeque<f32>,
+    rx_recent_mbps: VecDeque<f32>,
     snapshot: P2pScreenTelemetry,
 }
 
@@ -615,44 +737,197 @@ impl Default for TelemetryState {
             rx_bytes_window: 0,
             rx_chunks_ok_window: 0,
             rx_chunks_lost_window: 0,
+            tx_nack_chunks_window: 0,
+            tx_plis_window: 0,
+            pli_secs_streak: 0,
+            clean_secs_streak: 0,
+            tx_recent_mbps: VecDeque::with_capacity(TELEMETRY_PEAK_WINDOW_SECS + 1),
+            rx_recent_mbps: VecDeque::with_capacity(TELEMETRY_PEAK_WINDOW_SECS + 1),
             snapshot: P2pScreenTelemetry::default(),
         }
     }
 }
 
 impl TelemetryState {
-    fn maybe_roll_window(&mut self) {
+    fn reset_peaks(&mut self) {
+        self.tx_recent_mbps.clear();
+        self.rx_recent_mbps.clear();
+        self.pli_secs_streak = 0;
+        self.clean_secs_streak = 0;
+        self.snapshot.tx_peak_bitrate_mbps = self.snapshot.tx_bitrate_mbps;
+        self.snapshot.rx_peak_bitrate_mbps = self.snapshot.rx_bitrate_mbps;
+    }
+
+    fn maybe_roll_window(&mut self, congestion_scale_permille: Option<&AtomicU32>) {
         let elapsed = self.window_start.elapsed().as_secs_f32();
         if elapsed >= 1.0 {
+            #[allow(clippy::cast_precision_loss)]
             let tx_mbps = (self.tx_bytes_window as f32 * 8.0) / (elapsed * 1_000_000.0);
+            #[allow(clippy::cast_precision_loss)]
             let rx_mbps = (self.rx_bytes_window as f32 * 8.0) / (elapsed * 1_000_000.0);
             self.snapshot.tx_bitrate_mbps = tx_mbps;
-            if tx_mbps > self.snapshot.tx_peak_bitrate_mbps {
-                self.snapshot.tx_peak_bitrate_mbps = tx_mbps;
+            if self.tx_recent_mbps.len() >= TELEMETRY_PEAK_WINDOW_SECS {
+                let _ = self.tx_recent_mbps.pop_front();
             }
+            self.tx_recent_mbps.push_back(tx_mbps);
+            self.snapshot.tx_peak_bitrate_mbps = self
+                .tx_recent_mbps
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+
             self.snapshot.rx_bitrate_mbps = rx_mbps;
-            if rx_mbps > self.snapshot.rx_peak_bitrate_mbps {
-                self.snapshot.rx_peak_bitrate_mbps = rx_mbps;
+            if self.rx_recent_mbps.len() >= TELEMETRY_PEAK_WINDOW_SECS {
+                let _ = self.rx_recent_mbps.pop_front();
             }
+            self.rx_recent_mbps.push_back(rx_mbps);
+            self.snapshot.rx_peak_bitrate_mbps = self
+                .rx_recent_mbps
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+
             let total_chunks = self.rx_chunks_ok_window + self.rx_chunks_lost_window;
             self.snapshot.packet_loss_pct = if total_chunks > 0 {
-                ((self.rx_chunks_lost_window as f32 / total_chunks as f32) * 100.0).clamp(0.0, 100.0)
+                #[allow(clippy::cast_precision_loss)]
+                let pct = (self.rx_chunks_lost_window as f32 / total_chunks as f32) * 100.0;
+                pct.clamp(0.0, 100.0)
             } else {
                 0.0
             };
+
+            // Voice-first AIMD congestion control on the broadcaster:
+            // If sustained packet loss (repeated PLIs, consecutive PLI seconds, or heavy NACK
+            // retransmits) hits the link, ease pacing & encoder ceiling immediately so home
+            // routers NEVER tail-drop voice!
+            if let Some(scale_atom) = congestion_scale_permille {
+                if self.tx_bytes_window > 0 {
+                    if self.tx_plis_window >= 1 {
+                        self.pli_secs_streak = self.pli_secs_streak.saturating_add(1);
+                    } else {
+                        self.pli_secs_streak = 0;
+                    }
+                    if self.tx_plis_window >= 2
+                        || self.pli_secs_streak >= 2
+                        || self.tx_nack_chunks_window >= 24
+                    {
+                        let cur = scale_atom.load(Ordering::Relaxed).clamp(150, 1_000);
+                        let next = (cur.saturating_mul(80) / 100).max(150);
+                        scale_atom.store(next, Ordering::Relaxed);
+                        self.clean_secs_streak = 0;
+                        self.pli_secs_streak = 0;
+                    } else if self.tx_plis_window == 0 && self.tx_nack_chunks_window <= 2 {
+                        self.clean_secs_streak = self.clean_secs_streak.saturating_add(1);
+                        if self.clean_secs_streak >= 4 && self.clean_secs_streak % 2 == 0 {
+                            let cur = scale_atom.load(Ordering::Relaxed).clamp(150, 1_000);
+                            if cur < 1_000 {
+                                scale_atom.store((cur + 50).min(1_000), Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        self.clean_secs_streak = 0;
+                    }
+                }
+            }
+
             self.tx_bytes_window = 0;
             self.rx_bytes_window = 0;
             self.rx_chunks_ok_window = 0;
             self.rx_chunks_lost_window = 0;
+            self.tx_nack_chunks_window = 0;
+            self.tx_plis_window = 0;
             self.window_start = Instant::now();
         }
     }
+}
+
+/// Cross-frame Token-Bucket UDP pacer owned by `echo-p2p-vtx`.
+///
+/// Guarantees video frames (including massive ARK IDR keyframes) NEVER blast multi-gigabit
+/// micro-bursts into home router FIFO queues — keeping voice latency flat and loss at 0%!
+struct TokenBucketPacer {
+    next_send_at: Instant,
+}
+
+impl TokenBucketPacer {
+    fn new() -> Self {
+        Self {
+            next_send_at: Instant::now(),
+        }
+    }
+
+    fn compute_chunk_interval_ns(datagram_bytes: usize, wire_cap_mbps: f64) -> u64 {
+        let clamped_mbps = wire_cap_mbps.clamp(6.0, 690.0);
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let ns = ((datagram_bytes.max(64) as f64) * 8_000.0 / clamped_mbps).round() as u64;
+        ns.max(1_000)
+    }
+
+    fn effective_wire_cap_mbps(
+        target_mbps: u32,
+        congestion_permille: u32,
+        peer_count: usize,
+    ) -> f64 {
+        let peers = u32::try_from(peer_count).unwrap_or(1).clamp(1, 8);
+        let eff_mbps = (f64::from(target_mbps.clamp(2, 100))
+            * (f64::from(congestion_permille.clamp(150, 1_000)) / 1_000.0))
+            .max(4.0);
+        (eff_mbps * 1.15 * f64::from(peers)).clamp(6.0, 690.0)
+    }
+
+    fn pace_datagram(
+        &mut self,
+        datagram_bytes: usize,
+        target_mbps: u32,
+        congestion_permille: u32,
+        peer_count: usize,
+    ) {
+        let wire_cap_mbps =
+            Self::effective_wire_cap_mbps(target_mbps, congestion_permille, peer_count);
+
+        let now = Instant::now();
+        if let Some(floor) = now.checked_sub(PACER_MAX_BURST_LEAD) {
+            if self.next_send_at < floor {
+                self.next_send_at = floor;
+            }
+        }
+        if self.next_send_at > now {
+            let rem = self.next_send_at.saturating_duration_since(now);
+            if rem >= Duration::from_millis(2) {
+                std::thread::sleep(rem.saturating_sub(Duration::from_millis(1)));
+            }
+            while Instant::now() < self.next_send_at {
+                std::thread::yield_now();
+            }
+        }
+        let step_ns = Self::compute_chunk_interval_ns(datagram_bytes, wire_cap_mbps);
+        self.next_send_at += Duration::from_nanos(step_ns);
+    }
+}
+
+/// Work items serialized through `echo-p2p-vtx` so BOTH video frames and NACK retransmissions
+/// obey the exact same voice-protecting Token-Bucket pacer without ever blocking `echo-p2p-rx`!
+enum VideoTxJob {
+    Frame {
+        is_screen: bool,
+        frame_bytes: Vec<u8>,
+    },
+    NackResend {
+        requester_uid: String,
+        frame_id: u32,
+        chunk_indices: Vec<u16>,
+    },
 }
 
 /// Cached transmitted screen-share frame chunks for instant NACK fast retransmission.
 struct CachedTxFrame {
     total_chunks: u16,
     chunks: Vec<Vec<u8>>,
+    last_resent_ms: Vec<u64>,
 }
 
 /// Active 100% Direct Peer-to-Peer UDP media transport session
@@ -676,11 +951,21 @@ pub struct P2pMediaSession {
     peers_tx: Arc<RwLock<HashMap<String, PeerTxState>>>,
     /// RX peer decryption & reassembly state (owned primarily by `echo-p2p-rx`).
     peers_rx: Arc<Mutex<HashMap<String, PeerRxState>>>,
-    /// Ring cache of the last 10 sent screen-share frames for instant NACK chunk retransmission.
+    /// Ring cache of the last 36 sent screen-share frames for instant NACK chunk retransmission.
     tx_screen_cache: Arc<Mutex<BTreeMap<u32, CachedTxFrame>>>,
-    /// Dedicated bounded async video TX queue (`echo-p2p-vtx`) so leaky-bucket UDP chunk pacing
-    /// NEVER blocks the 120 FPS hardware capture/encode thread.
-    video_tx_queue: Mutex<Option<SyncSender<(bool, Vec<u8>)>>>,
+    /// Dedicated bounded async video & NACK TX queue (`echo-p2p-vtx`) obeying Token-Bucket pacing
+    /// so video bursts NEVER block 120 FPS capture OR starve call voice packets!
+    video_tx_queue: Mutex<Option<SyncSender<VideoTxJob>>>,
+    /// User-configured screen-share target bitrate in Mbps (`2..=100`) for Token-Bucket pacing.
+    target_screen_bitrate_mbps: AtomicU32,
+    /// Adaptive AIMD congestion scale in permille (`150..=1000`, where `1000` = 100% target bitrate).
+    congestion_scale_permille: AtomicU32,
+    /// Monotonic epoch anchoring lock-free millisecond timestamps (`last_udp_rx_ms`, `last_broadcaster_pli_ms`).
+    session_epoch: Instant,
+    /// Lock-free monotonic ms of the last forced local IDR keyframe (broadcaster PLI cooldown).
+    last_broadcaster_pli_ms: AtomicU64,
+    /// Set when `video_tx_queue` drops a P-frame under congestion so dependent P-frames are skipped until next IDR.
+    vtx_drop_needs_idr: AtomicBool,
     /// Remote peer user IDs currently watching OUR local screen share -> their hardware decoder capability mask.
     screen_watchers: Arc<Mutex<HashMap<String, u8>>>,
     /// Remote broadcaster user IDs whose screen share WE are currently watching (re-synced via keepalive).
@@ -754,7 +1039,7 @@ impl P2pMediaSession {
             "Initialized 100% Strict Direct P2P UDP media transport (IPv4 + IPv6, 0 open router ports, 0 bytes on server)"
         );
 
-        let (vtx_tx, vtx_rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(6);
+        let (vtx_tx, vtx_rx) = mpsc::sync_channel::<VideoTxJob>(24);
 
         let session = Arc::new(Self {
             socket: Arc::new(socket),
@@ -769,6 +1054,11 @@ impl P2pMediaSession {
             peers_rx: Arc::new(Mutex::new(HashMap::new())),
             tx_screen_cache: Arc::new(Mutex::new(BTreeMap::new())),
             video_tx_queue: Mutex::new(Some(vtx_tx)),
+            target_screen_bitrate_mbps: AtomicU32::new(25),
+            congestion_scale_permille: AtomicU32::new(1_000),
+            session_epoch: Instant::now(),
+            last_broadcaster_pli_ms: AtomicU64::new(0),
+            vtx_drop_needs_idr: AtomicBool::new(false),
             screen_watchers: Arc::new(Mutex::new(HashMap::new())),
             watching_broadcasters: Arc::new(Mutex::new(HashSet::new())),
             local_decoder_caps: AtomicU8::new(0x01),
@@ -801,16 +1091,109 @@ impl P2pMediaSession {
         std::thread::Builder::new()
             .name("echo-p2p-vtx".to_owned())
             .spawn(move || {
-                while let Ok((is_screen, frame_bytes)) = vtx_rx.recv() {
+                let mut pacer = TokenBucketPacer::new();
+                while let Ok(job) = vtx_rx.recv() {
                     if !tx_session.running.load(Ordering::Relaxed) {
                         break;
                     }
-                    tx_session.send_video_frame_paced(is_screen, &frame_bytes);
+                    match job {
+                        VideoTxJob::Frame {
+                            is_screen,
+                            frame_bytes,
+                        } => {
+                            tx_session.send_video_frame_paced(is_screen, &frame_bytes, &mut pacer);
+                        }
+                        VideoTxJob::NackResend {
+                            requester_uid,
+                            frame_id,
+                            chunk_indices,
+                        } => {
+                            if tx_session.handle_incoming_nack_paced(
+                                &requester_uid,
+                                frame_id,
+                                &chunk_indices,
+                                &mut pacer,
+                            ) {
+                                let _ = tx_session.trigger_broadcaster_pli(false);
+                            }
+                        }
+                    }
                 }
             })
             .map_err(|e| format!("No se pudo iniciar hilo transmisor de vídeo P2P: {e}"))?;
 
         Ok(session)
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        #[allow(clippy::cast_possible_truncation)]
+        let elapsed = self.session_epoch.elapsed().as_millis() as u64;
+        elapsed.saturating_add(1)
+    }
+
+    /// Updates the configured screen-share bitrate ceiling (Mbps) for cross-frame Token-Bucket
+    /// pacing, resets AIMD congestion backoff to 100%, and clears stale peak telemetry.
+    pub fn set_screen_bitrate_mbps(&self, bitrate_mbps: u32) {
+        let clamped = bitrate_mbps.clamp(2, 100);
+        self.target_screen_bitrate_mbps
+            .store(clamped, Ordering::Relaxed);
+        self.congestion_scale_permille
+            .store(1_000, Ordering::Relaxed);
+        self.reset_screen_telemetry_peaks();
+    }
+
+    /// Returns the live congestion-adapted screen-share bitrate (Mbps) for the hardware encoder,
+    /// smoothly backing off during sustained router/ISP loss so voice calls never cut out.
+    #[must_use]
+    pub fn effective_screen_bitrate_mbps(&self, configured_mbps: u32) -> u32 {
+        let cfg = configured_mbps.clamp(2, 100);
+        let scale = self
+            .congestion_scale_permille
+            .load(Ordering::Relaxed)
+            .clamp(150, 1_000);
+        let scaled = (u64::from(cfg) * u64::from(scale)) / 1_000;
+        let floor = 4_u32.min(cfg);
+        #[allow(clippy::cast_possible_truncation)]
+        let scaled_u32 = scaled as u32;
+        scaled_u32.clamp(floor, cfg)
+    }
+
+    /// Resets rolling peak TX/RX bitrate telemetry (e.g. when switching bitrate or reopening a stream).
+    pub fn reset_screen_telemetry_peaks(&self) {
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.reset_peaks();
+        }
+    }
+
+    /// Fires the local broadcaster's IDR keyframe callback (`screen_pli_sink`), strictly honoring
+    /// [`BROADCASTER_PLI_COOLDOWN_MS`] unless `force_immediate` is `true` (new watcher join).
+    ///
+    /// Returns `(fired, handled_by_sink)` so callers avoid double-firing or bypassing cooldown.
+    fn trigger_broadcaster_pli(&self, force_immediate: bool) -> (bool, bool) {
+        let now = self.now_ms();
+        if force_immediate {
+            self.last_broadcaster_pli_ms.store(now, Ordering::Relaxed);
+        } else {
+            let prev = self.last_broadcaster_pli_ms.load(Ordering::Relaxed);
+            if prev > 0 && now.saturating_sub(prev) < BROADCASTER_PLI_COOLDOWN_MS {
+                return (false, false);
+            }
+            if self
+                .last_broadcaster_pli_ms
+                .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                return (false, false);
+            }
+        }
+        let handled = self.screen_pli_sink.read().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|sink| {
+                sink();
+                true
+            })
+        });
+        (true, handled)
     }
 
     /// Human-readable local NAT / P2P capability badge for "Estadísticas técnicas".
@@ -830,7 +1213,7 @@ impl P2pMediaSession {
         let Ok(mut g) = self.telemetry.lock() else {
             return P2pScreenTelemetry::default();
         };
-        g.maybe_roll_window();
+        g.maybe_roll_window(Some(&self.congestion_scale_permille));
         g.snapshot
     }
 
@@ -952,6 +1335,7 @@ impl P2pMediaSession {
         }
 
         // Fast idempotent path: same X25519 key -> preserve verified UDP/Peer-Hop route & live streams
+        let now_ms = self.now_ms();
         if let Ok(mut guard) = self.peers_tx.write() {
             if let Some(existing) = guard.get_mut(user_id) {
                 if existing.remote_pubkey_hex.eq_ignore_ascii_case(trimmed_hex) {
@@ -968,12 +1352,12 @@ impl P2pMediaSession {
                     if let Some(v4) = public_ipv4 {
                         existing.public_ipv4 = Some(v4);
                     }
-                    if !existing.is_udp_healthy() {
+                    if !existing.is_udp_healthy(now_ms) {
                         existing.last_reoffer_at = Instant::now();
                     }
                     let peer_snap = existing.clone();
                     drop(guard);
-                    self.punch_single_peer(&peer_snap, !peer_snap.is_udp_healthy());
+                    self.punch_single_peer(&peer_snap, !peer_snap.is_udp_healthy(now_ms));
                     return false;
                 }
             }
@@ -1011,7 +1395,7 @@ impl P2pMediaSession {
             override_socket: None,
             registered_at: now,
             last_reoffer_at: now,
-            last_udp_rx_at: None,
+            last_udp_rx_ms: Arc::new(AtomicU64::new(0)),
             spray_seed,
             spray_round: 0,
             last_birthday_burst_at: None,
@@ -1053,10 +1437,11 @@ impl P2pMediaSession {
     /// Returns `true` if `user_id` has an active, recently verified direct UDP endpoint.
     #[must_use]
     pub fn has_verified_peer(&self, user_id: &str) -> bool {
+        let now_ms = self.now_ms();
         self.peers_tx
             .read()
             .ok()
-            .and_then(|g| g.get(user_id).map(PeerTxState::is_udp_healthy))
+            .and_then(|g| g.get(user_id).map(|p| p.is_udp_healthy(now_ms)))
             .unwrap_or(false)
     }
 
@@ -1075,7 +1460,7 @@ impl P2pMediaSession {
         let Some(p) = g.get(user_id) else {
             return PeerTransportStatus::Connecting;
         };
-        if p.is_udp_healthy() {
+        if p.is_udp_healthy(self.now_ms()) {
             if p.verified_addr.is_some_and(|a| a.is_ipv6()) {
                 PeerTransportStatus::DirectIpv6
             } else {
@@ -1089,6 +1474,7 @@ impl P2pMediaSession {
     /// Sends an immediate encrypted UDP hole-punching keepalive to all registered peers
     /// (probing IPv6, LAN, public IPv4 & predicted ports for any unverified peers).
     pub fn punch_keepalive(&self) {
+        let now_ms = self.now_ms();
         let peers: Vec<PeerTxState> = self
             .peers_tx
             .read()
@@ -1096,7 +1482,7 @@ impl P2pMediaSession {
             .map(|g| g.values().cloned().collect())
             .unwrap_or_default();
         for peer in &peers {
-            self.punch_single_peer(peer, !peer.is_udp_healthy());
+            self.punch_single_peer(peer, !peer.is_udp_healthy(now_ms));
         }
     }
 
@@ -1132,7 +1518,7 @@ impl P2pMediaSession {
         datagram.extend_from_slice(&nonce_bytes);
         datagram.extend_from_slice(&ciphertext);
 
-        if peer.is_udp_healthy() {
+        if peer.is_udp_healthy(self.now_ms()) {
             if let Some(verified) = peer.verified_addr {
                 self.send_udp_datagram(peer, &datagram, verified);
                 return;
@@ -1224,7 +1610,7 @@ impl P2pMediaSession {
                     let Some(peer) = peer_opt else {
                         return;
                     };
-                    if peer.is_udp_healthy() {
+                    if peer.is_udp_healthy(session.now_ms()) {
                         // Primary socket or IPv6 already succeeded -> close all probe sockets cleanly!
                         return;
                     }
@@ -1294,7 +1680,8 @@ impl P2pMediaSession {
                                         if let Some(p) = g.get_mut(&target_uid) {
                                             p.override_socket = Some(Arc::clone(&arc_win));
                                             p.verified_addr = Some(src_addr);
-                                            p.last_udp_rx_at = Some(Instant::now());
+                                            p.last_udp_rx_ms
+                                                .store(session.now_ms(), Ordering::Relaxed);
                                         }
                                     }
                                     info!(
@@ -1345,11 +1732,12 @@ impl P2pMediaSession {
         let mut decoded_event: Option<P2pIncomingMedia> = None;
         let mut direct_audio: Option<(String, u32, Vec<f32>)> = None;
         let mut direct_screen_audio: Option<(String, Vec<u8>)> = None;
-        let mut direct_screen_frame: Option<(String, Vec<u8>)> = None;
+        let mut direct_screen_frames: Vec<(String, Vec<u8>)> = Vec::new();
         let mut send_pli_to: Option<String> = None;
         let mut send_nack: Option<(String, u32, Vec<u16>)> = None;
         let mut incoming_nack: Option<(String, u32, Vec<u16>)> = None;
-        let mut trigger_local_pli = false;
+        let mut trigger_local_pli_immediate = false;
+        let mut trigger_local_pli_throttled = false;
         let mut rx_screen_bytes_delta = 0_u64;
         let mut rx_chunks_ok_delta = 0_u64;
         let mut rx_chunks_lost_delta = 0_u64;
@@ -1406,7 +1794,7 @@ impl P2pMediaSession {
                         "Remote peer screen-share watch & decoder caps updated"
                     );
                     if watching {
-                        trigger_local_pli = true;
+                        trigger_local_pli_immediate = true;
                     }
                     decoded_event = Some(P2pIncomingMedia::ScreenWatchChanged {
                         user_id: uid.clone(),
@@ -1430,10 +1818,7 @@ impl P2pMediaSession {
                         }
                     }
                 }
-                trigger_local_pli = true;
-                decoded_event = Some(P2pIncomingMedia::ScreenPliRequested {
-                    user_id: uid.clone(),
-                });
+                trigger_local_pli_throttled = true;
             }
             PKT_SCREEN_NACK if plain.len() >= 8 => {
                 let frame_id = u32::from_le_bytes([plain[1], plain[2], plain[3], plain[4]]);
@@ -1490,7 +1875,10 @@ impl P2pMediaSession {
                         if let Some(frame_bytes) = step.complete_frame {
                             match pkt_kind {
                                 PKT_SCREEN_CHUNK => {
-                                    direct_screen_frame = Some((uid.clone(), frame_bytes));
+                                    direct_screen_frames.push((uid.clone(), frame_bytes));
+                                    for extra in step.extra_complete_frames {
+                                        direct_screen_frames.push((uid.clone(), extra));
+                                    }
                                 }
                                 PKT_SCREEN_PREVIEW => {
                                     decoded_event = Some(P2pIncomingMedia::ScreenPreview {
@@ -1527,9 +1915,10 @@ impl P2pMediaSession {
                 t.rx_chunks_ok_window = t.rx_chunks_ok_window.saturating_add(rx_chunks_ok_delta);
                 t.rx_chunks_lost_window =
                     t.rx_chunks_lost_window.saturating_add(rx_chunks_lost_delta);
+                t.tx_plis_window = t.tx_plis_window.saturating_add(rx_pli_received_delta);
                 t.snapshot.tx_plis_received =
                     t.snapshot.tx_plis_received.saturating_add(rx_pli_received_delta);
-                t.maybe_roll_window();
+                t.maybe_roll_window(Some(&self.congestion_scale_permille));
             }
         }
 
@@ -1562,8 +1951,15 @@ impl P2pMediaSession {
             }
         }
         if let Some((req_uid, nfid, indices)) = incoming_nack {
-            if self.handle_incoming_nack(&req_uid, nfid, &indices) {
-                trigger_local_pli = true;
+            // Offload NACK retransmissions to `echo-p2p-vtx` so they obey Token-Bucket pacing
+            // and NEVER stall `echo-p2p-rx` voice packet reception!
+            let sender_opt = self.video_tx_queue.lock().ok().and_then(|g| g.clone());
+            if let Some(tx) = sender_opt {
+                let _ = tx.try_send(VideoTxJob::NackResend {
+                    requester_uid: req_uid,
+                    frame_id: nfid,
+                    chunk_indices: indices,
+                });
             }
         }
         if let Some((broadcaster_id, nfid, missing)) = send_nack {
@@ -1572,14 +1968,17 @@ impl P2pMediaSession {
         if let Some(broadcaster_id) = send_pli_to {
             self.send_screen_pli(&broadcaster_id, 0);
         }
-        if trigger_local_pli {
-            if let Ok(guard) = self.screen_pli_sink.read() {
-                if let Some(ref sink) = *guard {
-                    sink();
-                }
+        if trigger_local_pli_immediate {
+            let _ = self.trigger_broadcaster_pli(true);
+        } else if trigger_local_pli_throttled {
+            let (fired, handled_by_sink) = self.trigger_broadcaster_pli(false);
+            if fired && !handled_by_sink && decoded_event.is_none() {
+                decoded_event = Some(P2pIncomingMedia::ScreenPliRequested {
+                    user_id: uid.clone(),
+                });
             }
         }
-        if let Some((u, frame_bytes)) = direct_screen_frame {
+        for (u, frame_bytes) in direct_screen_frames {
             let is_still_watching = self
                 .watching_broadcasters
                 .lock()
@@ -1594,10 +1993,14 @@ impl P2pMediaSession {
                     }
                 });
                 if !handled_directly {
-                    decoded_event = Some(P2pIncomingMedia::ScreenFrame {
-                        user_id: u,
-                        jpeg_bytes: frame_bytes,
-                    });
+                    if let Ok(mut q) = self.incoming.lock() {
+                        if q.len() < 480 {
+                            q.push(P2pIncomingMedia::ScreenFrame {
+                                user_id: u,
+                                jpeg_bytes: frame_bytes,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1682,9 +2085,10 @@ impl P2pMediaSession {
         self.clear_tx_screen_cache();
     }
 
-    /// Clears only the 6-frame TX NACK retransmission cache (e.g. after live encoder reconfiguration)
+    /// Clears only the 36-frame TX NACK retransmission cache (e.g. after live encoder reconfiguration)
     /// so stale chunks from a previous encoder instance are never retransmitted into the new stream.
     pub fn clear_tx_screen_cache(&self) {
+        self.vtx_drop_needs_idr.store(false, Ordering::Release);
         if let Ok(mut c) = self.tx_screen_cache.lock() {
             c.clear();
         }
@@ -1693,12 +2097,16 @@ impl P2pMediaSession {
     /// Tells `broadcaster_id` whether we want to receive their live screen-share video & audio,
     /// advertising our local hardware decoder capabilities so AV1-incompatible GPUs receive HEVC/H.264.
     pub fn set_watching_remote_screen(&self, broadcaster_id: &str, watching: bool) {
-        if let Ok(mut wb) = self.watching_broadcasters.lock() {
+        let newly_watching = self.watching_broadcasters.lock().is_ok_and(|mut wb| {
             if watching {
-                wb.insert(broadcaster_id.to_owned());
+                wb.insert(broadcaster_id.to_owned())
             } else {
                 wb.remove(broadcaster_id);
+                false
             }
+        });
+        if newly_watching {
+            self.reset_screen_telemetry_peaks();
         }
         if watching {
             if let Ok(mut rx) = self.peers_rx.lock() {
@@ -1770,17 +2178,36 @@ impl P2pMediaSession {
         self.send_encrypted_to_one(broadcaster_id, PKT_SCREEN_NACK, &body);
     }
 
-    /// Handles an incoming `PKT_SCREEN_NACK` by immediately retransmitting ONLY the requested chunks
-    /// from the 6-frame TX cache; falls back to requesting a fresh IDR if the frame already aged out.
-    fn handle_incoming_nack(&self, requester_uid: &str, frame_id: u32, chunk_indices: &[u16]) -> bool {
+    /// Handles an incoming `PKT_SCREEN_NACK` on `echo-p2p-vtx` by retransmitting ONLY the requested
+    /// chunks from the 36-frame TX cache under Token-Bucket pacing + per-chunk 40 ms cooldown;
+    /// returns `true` if the frame already aged out so caller can trigger a cooldown-guarded IDR.
+    fn handle_incoming_nack_paced(
+        &self,
+        requester_uid: &str,
+        frame_id: u32,
+        chunk_indices: &[u16],
+        pacer: &mut TokenBucketPacer,
+    ) -> bool {
+        let now_ms = self.now_ms();
         let chunks_to_resend: Option<(u16, Vec<(u16, Vec<u8>)>)> = {
-            let Ok(cache) = self.tx_screen_cache.lock() else {
+            let Ok(mut cache) = self.tx_screen_cache.lock() else {
                 return true;
             };
-            cache.get(&frame_id).map(|entry| {
+            cache.get_mut(&frame_id).map(|entry| {
                 let mut parts = Vec::with_capacity(chunk_indices.len());
                 for &ci in chunk_indices {
-                    if let Some(bytes) = entry.chunks.get(usize::from(ci)) {
+                    let idx = usize::from(ci);
+                    let cooled_down = entry
+                        .last_resent_ms
+                        .get(idx)
+                        .is_some_and(|&prev| prev == 0 || now_ms.saturating_sub(prev) >= NACK_CHUNK_RESEND_COOLDOWN_MS);
+                    if !cooled_down {
+                        continue;
+                    }
+                    if let Some(bytes) = entry.chunks.get(idx) {
+                        if let Some(slot) = entry.last_resent_ms.get_mut(idx) {
+                            *slot = now_ms;
+                        }
                         parts.push((ci, bytes.clone()));
                     }
                 }
@@ -1789,7 +2216,7 @@ impl P2pMediaSession {
         };
 
         let Some((total_u16, parts)) = chunks_to_resend else {
-            // Frame aged out of 6-frame ring -> trigger clean IDR keyframe instead
+            // Frame aged out of 36-frame ring -> ask caller for a cooldown-guarded IDR keyframe
             return true;
         };
         if parts.is_empty() {
@@ -1804,6 +2231,19 @@ impl P2pMediaSession {
         let Some(peer) = peer_opt else {
             return false;
         };
+        let Some(target_addr) = peer
+            .verified_addr
+            .or_else(|| peer.candidate_addrs.first().copied())
+        else {
+            return false;
+        };
+
+        let target_mbps = self.target_screen_bitrate_mbps.load(Ordering::Relaxed);
+        let scale_permille = self.congestion_scale_permille.load(Ordering::Relaxed);
+        let watcher_count = self
+            .screen_watchers
+            .lock()
+            .map_or(1, |g| g.len().max(1));
 
         let mut plaintext = Vec::with_capacity(9 + MAX_VIDEO_CHUNK_BYTES);
         let mut datagram = Vec::with_capacity(12 + 9 + MAX_VIDEO_CHUNK_BYTES + 16);
@@ -1827,13 +2267,8 @@ impl P2pMediaSession {
                 datagram.clear();
                 datagram.extend_from_slice(&nonce_bytes);
                 datagram.extend_from_slice(&ciphertext);
-                if let Some(verified) = peer.verified_addr {
-                    self.send_udp_datagram(&peer, &datagram, verified);
-                } else {
-                    for &addr in &peer.candidate_addrs {
-                        self.send_udp_datagram(&peer, &datagram, addr);
-                    }
-                }
+                pacer.pace_datagram(datagram.len(), target_mbps, scale_permille, watcher_count);
+                self.send_udp_datagram(&peer, &datagram, target_addr);
                 resent_count += 1;
                 resent_bytes += datagram.len() as u64;
             }
@@ -1843,7 +2278,9 @@ impl P2pMediaSession {
             if let Ok(mut t) = self.telemetry.lock() {
                 t.snapshot.tx_nack_retransmits =
                     t.snapshot.tx_nack_retransmits.saturating_add(resent_count);
+                t.tx_nack_chunks_window = t.tx_nack_chunks_window.saturating_add(resent_count);
                 t.tx_bytes_window = t.tx_bytes_window.saturating_add(resent_bytes);
+                t.maybe_roll_window(Some(&self.congestion_scale_permille));
             }
         }
         false
@@ -1989,9 +2426,10 @@ impl P2pMediaSession {
             let mut nonce_bytes = [0_u8; 12];
             nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
             let nonce = Nonce::from_slice(&nonce_bytes);
+            let now_ms = self.now_ms();
 
             for peer in &targets {
-                if peer.is_udp_healthy() {
+                if peer.is_udp_healthy(now_ms) {
                     if let Some(verified) = peer.verified_addr {
                         if let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext.as_ref()) {
                             let mut datagram = Vec::with_capacity(12 + ciphertext.len());
@@ -2028,7 +2466,7 @@ impl P2pMediaSession {
     }
 
     /// Enqueues a hardware-coded (AV1/HEVC/H.264) or webcam JPEG video frame onto the dedicated
-    /// `echo-p2p-vtx` leaky-bucket transmission thread in `< 0.02 ms` so UDP packet pacing NEVER
+    /// `echo-p2p-vtx` Token-Bucket transmission thread in `< 0.02 ms` so UDP packet pacing NEVER
     /// stalls the 120 FPS hardware capture/encode thread.
     pub fn send_video_jpeg(&self, is_screen: bool, frame_bytes: &[u8]) {
         if frame_bytes.is_empty() || frame_bytes.len() > 4_500_000 || !self.has_peers() {
@@ -2037,19 +2475,36 @@ impl P2pMediaSession {
         if is_screen && !self.has_screen_watchers() {
             return;
         }
+        if is_screen {
+            if is_wire_video_keyframe(frame_bytes) {
+                self.vtx_drop_needs_idr.store(false, Ordering::Release);
+            } else if self.vtx_drop_needs_idr.load(Ordering::Acquire) {
+                // Skip un-decodable dependent P-frames after a congestion drop until the next IDR!
+                return;
+            }
+        }
         let sender_opt = self.video_tx_queue.lock().ok().and_then(|g| g.clone());
         if let Some(tx) = sender_opt {
-            if is_screen && is_wire_video_keyframe(frame_bytes) {
-                let _ = tx.send((is_screen, frame_bytes.to_vec()));
-            } else {
-                let _ = tx.try_send((is_screen, frame_bytes.to_vec()));
+            let job = VideoTxJob::Frame {
+                is_screen,
+                frame_bytes: frame_bytes.to_vec(),
+            };
+            if tx.try_send(job).is_err() && is_screen {
+                self.vtx_drop_needs_idr.store(true, Ordering::Release);
+                let _ = self.trigger_broadcaster_pli(false);
             }
         }
     }
 
-    /// Splits a video frame into encrypted MTU-safe UDP chunks with **Leaky-Bucket pacing** on
-    /// `echo-p2p-vtx` and caches screen chunks in the 10-frame TX ring for instant NACK recovery.
-    fn send_video_frame_paced(&self, is_screen: bool, frame_bytes: &[u8]) {
+    /// Splits a video frame into encrypted MTU-safe UDP chunks under cross-frame **Token-Bucket
+    /// pacing** on `echo-p2p-vtx`, transmitting strictly to ONE route per peer (never duplicating
+    /// video across multiple candidate endpoints!) and caching 36 screen frames for NACK recovery.
+    fn send_video_frame_paced(
+        &self,
+        is_screen: bool,
+        frame_bytes: &[u8],
+        pacer: &mut TokenBucketPacer,
+    ) {
         if frame_bytes.is_empty() || frame_bytes.len() > 4_500_000 || !self.has_peers() {
             return;
         }
@@ -2076,16 +2531,17 @@ impl P2pMediaSession {
         };
 
         if is_screen {
-            // Store chunks in the 10-frame TX cache so incoming NACKs retransmit in < 1 ms at 120 FPS!
+            // Store chunks in the 36-frame TX cache (~300 ms @ 120 FPS) for fast NACK recovery!
             if let Ok(mut cache) = self.tx_screen_cache.lock() {
                 cache.insert(
                     frame_id,
                     CachedTxFrame {
                         total_chunks: total_u16,
                         chunks: chunks.iter().map(|c| (*c).to_vec()).collect(),
+                        last_resent_ms: vec![0_u64; total_chunks],
                     },
                 );
-                while cache.len() > 10 {
+                while cache.len() > TX_SCREEN_CACHE_FRAMES {
                     if let Some(oldest) = cache.keys().next().copied() {
                         cache.remove(&oldest);
                     } else {
@@ -2113,14 +2569,8 @@ impl P2pMediaSession {
             return;
         }
 
-        // True Leaky-Bucket schedule on `echo-p2p-vtx`: meters large frames across up to 2.5 ms
-        // (~18 µs/chunk) so 50-100 Mbps @ 120 FPS fits comfortably inside 8.33 ms without micro-burst drops.
-        let spread_us: u64 = if total_chunks > 12 {
-            ((total_chunks as u64) * 18).min(2_500)
-        } else {
-            0
-        };
-        let tx_start = Instant::now();
+        let target_mbps = self.target_screen_bitrate_mbps.load(Ordering::Relaxed);
+        let scale_permille = self.congestion_scale_permille.load(Ordering::Relaxed);
 
         let mut plaintext = Vec::with_capacity(9 + MAX_VIDEO_CHUNK_BYTES);
         let mut datagram = Vec::with_capacity(12 + 9 + MAX_VIDEO_CHUNK_BYTES + 16);
@@ -2130,15 +2580,6 @@ impl P2pMediaSession {
             let Ok(idx_u16) = u16::try_from(idx) else {
                 break;
             };
-
-            if spread_us > 0 && idx > 0 {
-                let due_us =
-                    (idx as u64).saturating_mul(spread_us) / (total_chunks as u64).max(1);
-                let due = Duration::from_micros(due_us);
-                while tx_start.elapsed() < due {
-                    std::thread::yield_now();
-                }
-            }
 
             plaintext.clear();
             plaintext.push(kind);
@@ -2153,6 +2594,14 @@ impl P2pMediaSession {
             let nonce = Nonce::from_slice(&nonce_bytes);
 
             for peer in &targets {
+                // Send bulk video strictly to ONE route per peer (verified address if present,
+                // else best single candidate) so candidate spraying NEVER multiplies stream Mbps!
+                let Some(target_addr) = peer
+                    .verified_addr
+                    .or_else(|| peer.candidate_addrs.first().copied())
+                else {
+                    continue;
+                };
                 let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext.as_ref()) else {
                     continue;
                 };
@@ -2160,20 +2609,15 @@ impl P2pMediaSession {
                 datagram.extend_from_slice(&nonce_bytes);
                 datagram.extend_from_slice(&ciphertext);
 
-                if peer.is_udp_healthy() {
-                    if let Some(verified) = peer.verified_addr {
-                        self.send_udp_datagram(peer, &datagram, verified);
-                    }
-                } else {
-                    if let Some(verified) = peer.verified_addr {
-                        self.send_udp_datagram(peer, &datagram, verified);
-                    }
-                    for &addr in &peer.candidate_addrs {
-                        if peer.verified_addr != Some(addr) {
-                            self.send_udp_datagram(peer, &datagram, addr);
-                        }
-                    }
+                if is_screen {
+                    pacer.pace_datagram(
+                        datagram.len(),
+                        target_mbps,
+                        scale_permille,
+                        targets.len(),
+                    );
                 }
+                self.send_udp_datagram(peer, &datagram, target_addr);
                 total_wire_bytes += datagram.len() as u64;
             }
         }
@@ -2181,7 +2625,7 @@ impl P2pMediaSession {
         if is_screen && total_wire_bytes > 0 {
             if let Ok(mut t) = self.telemetry.lock() {
                 t.tx_bytes_window = t.tx_bytes_window.saturating_add(total_wire_bytes);
-                t.maybe_roll_window();
+                t.maybe_roll_window(Some(&self.congestion_scale_permille));
             }
         }
     }
@@ -2239,12 +2683,13 @@ impl P2pMediaSession {
                 .collect()
         };
 
+        let now_ms = self.now_ms();
         for peer in &peers_snapshot {
             if let Ok(ciphertext) = peer.cipher.encrypt(nonce, plaintext.as_ref()) {
                 let mut datagram = Vec::with_capacity(12 + ciphertext.len());
                 datagram.extend_from_slice(&nonce_bytes);
                 datagram.extend_from_slice(&ciphertext);
-                if peer.is_udp_healthy() {
+                if peer.is_udp_healthy(now_ms) {
                     if let Some(verified) = peer.verified_addr {
                         self.send_udp_datagram(peer, &datagram, verified);
                     }
@@ -2268,6 +2713,7 @@ impl P2pMediaSession {
         src_addr: SocketAddr,
         from_override_socket: Option<&Arc<UdpSocket>>,
     ) {
+        let now_ms = self.now_ms();
         let needs_tx_update = self.peers_tx.read().is_ok_and(|g| {
             g.get(user_id).is_some_and(|p| {
                 let socket_mismatch = match (from_override_socket, p.override_socket.as_ref()) {
@@ -2276,17 +2722,20 @@ impl P2pMediaSession {
                     (None, Some(_)) => src_addr.is_ipv4(),
                     (None, None) => false,
                 };
-                socket_mismatch
-                    || p.verified_addr != Some(src_addr)
-                    || p.last_udp_rx_at
-                        .map_or(true, |t| t.elapsed() >= Duration::from_millis(750))
+                let need_write =
+                    socket_mismatch || p.verified_addr != Some(src_addr) || !p.is_udp_healthy(now_ms);
+                if !need_write {
+                    // Steady-state fast path: lock-free atomic heartbeat update -> ZERO `peers_tx.write()`!
+                    p.last_udp_rx_ms.store(now_ms, Ordering::Relaxed);
+                }
+                need_write
             })
         });
         if needs_tx_update {
             let mut ack_peer: Option<PeerTxState> = None;
             if let Ok(mut g) = self.peers_tx.write() {
                 if let Some(p) = g.get_mut(user_id) {
-                    let upgraded = !p.is_udp_healthy();
+                    let upgraded = !p.is_udp_healthy(now_ms);
                     let route_changed = p.verified_addr != Some(src_addr);
                     if let Some(ov) = from_override_socket {
                         p.override_socket = Some(Arc::clone(ov));
@@ -2296,7 +2745,7 @@ impl P2pMediaSession {
                         p.override_socket = None;
                     }
                     p.verified_addr = Some(src_addr);
-                    p.last_udp_rx_at = Some(Instant::now());
+                    p.last_udp_rx_ms.store(now_ms, Ordering::Relaxed);
                     if upgraded || route_changed {
                         ack_peer = Some(p.clone());
                         info!(
@@ -2402,100 +2851,120 @@ impl P2pMediaSession {
         let mut last_fast_punch = Instant::now();
         let mut last_bday_spray = Instant::now();
         let mut last_full_keepalive = Instant::now();
+        let mut rx_since_timer_check: u32 = 64;
 
         while self.running.load(Ordering::Relaxed) {
-            // 1. Rapid 200 ms hole-punching burst for freshly added or freshly re-offered unverified peers
-            if last_fast_punch.elapsed() >= Duration::from_millis(200) {
-                let unverified_new: Vec<PeerTxState> = self
-                    .peers_tx
-                    .read()
-                    .ok()
-                    .map(|g| {
-                        g.values()
-                            .filter(|p| {
-                                !p.is_udp_healthy()
-                                    && p.last_reoffer_at.elapsed() < Duration::from_secs(5)
-                            })
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for peer in &unverified_new {
-                    self.punch_single_peer(peer, true);
-                }
-                last_fast_punch = Instant::now();
-            }
+            if rx_since_timer_check >= 64 {
+                rx_since_timer_check = 0;
+                let now_ms = self.now_ms();
 
-            // 2. Tailscale-style Birthday-Paradox multi-port spray (192 ports / 700 ms) +
-            //    160-socket ephemeral burst for Symmetric / Port-Restricted NAT traversal.
-            //    Self-heals automatically (re-arms after cooldown) so late joiners NEVER get stuck!
-            if last_bday_spray.elapsed() >= Duration::from_millis(700) {
-                let mut to_spray: Vec<(PeerTxState, u32)> = Vec::new();
-                let mut to_burst: Vec<String> = Vec::new();
-                if let Ok(mut g) = self.peers_tx.write() {
-                    for peer in g.values_mut() {
-                        if peer.is_udp_healthy() {
-                            continue;
-                        }
-                        let age = peer.registered_at.elapsed();
-                        let since_reoffer = peer.last_reoffer_at.elapsed();
-                        let active_window =
-                            age >= BIRTHDAY_SPRAY_DELAY && (age <= Duration::from_secs(30) || since_reoffer <= Duration::from_secs(18));
-                        let steady_probe = age > Duration::from_secs(30) && (peer.spray_round % 4 == 0);
-                        if active_window || steady_probe {
-                            peer.spray_round = peer.spray_round.saturating_add(1);
-                            to_spray.push((peer.clone(), peer.spray_round));
-                            let burst_cooldown_ok = peer
-                                .last_birthday_burst_at
-                                .map_or(true, |t| t.elapsed() >= BIRTHDAY_BURST_COOLDOWN);
-                            // Launch 160-socket burst immediately on confirmed Symmetric NAT, or
-                            // after 3.0 s if still unconnected (catches Unknown/per-peer Symmetric NATs!).
-                            let should_burst = burst_cooldown_ok
-                                && (self.symmetric_nat || age >= Duration::from_secs(3));
-                            if should_burst {
-                                peer.last_birthday_burst_at = Some(Instant::now());
-                                to_burst.push(peer.user_id.clone());
+                // 1. Rapid 200 ms hole-punching burst for freshly added or freshly re-offered unverified peers
+                if last_fast_punch.elapsed() >= Duration::from_millis(200) {
+                    let unverified_new: Vec<PeerTxState> = self
+                        .peers_tx
+                        .read()
+                        .ok()
+                        .map(|g| {
+                            g.values()
+                                .filter(|p| {
+                                    !p.is_udp_healthy(now_ms)
+                                        && p.last_reoffer_at.elapsed() < Duration::from_secs(5)
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for peer in &unverified_new {
+                        self.punch_single_peer(peer, true);
+                    }
+                    last_fast_punch = Instant::now();
+                }
+
+                // 2. Tailscale-style Birthday-Paradox multi-port spray (192 ports / 700 ms) +
+                //    160-socket ephemeral burst for Symmetric / Port-Restricted NAT traversal.
+                //    Checks under shared read lock FIRST so healthy calls NEVER acquire `peers_tx.write()`!
+                if last_bday_spray.elapsed() >= Duration::from_millis(700) {
+                    let has_unhealthy = self
+                        .peers_tx
+                        .read()
+                        .is_ok_and(|g| g.values().any(|p| !p.is_udp_healthy(now_ms)));
+                    if has_unhealthy {
+                        let mut to_spray: Vec<(PeerTxState, u32)> = Vec::new();
+                        let mut to_burst: Vec<String> = Vec::new();
+                        if let Ok(mut g) = self.peers_tx.write() {
+                            for peer in g.values_mut() {
+                                if peer.is_udp_healthy(now_ms) {
+                                    continue;
+                                }
+                                let age = peer.registered_at.elapsed();
+                                let since_reoffer = peer.last_reoffer_at.elapsed();
+                                let active_window = age >= BIRTHDAY_SPRAY_DELAY
+                                    && (age <= Duration::from_secs(30)
+                                        || since_reoffer <= Duration::from_secs(18));
+                                let steady_probe =
+                                    age > Duration::from_secs(30) && (peer.spray_round % 4 == 0);
+                                if active_window || steady_probe {
+                                    peer.spray_round = peer.spray_round.saturating_add(1);
+                                    to_spray.push((peer.clone(), peer.spray_round));
+                                    let burst_cooldown_ok = peer
+                                        .last_birthday_burst_at
+                                        .map_or(true, |t| t.elapsed() >= BIRTHDAY_BURST_COOLDOWN);
+                                    // Launch 160-socket burst immediately on confirmed Symmetric NAT, or
+                                    // after 3.0 s if still unconnected (catches Unknown/per-peer Symmetric NATs!).
+                                    let should_burst = burst_cooldown_ok
+                                        && (self.symmetric_nat || age >= Duration::from_secs(3));
+                                    if should_burst {
+                                        peer.last_birthday_burst_at = Some(Instant::now());
+                                        to_burst.push(peer.user_id.clone());
+                                    }
+                                } else if age > Duration::from_secs(30) {
+                                    peer.spray_round = peer.spray_round.saturating_add(1);
+                                }
                             }
-                        } else if age > Duration::from_secs(30) {
-                            peer.spray_round = peer.spray_round.saturating_add(1);
+                        }
+                        for (peer, round) in &to_spray {
+                            self.spray_birthday_paradox_ports(peer, *round);
+                        }
+                        for uid in to_burst {
+                            self.spawn_birthday_paradox_burst(uid);
                         }
                     }
+                    last_bday_spray = Instant::now();
                 }
-                for (peer, round) in &to_spray {
-                    self.spray_birthday_paradox_ports(peer, *round);
-                }
-                for uid in to_burst {
-                    self.spawn_birthday_paradox_burst(uid);
-                }
-                last_bday_spray = Instant::now();
-            }
 
-            // 3. Periodic 2 s keepalive + screen-watch refresh
-            if last_full_keepalive.elapsed() >= Duration::from_secs(2) {
-                let peers: Vec<PeerTxState> = self
-                    .peers_tx
-                    .read()
-                    .ok()
-                    .map(|g| g.values().cloned().collect())
-                    .unwrap_or_default();
-                for peer in &peers {
-                    let unhealthy = !peer.is_udp_healthy();
-                    self.punch_single_peer(peer, unhealthy);
-                }
-                if let Ok(wb) = self.watching_broadcasters.lock() {
-                    let list: Vec<String> = wb.iter().cloned().collect();
-                    drop(wb);
-                    let caps = self.local_decoder_caps.load(Ordering::Relaxed);
-                    for broadcaster_id in list {
-                        self.send_encrypted_to_one(&broadcaster_id, PKT_SCREEN_WATCH, &[1, caps]);
+                // 3. Periodic 2 s keepalive + screen-watch refresh
+                if last_full_keepalive.elapsed() >= Duration::from_secs(2) {
+                    let peers: Vec<PeerTxState> = self
+                        .peers_tx
+                        .read()
+                        .ok()
+                        .map(|g| g.values().cloned().collect())
+                        .unwrap_or_default();
+                    for peer in &peers {
+                        let unhealthy = !peer.is_udp_healthy(now_ms);
+                        self.punch_single_peer(peer, unhealthy);
                     }
+                    if let Ok(wb) = self.watching_broadcasters.lock() {
+                        let list: Vec<String> = wb.iter().cloned().collect();
+                        drop(wb);
+                        let caps = self.local_decoder_caps.load(Ordering::Relaxed);
+                        for broadcaster_id in list {
+                            self.send_encrypted_to_one(
+                                &broadcaster_id,
+                                PKT_SCREEN_WATCH,
+                                &[1, caps],
+                            );
+                        }
+                    }
+                    last_full_keepalive = Instant::now();
                 }
-                last_full_keepalive = Instant::now();
             }
 
             let Ok((len, src_addr)) = self.socket.recv_from(&mut buf) else {
+                rx_since_timer_check = 64;
                 continue;
             };
+            rx_since_timer_check = rx_since_timer_check.saturating_add(1);
             self.decrypt_and_dispatch_datagram(&buf[..len], src_addr, None);
         }
     }
@@ -3319,5 +3788,141 @@ mod tests {
         assert!(b_got_c_audio, "B must receive encrypted audio from C");
         assert!(c_got_b_screen, "C must receive encrypted screen keyframe from B");
         assert!(b_got_c_screen, "B must receive encrypted screen keyframe from C");
+
+        a.stop();
+        b.stop();
+        c.stop();
+    }
+
+    #[test]
+    fn sliding_reassembler_holds_future_pframes_for_nack_recovery_and_flushes_in_order() {
+        let mut r = SlidingFrameReassembler::new(true);
+
+        // Frame 1 (IDR) arrives cleanly
+        let f1 = make_wire(true, 1);
+        let s1 = r.push_chunk(1, 0, 1, &f1);
+        assert_eq!(s1.complete_frame, Some(f1));
+
+        // Frame 2 (P-frame, 2 chunks): chunk 0 arrives, chunk 1 is delayed/lost in transit!
+        let f2 = make_wire(false, 2);
+        let s2a = r.push_chunk(2, 0, 2, &f2[..6]);
+        assert!(s2a.complete_frame.is_none());
+        assert!(!s2a.needs_pli);
+
+        // Frame 3 (P-frame, 1 chunk) completes BEFORE Frame 2's NACK finishes!
+        // Must NOT nuke Frame 2 or trigger PLI — holds Frame 3 & NACKs Frame 2 chunk #1!
+        let f3 = make_wire(false, 3);
+        let s3 = r.push_chunk(3, 0, 1, &f3);
+        assert!(s3.complete_frame.is_none());
+        assert!(!s3.needs_pli);
+        assert_eq!(s3.nack_request, Some((2, vec![1])));
+
+        // NACK retransmit of Frame 2 chunk #1 arrives -> flushes Frame 2 AND held Frame 3 in order!
+        let s2b = r.push_chunk(2, 1, 2, &f2[6..]);
+        assert_eq!(s2b.complete_frame, Some(f2));
+        assert_eq!(s2b.extra_complete_frames, vec![f3]);
+        assert!(!s2b.needs_pli);
+    }
+
+    #[test]
+    fn token_bucket_pacer_and_congestion_aimd_bound_bitrate_and_recover() {
+        // 1240-byte datagram @ 115 Mbps wire cap -> ~86.3 µs interval (never blasts at 2.4 Gbps!)
+        let cap_1_peer = TokenBucketPacer::effective_wire_cap_mbps(100, 1_000, 1);
+        assert!((cap_1_peer - 115.0).abs() < 0.01);
+        let ns_100 = TokenBucketPacer::compute_chunk_interval_ns(1_240, cap_1_peer);
+        assert!(
+            (80_000..=95_000).contains(&ns_100),
+            "expected ~86 us interval @ 115 Mbps, got {ns_100} ns"
+        );
+        // 1240-byte datagram @ 57.5 Mbps wire cap -> ~172.5 µs interval
+        let cap_50_1_peer = TokenBucketPacer::effective_wire_cap_mbps(50, 1_000, 1);
+        let ns_50 = TokenBucketPacer::compute_chunk_interval_ns(1_240, cap_50_1_peer);
+        assert!(
+            (165_000..=180_000).contains(&ns_50),
+            "expected ~172 us interval @ 57.5 Mbps, got {ns_50} ns"
+        );
+        // 2 watchers @ 50 Mbps scales aggregate wire cap to 115 Mbps so group calls never starve!
+        let cap_50_2_peers = TokenBucketPacer::effective_wire_cap_mbps(50, 1_000, 2);
+        assert!((cap_50_2_peers - 115.0).abs() < 0.01);
+
+        // AIMD congestion control backs off smoothly under heavy NACK/PLI loss and recovers cleanly
+        let scale = AtomicU32::new(1_000);
+        let mut tel = TelemetryState {
+            window_start: Instant::now() - Duration::from_secs(2),
+            tx_bytes_window: 5_000_000,
+            tx_plis_window: 2,
+            ..TelemetryState::default()
+        };
+        tel.maybe_roll_window(Some(&scale));
+        assert_eq!(scale.load(Ordering::Relaxed), 800);
+
+        // Clean seconds streak gradually steps scale back up by +50 permille
+        for _ in 0..4 {
+            tel.window_start = Instant::now() - Duration::from_secs(2);
+            tel.tx_bytes_window = 5_000_000;
+            tel.maybe_roll_window(Some(&scale));
+        }
+        assert_eq!(scale.load(Ordering::Relaxed), 850);
+
+        // Single one-off PLI (e.g. initial watcher join) does NOT back off,
+        // while 2 consecutive seconds with PLIs DO trigger AIMD backoff!
+        tel.window_start = Instant::now() - Duration::from_secs(2);
+        tel.tx_bytes_window = 5_000_000;
+        tel.tx_plis_window = 1;
+        tel.maybe_roll_window(Some(&scale));
+        assert_eq!(scale.load(Ordering::Relaxed), 850);
+
+        tel.window_start = Instant::now() - Duration::from_secs(2);
+        tel.tx_bytes_window = 5_000_000;
+        tel.tx_plis_window = 1;
+        tel.maybe_roll_window(Some(&scale));
+        assert_eq!(scale.load(Ordering::Relaxed), 680);
+
+        // Resetting peaks clears old spikes immediately
+        tel.snapshot.tx_peak_bitrate_mbps = 199.0;
+        tel.reset_peaks();
+        assert!(tel.snapshot.tx_peak_bitrate_mbps < 50.0);
+    }
+
+    #[test]
+    fn sliding_reassembler_skips_pframe_nacks_while_awaiting_keyframe() {
+        let mut r = SlidingFrameReassembler::new(true);
+
+        // While awaiting_keyframe == true, a P-frame with a missing chunk must NOT waste NACKs
+        let p1 = make_wire(false, 1);
+        assert!(r.push_chunk(1, 0, 4, &p1[0..3]).nack_request.is_none());
+        assert!(r.push_chunk(1, 2, 4, &p1[6..9]).nack_request.is_none());
+        let s_p = r.push_chunk(1, 3, 4, &p1[9..12]);
+        assert!(s_p.nack_request.is_none());
+        assert!(s_p.needs_pli);
+
+        // Meanwhile an incoming IDR keyframe with a missing chunk MUST still be NACKed!
+        let idr = make_wire(true, 2);
+        assert!(r.push_chunk(2, 0, 4, &idr[0..3]).complete_frame.is_none());
+        assert!(r.push_chunk(2, 2, 4, &idr[6..9]).complete_frame.is_none());
+        let s_idr = r.push_chunk(2, 3, 4, &idr[9..12]);
+        assert_eq!(s_idr.nack_request, Some((2, vec![1])));
+    }
+
+    #[test]
+    fn broadcaster_pli_cooldown_prevents_idr_storm() {
+        let session = P2pMediaSession::start().expect("p2p session");
+        let fired_count = Arc::new(AtomicU32::new(0));
+        let counter_c = Arc::clone(&fired_count);
+        session.set_screen_pli_sink(Some(Arc::new(move || {
+            counter_c.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        // Rapid burst of 20 throttled PLIs within < 5 ms must collapse into strictly 1 IDR!
+        for _ in 0..20 {
+            let _ = session.trigger_broadcaster_pli(false);
+        }
+        assert_eq!(fired_count.load(Ordering::Relaxed), 1);
+
+        // Explicit new-watcher join (`force_immediate = true`) still fires immediately!
+        let _ = session.trigger_broadcaster_pli(true);
+        assert_eq!(fired_count.load(Ordering::Relaxed), 2);
+
+        session.stop();
     }
 }

@@ -28,7 +28,7 @@ mod win_notify;
 pub type DesktopAudioFrameSink = Box<dyn FnMut(&[f32], usize, u32) + Send>;
 
 /// Maximum supported video streaming bitrate in Mbps (`100 Mbps` studio/cinema tier).
-pub const MAX_STREAM_BITRATE_MBPS: u32 = 120;
+pub const MAX_STREAM_BITRATE_MBPS: u32 = 100;
 
 /// Maps target streaming framerate (`24..=120 FPS`) to an optimal Windows Media Foundation
 /// `CODECAPI_AVEncCommonQualityVsSpeed` value (`0 = max speed`, `100 = max quality`):
@@ -731,6 +731,24 @@ impl HwScreenPipeline {
         #[cfg(target_os = "windows")]
         {
             self.inner.reconfigure_bitrate_live(bitrate_mbps)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = bitrate_mbps;
+            Ok(())
+        }
+    }
+
+    /// Lightweight in-place `ICodecAPI` bitrate adjustment (zero MFT rebuild, zero forced IDR)
+    /// used by automatic P2P congestion control to protect call voice during transient link saturation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the active encoder MFT rejects dynamic `ICodecAPI` updates.
+    pub fn set_live_bitrate_fast(&mut self, bitrate_mbps: u32) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.set_live_bitrate_fast(bitrate_mbps)
         }
         #[cfg(not(target_os = "windows"))]
         {
