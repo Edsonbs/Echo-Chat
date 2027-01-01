@@ -420,7 +420,7 @@
               <h3 data-i18n="sec.2.title">Mensajes y adjuntos cifrados en tránsito y en reposo</h3>
             </div>
             <p data-i18n-html="sec.2.desc">
-              Todo el chat circula sobre <strong>HTTPS / WSS (TLS)</strong> y se almacena cifrado en la base de datos y en disco con <strong>ChaCha20-Poly1305 (256 bits)</strong> autenticado por conversación, impidiendo accesos no autorizados.
+              Todo el chat circula sobre <strong>HTTPS / WSS (TLS)</strong> con almacenamiento efímero cifrado (<strong>ChaCha20-Poly1305</strong>): el servidor borra los mensajes automáticamente en cuanto se entregan en tu PC, y puedes proteger tu historial con copias cifradas <code>.echobackup</code> o sincronización E2EE con tu grupo.
             </p>
           </div>
 
@@ -570,7 +570,7 @@
             <summary data-i18n="faq.3.q">¿Qué privacidad y cifrado ofrece Echo Chat?</summary>
             <p data-i18n-html="faq.3.a">
               Todas las llamadas de voz, cámaras y retransmisiones P2P están cifradas de extremo a extremo con <strong>X25519 + ChaCha20-Poly1305 AEAD</strong>.
-              Los mensajes y adjuntos viajan por <strong>TLS</strong> y se almacenan cifrados en reposo con <strong>ChaCha20-Poly1305 (256 bits)</strong>, y las contraseñas se protegen con <strong>Argon2id</strong> más verificación en dos pasos (2FA) por correo.
+              Los mensajes y adjuntos viajan por <strong>TLS</strong>, solo permanecen cifrados en el servidor mientras un destinatario está desconectado (borrándose automáticamente al entregarse en tu bóveda local con soporte de copias cifradas <code>.echobackup</code>), y las contraseñas se protegen con <strong>Argon2id</strong> más verificación en dos pasos (2FA) por correo.
             </p>
           </details>
 

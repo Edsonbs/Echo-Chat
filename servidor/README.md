@@ -16,7 +16,7 @@
 
 ---
 
-**Echo Server** sincroniza cuentas, conversaciones, grupos, adjuntos deduplicados, calendarios y señalización de llamadas entre los usuarios de Echo Chat. Funciona sobre **PostgreSQL 16** (MVCC asíncrono con `sqlx::PgPool`) y **Argon2id no bloqueante** (`spawn_blocking`), por lo que rinde con latencia mínima en un Mini-PC doméstico y escala limpiamente a miles o millones de usuarios y mensajes cambiando solo la máquina o añadiendo réplicas.
+**Echo Server** coordina cuentas, amistades, grupos, calendarios, buzón temporal cifrado (*Store-and-Forward* efímero) y señalización de llamadas entre los usuarios de Echo Chat. Funciona sobre **PostgreSQL 16** (MVCC asíncrono con `sqlx::PgPool`) y **Argon2id no bloqueante** (`spawn_blocking`), por lo que rinde con latencia mínima en un Mini-PC doméstico y escala limpiamente a miles o millones de usuarios cambiando solo la máquina o añadiendo réplicas.
 
 ---
 
@@ -25,9 +25,10 @@
 | Área | Implementación |
 | :--- | :--- |
 | **Motor de datos** | **PostgreSQL 16** (`sqlx::PgPool` 100% Rust puro con TLS `rustls`, sin bloqueo global de BD, índice GIN de búsqueda de texto en español). |
-| **Cuentas y unicidad** | Argon2id fuera del hilo de red, sesiones SHA-256 de 256 bits, 2FA por correo SMTP, **1 cuenta por correo** y unicidad estricta insensible a mayúsculas en correo, `@handle` y nombre visible. |
-| **Adjuntos y limpieza física** | Deduplicación por **SHA-256** (1 único `.bin` físico en disco por archivo repetido), máx. 15 MB (avatares hasta 4 MB con validación mágica de imagen), 0 vídeos, borrado físico inmediato al eliminar mensajes/grupos/avatares antiguos + recolector de basura al arranque. |
-| **Llamadas y pantalla compartida** | **0 bytes/s de vídeo o audio en el servidor**: el backend solo coordina señalización JSON por WebSocket (con heartbeat anti-zombies, limpieza de llamadas huérfanas y resolución de llamadas simultáneas) y guarda el registro `CALL_LOG`; voz sin compresión y pantalla compartida viajan 100% P2P UDP entre los participantes. |
+| **Cuentas y unicidad** | Argon2id fuera del hilo de red, sesiones SHA-256 de 256 bits, 2FA por correo SMTP, **1 cuenta por correo**, unicidad estricta insensible a mayúsculas en correo, `@handle` y nombre visible, y clave derivada por cuenta para copias cifradas `.echobackup`. |
+| **Mensajería efímera (*Store-and-Forward*)** | Los mensajes y adjuntos viajan por TLS y se guardan cifrados en reposo con `ChaCha20-Poly1305` solo de forma temporal mientras algún destinatario está desconectado (máximo **30 días**). Al recibir los `ACK` de entrega en la bóveda local de los destinatarios se purgan inmediatamente de PostgreSQL y disco; si expiran a los 30 días sin entregarse, el emisor recibe un aviso automático (`MessageDeliveryExpired`). |
+| **Adjuntos y limpieza física** | Deduplicación por **SHA-256** (1 único `.bin` físico cifrado en disco por archivo repetido), máx. 15 MB (avatares hasta 4 MB con validación mágica de imagen), 0 vídeos, borrado físico inmediato tras entrega/eliminación + recolector de basura al arranque. |
+| **Llamadas, pantalla compartida y relevo E2EE** | **0 bytes/s de vídeo o audio en el servidor**: el backend solo coordina señalización JSON por WebSocket (travesía NAT Dual-Stack IPv6/IPv4, heartbeat anti-zombies, limpieza de llamadas huérfanas, resolución de llamadas simultáneas y relevo opaco de sincronización redundante de historial E2EE) y guarda el registro `CALL_LOG`; voz y pantalla compartida viajan 100% P2P UDP entre los participantes. |
 
 ---
 
@@ -69,7 +70,7 @@ curl https://echo.tudominio.com/health
 Respuesta esperada:
 
 ```json
-{"db":"postgresql","service":"echo-server","status":"ok","version":"1.8.2"}
+{"db":"postgresql","service":"echo-server","status":"ok","version":"1.9.1"}
 ```
 
 ---

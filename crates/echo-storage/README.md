@@ -16,9 +16,9 @@
 
 ---
 
-Gestiona la base de datos SQLite local y las estructuras de datos compartidas para usuarios, conversaciones, mensajes, permisos, calendario y preferencias del dispositivo.
+Gestiona la base de datos SQLite local (`WAL` + `synchronous = FULL`) y las estructuras de datos compartidas para usuarios, conversaciones, mensajes, permisos, calendario, volúmenes individuales persistentes y preferencias del dispositivo (hasta 100 Mbps / 120 FPS).
 
 ## Qué contiene
 
-- **Esquema y repositorios** (`schema.rs`, `repository.rs`, `social_calendar_repo.rs`): lectura y guardado de preferencias locales y modelos relacionales.
+- **Esquema y repositorios** (`schema.rs`, `repository.rs`, `social_calendar_repo.rs`, `seed.rs`): lectura y guardado de la bóveda local, preferencias de audio/vídeo y modelos relacionales.
 - **Modelos de cliente** (`models.rs`): tipos listos para mostrar conversaciones, adjuntos, participantes, amigos y horarios en la interfaz.

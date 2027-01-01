@@ -117,7 +117,7 @@
         'Al iniciar una llamada se negocian claves efímeras <strong>X25519</strong> y cada paquete de voz, cámara y pantalla viaja cifrado con <strong>ChaCha20-Poly1305 AEAD</strong> directamente entre los participantes (P2P).',
       'sec.2.title': 'Mensajes y adjuntos cifrados en tránsito y en reposo',
       'sec.2.desc':
-        'Todo el chat circula sobre <strong>HTTPS / WSS (TLS)</strong> y se almacena cifrado en la base de datos y en disco con <strong>ChaCha20-Poly1305 (256 bits)</strong> autenticado por conversación, impidiendo accesos no autorizados.',
+        'Todo el chat circula sobre <strong>HTTPS / WSS (TLS)</strong> con almacenamiento efímero cifrado (<strong>ChaCha20-Poly1305</strong>): el servidor borra los mensajes automáticamente en cuanto se entregan en tu PC, y puedes proteger tu historial con copias cifradas <code>.echobackup</code> o sincronización E2EE con tu grupo.',
       'sec.3.title': 'Contraseñas Argon2id, 2FA y sesiones protegidas',
       'sec.3.desc':
         'Las contraseñas jamás se guardan en texto plano: usan hash <strong>Argon2id</strong> con sal criptográfica, verificación en dos pasos por correo, tokens de sesión <strong>SHA-256</strong> y defensa contra fuerza bruta.',
@@ -159,7 +159,7 @@
         'Echo Chat conecta las llamadas y directos de forma <strong>100% directa entre ordenadores (P2P)</strong> sin servidores intermedios ni abrir puertos en tu router. En algunas compañías de Internet el router o la operadora aplica <strong>CGNAT</strong> o <strong>NAT simétrica</strong> (asignando un puerto aleatorio distinto en cada conexión), lo que puede impedir que dos usuarios se alcancen directamente. Si tu red tiene ese comportamiento, <strong>Echo Chat lo detecta automáticamente al abrirse</strong> y te avisa de inmediato para que sepas que se debe a la configuración de tu operadora y no a un fallo de la aplicación (suele resolverse activando IPv6 en el router o solicitando a tu operadora salir de CGNAT).',
       'faq.3.q': '¿Qué privacidad y cifrado ofrece Echo Chat?',
       'faq.3.a':
-        'Todas las llamadas de voz, cámaras y retransmisiones P2P están cifradas de extremo a extremo con <strong>X25519 + ChaCha20-Poly1305 AEAD</strong>. Los mensajes y adjuntos viajan por <strong>TLS</strong> y se almacenan cifrados en reposo con <strong>ChaCha20-Poly1305 (256 bits)</strong>, y las contraseñas se protegen con <strong>Argon2id</strong> más verificación en dos pasos (2FA) por correo.',
+        'Todas las llamadas de voz, cámaras y retransmisiones P2P están cifradas de extremo a extremo con <strong>X25519 + ChaCha20-Poly1305 AEAD</strong>. Los mensajes y adjuntos viajan por <strong>TLS</strong>, solo permanecen cifrados en el servidor mientras un destinatario está desconectado (borrándose automáticamente al entregarse en tu bóveda local con soporte de copias cifradas <code>.echobackup</code>), y las contraseñas se protegen con <strong>Argon2id</strong> más verificación en dos pasos (2FA) por correo.',
       'faq.4.q': '¿Consume mucha RAM o quita FPS mientras juego?',
       'faq.4.a':
         'Al contrario: al estar programada de forma nativa en <strong>Rust</strong> (sin navegador web embebido), consume muy poca memoria, se mantiene cerca del <strong>0% de CPU en reposo</strong> y usa captura <strong>Zero-Copy</strong> directamente en el chip de vídeo de tu GPU. Además, al pasar a tu juego en pantalla completa, pausa la previsualización local para reservar el máximo rendimiento a tu partida.',
@@ -290,7 +290,7 @@
         'Every call negotiates ephemeral <strong>X25519</strong> keys and encrypts all voice, camera, and screen packets with <strong>ChaCha20-Poly1305 AEAD</strong> directly peer-to-peer (P2P).',
       'sec.2.title': 'Messages and attachments encrypted in transit and at rest',
       'sec.2.desc':
-        'All chat traffic travels over <strong>HTTPS / WSS (TLS)</strong> and is stored encrypted in the database and on disk with <strong>ChaCha20-Poly1305 (256-bit)</strong> bound per conversation.',
+        'All chat traffic travels over <strong>HTTPS / WSS (TLS)</strong> with ephemeral encrypted relay (<strong>ChaCha20-Poly1305</strong>): the server automatically purges messages once delivered to your PC, and your history stays protected with encrypted <code>.echobackup</code> backups and redundant E2EE group sync.',
       'sec.3.title': 'Argon2id passwords, 2FA, and hardened sessions',
       'sec.3.desc':
         'Passwords are never stored in plaintext: they use salted <strong>Argon2id</strong> hashes, email 2FA codes, <strong>SHA-256</strong> session tokens, and brute-force protection.',
@@ -332,7 +332,7 @@
         'Echo Chat connects calls and screen shares <strong>100% directly peer-to-peer (P2P)</strong> with zero relay servers and zero opened router ports. Some ISPs apply <strong>CGNAT</strong> or <strong>Symmetric NAT</strong> (assigning a different random port to every outgoing connection), which can prevent two peers from reaching each other directly. If your network behaves this way, <strong>Echo Chat detects it automatically at startup</strong> and notifies you so you know it is caused by your ISP/router rather than an app bug (usually resolved by enabling IPv6 or opting out of CGNAT).',
       'faq.3.q': 'What privacy and encryption does Echo Chat provide?',
       'faq.3.a':
-        'All voice calls, webcams, and P2P screen shares are end-to-end encrypted with <strong>X25519 + ChaCha20-Poly1305 AEAD</strong>. Messages and attachments travel over <strong>TLS</strong> and are encrypted at rest with <strong>ChaCha20-Poly1305 (256-bit)</strong>, while passwords use <strong>Argon2id</strong> plus email 2FA.',
+        'All voice calls, webcams, and P2P screen shares are end-to-end encrypted with <strong>X25519 + ChaCha20-Poly1305 AEAD</strong>. Messages and attachments travel over <strong>TLS</strong> and are only held encrypted on the server while a recipient is offline—automatically purged upon delivery to your local vault (with encrypted <code>.echobackup</code> backups)—while passwords use <strong>Argon2id</strong> plus email 2FA.',
       'faq.4.q': 'Does it use lots of RAM or drop game FPS?',
       'faq.4.a':
         'Quite the opposite: built natively in <strong>Rust</strong> (no bundled web browser), it uses minimal memory, stays near <strong>0% CPU when idle</strong>, and encodes via <strong>Zero-Copy</strong> directly on your GPU’s video engine. Plus, when you switch to a fullscreen game, local preview pauses automatically to maximize gaming performance.',
